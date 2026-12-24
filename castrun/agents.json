@@ -1,0 +1,139 @@
+{
+  "antigravity": {
+    "name": "Antigravity",
+    "transport": "cli",
+    "command": ["agy", "--output-format", "stream-json"],
+    "binary": "agy",
+    "login": "castrun quota login",
+    "default_tracks": ["default", "hard", "planner"]
+  },
+  "cursor": {
+    "name": "Cursor",
+    "transport": "cli",
+    "command": ["agent", "-p", "--output-format", "stream-json"],
+    "binary": "agent",
+    "login": "agent login",
+    "default_tracks": ["default", "hard"],
+    "strip_env": [
+      "CURSOR_CONVERSATION_ID",
+      "CURSOR_REQUEST_ID"
+    ]
+  },
+  "claude": {
+    "name": "Claude Code",
+    "transport": "cli",
+    "command": ["claude", "-p", "--output-format", "stream-json"],
+    "binary": "claude",
+    "login": "claude login",
+    "default_tracks": ["default", "hard"]
+  },
+  "codex": {
+    "name": "Codex",
+    "transport": "cli",
+    "command": ["codex", "exec", "--json"],
+    "binary": "codex",
+    "login": "codex login",
+    "default_tracks": ["default", "hard"]
+  },
+  "codebuddy": {
+    "name": "CodeBuddy",
+    "transport": "acp",
+    "command": ["codebuddy", "--acp"],
+    "binary": "codebuddy",
+    "login": "codebuddy login",
+    "default_tracks": ["default"],
+    "strip_env": [
+      "CODEBUDDY_JOB_INNER_ENTRY",
+      "CODEBUDDY_JOB_ID",
+      "CODEBUDDY_JOB_CONTROL_SOCKET",
+      "CODEBUDDY_HOST_CAPABILITIES",
+      "CODEBUDDY_SESSION_KIND",
+      "CODEBUDDY_SESSION_ID",
+      "CODEBUDDY_REUSE_REQUEST_FILE",
+      "CODEBUDDY_AUTH_SESSION_FILE_DESCRIPTOR",
+      "CODEBUDDY_API_KEY_FILE_DESCRIPTOR",
+      "CODEBUDDY_AUTH_TOKEN_FILE_DESCRIPTOR",
+      "CODEBUDDY_AUTH_SNAPSHOT_PATH",
+      "CODEBUDDY_RUNTIME_INSTANCE_ID",
+      "CODEBUDDY_SIDECAR_READY_SOCKET",
+      "CODEBUDDY_SIDECAR_READY_TOKEN",
+      "CODEBUDDY_SIDECAR_READY_SESSION_ID",
+      "CODEBUDDY_SIDECAR_CREDENTIAL_BOOTSTRAP_SOCKET",
+      "CODEBUDDY_SERVICE_PROXY_URL",
+      "CODEBUDDY_SHELL_PREPEND_PATH",
+      "CODEBUDDY_ENTRYPOINT"
+    ]
+  },
+  "gemini-cli": {
+    "name": "Gemini CLI",
+    "transport": "acp",
+    "command": ["gemini", "--acp"],
+    "binary": "gemini",
+    "login": "gemini (OAuth / GEMINI_API_KEY)",
+    "default_tracks": ["default"]
+  },
+  "grok": {
+    "name": "Grok CLI",
+    "transport": "acp",
+    "command": ["grok", "agent", "stdio"],
+    "binary": "grok",
+    "login": "grok login / XAI_API_KEY",
+    "default_tracks": ["default"]
+  },
+  "opencode": {
+    "name": "OpenCode",
+    "transport": "acp",
+    "command": ["opencode", "acp"],
+    "binary": "opencode",
+    "login": "opencode auth login",
+    "default_tracks": ["default"]
+  },
+  "hermes": {
+    "name": "Hermes",
+    "transport": "acp",
+    "command": ["hermes", "acp"],
+    "binary": "hermes",
+    "login": "hermes login",
+    "default_tracks": ["default"]
+  },
+  "pi": {
+    "name": "Pi",
+    "transport": "acp",
+    "command": ["pi-acp"],
+    "binary": "pi-acp",
+    "login": "pi /login",
+    "default_tracks": ["default"]
+  },
+  "dsh": {
+    "name": "DSH",
+    "transport": "acp",
+    "command": ["dsh", "--profile", "acp"],
+    "binary": "dsh",
+    "login": "dsh login",
+    "default_tracks": ["default"]
+  },
+  "qwen": {
+    "name": "Qwen Code",
+    "transport": "acp",
+    "command": ["qwen", "--acp"],
+    "binary": "qwen",
+    "login": "qwen /auth",
+    "default_tracks": ["default"]
+  },
+  "kimi": {
+    "name": "Kimi CLI",
+    "transport": "acp",
+    "command": ["kimi", "acp"],
+    "binary": "kimi",
+    "login": "kimi login",
+    "default_tracks": ["default"]
+  },
+  "minimax": {
+    "name": "MiniMax",
+    "transport": "acp",
+    "command": ["mcode", "acp"],
+    "binary": "mcode",
+    "login": "mcode login / MINIMAX_API_KEY",
+    "default_tracks": ["default"]
+  }
+}

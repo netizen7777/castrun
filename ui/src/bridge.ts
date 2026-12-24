@@ -1,0 +1,479 @@
+import {t} from './i18n/index.ts';
+import type {
+  MonitorConfig,
+  MonitorConfigPatch,
+  MonitorFocusDirective,
+  OverlayAuthorizeResult,
+  OverlayDiagnostics,
+  OverlayHostId,
+} from './monitor-config.ts';
+
+export type {
+  MonitorConfig,
+  MonitorConfigPatch,
+  MonitorFocusDirective,
+  OverlayAuthorizeResult,
+  OverlayDiagnostics,
+  OverlayHostId,
+} from './monitor-config.ts';
+
+export type HandoffMode = 'new-session' | 'copy' | 'none';
+export type DiffViewMode = 'unified' | 'split';
+export type ScopeMode = 'workspace' | 'all';
+
+export interface WorkspaceContext {
+  workspaceFile: string | null;
+  workspaceFolders: string[];
+  label: string | null;
+  matchedProjectKeys: string[];
+  matchedPaths: string[];
+}
+
+export type HostCommand =
+  | {type: 'focusRun'; runId: string; taskId?: string}
+  | {type: 'openSettings'; tab?: string}
+  | {type: 'configUpdated'; config: MonitorConfig}
+  | {type: 'refresh'}
+  | {type: 'workspaceContext'; context: WorkspaceContext}
+  | {type: 'hostLocale'; locale: string};
+
+export interface HostAppCallbacks {
+  onToolInput?: (args: Record<string, unknown>) => void;
+  onToolResult?: (structuredContent: unknown) => void;
+  onHostCommand?: (cmd: HostCommand) => void;
+  onWorkspaceContext?: (context: WorkspaceContext) => void;
+}
+
+export interface PersistedViewState {
+  selectedRunId?: string;
+  selectedTaskId?: string;
+  activeTab?: 'timeline' | 'diff' | 'logs';
+  hideThinking?: boolean;
+  autoRefresh?: boolean;
+  diffViewMode?: DiffViewMode;
+  scopeMode?: ScopeMode;
+  projectFilter?: string;
+  officeOpen?: boolean;
+  officeDock?: 'top' | 'bottom';
+  officeHeight?: number;
+  officeHeightAuto?: boolean;
+  officeScope?: 'run' | 'global';
+  officeShowExternal?: boolean;
+}
+
+function cleanStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function cleanNullableString(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed || null;
+}
+
+function pathBasename(rawPath: string): string {
+  const cleaned = rawPath.replace(/[\\/]+$/, '');
+  if (!cleaned) return rawPath;
+  const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
+}
+
+export function parseWorkspaceContext(raw: unknown): WorkspaceContext | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const workspaceFile = cleanNullableString(obj.workspaceFile ?? obj.workspace_file);
+  const workspaceFolders = cleanStringList(obj.workspaceFolders ?? obj.workspace_folders);
+  const label = cleanNullableString(obj.label ?? obj.workspace_label);
+  const matchedProjectKeys = cleanStringList(obj.matchedProjectKeys ?? obj.matched_project_keys);
+  const matchedPaths = cleanStringList(obj.matchedPaths ?? obj.matched_paths);
+  return {
+    workspaceFile,
+    workspaceFolders,
+    label,
+    matchedProjectKeys,
+    matchedPaths,
+  };
+}
+
+export function workspaceContextFromInput(rawWorkspace: unknown): WorkspaceContext | null {
+  const val = cleanNullableString(rawWorkspace);
+  if (!val) return null;
+  if (val.endsWith('.code-workspace')) {
+    const base = pathBasename(val);
+    const label = base.slice(0, -'.code-workspace'.length) || base;
+    return {
+      workspaceFile: val,
+      workspaceFolders: [],
+      label,
+      matchedProjectKeys: [],
+      matchedPaths: [],
+    };
+  }
+  if (val.includes('/') || val.includes('\\') || val.startsWith('~') || val.startsWith('file://')) {
+    return {
+      workspaceFile: null,
+      workspaceFolders: [val],
+      label: pathBasename(val) || val,
+      matchedProjectKeys: [],
+      matchedPaths: [],
+    };
+  }
+  return {
+    workspaceFile: val,
+    workspaceFolders: [],
+    label: val,
+    matchedProjectKeys: [`ws:${val}`],
+    matchedPaths: [],
+  };
+}
+
+export function hasWorkspaceContext(ctx: WorkspaceContext | null | undefined): boolean {
+  if (!ctx) return false;
+  return Boolean(
+    ctx.workspaceFile
+    || ctx.workspaceFolders.length > 0
+    || ctx.matchedProjectKeys.length > 0
+    || ctx.matchedPaths.length > 0,
+  );
+}
+
+export interface PauseWritesState {
+  paused: boolean;
+  reason: string;
+  updated_at: string | null;
+}
+
+export interface ActiveResourceLock {
+  lock: string;
+  run_id: string;
+  run_name?: string;
+  task_id: string;
+  worker?: string;
+  model?: string;
+  started_at?: number | null;
+}
+
+export interface ControlState {
+  supported: boolean;
+  pause_writes: PauseWritesState;
+  active_locks: ActiveResourceLock[];
+  csrf_token?: string;
+}
+
+export interface PauseWritesResult {
+  ok: boolean;
+  pause_writes: PauseWritesState;
+  message?: string;
+}
+
+export interface RollbackItemResult {
+  task_id: string;
+  repo: string;
+  checkpoint_path?: string;
+  restored: boolean;
+  pre_rollback_checkpoint?: string | null;
+  head_sha?: string | null;
+  branch?: string | null;
+  restored_stash?: boolean;
+  restored_untracked_count?: number;
+  error?: string | null;
+}
+
+export interface RollbackRunResult {
+  run_id: string;
+  task_id?: string | null;
+  repo?: string | null;
+  ok: boolean;
+  rolled_back_count: number;
+  results: RollbackItemResult[];
+  errors: string[];
+}
+
+export interface AdminStreamSnapshot {
+  origin?: string;
+  runs?: unknown[];
+  detail?: unknown;
+  pause_writes?: unknown;
+  active_locks?: unknown;
+  resource_locks?: unknown;
+  timestamp?: number;
+}
+
+export interface EventSubscriptionOptions {
+  runId?: string;
+  onState: (snapshot: AdminStreamSnapshot) => void;
+  onConfigUpdated?: (config: MonitorConfig) => void;
+  onFocus?: (focus: MonitorFocusDirective) => void;
+  onOpen?: () => void;
+  onError?: (err: unknown) => void;
+}
+
+export interface TaskCheckpointLike {
+  repo: string;
+  created_at?: string | null;
+  was_dirty?: boolean;
+}
+
+export interface RollbackTaskCandidate {
+  task_id: string;
+  status: string;
+  checkpoints?: TaskCheckpointLike[];
+  rolled_back?: boolean;
+}
+
+export interface RollbackRunCandidate<T extends RollbackTaskCandidate = RollbackTaskCandidate> {
+  run_id?: string;
+  status: string;
+  tasks: readonly T[];
+}
+
+const DEFAULT_PAUSE_WRITES_STATE: PauseWritesState = {
+  paused: false,
+  reason: '',
+  updated_at: null,
+};
+
+function isActiveRunOrTaskStatus(status: string | undefined | null): boolean {
+  return status === 'queued' || status === 'running' || status === 'pending';
+}
+
+export function isLocalAdminLocation(
+  loc: {protocol?: string | null; hostname?: string | null} | null | undefined,
+): boolean {
+  if (!loc) return false;
+  const proto = (loc.protocol || '').trim().toLowerCase();
+  const host = (loc.hostname || '').trim().toLowerCase();
+  if (proto !== 'http:') return false;
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+}
+
+export function parsePauseWritesState(raw: unknown): PauseWritesState {
+  if (!raw || typeof raw !== 'object') {
+    return {...DEFAULT_PAUSE_WRITES_STATE};
+  }
+  const obj = raw as Record<string, unknown>;
+  const updatedAt = typeof obj.updated_at === 'string' && obj.updated_at.trim()
+    ? obj.updated_at.trim()
+    : null;
+  return {
+    paused: Boolean(obj.paused),
+    reason: typeof obj.reason === 'string' ? obj.reason.trim() : '',
+    updated_at: updatedAt,
+  };
+}
+
+export function parseActiveResourceLocks(raw: unknown): ActiveResourceLock[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ActiveResourceLock[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const lock = typeof obj.lock === 'string' ? obj.lock.trim() : '';
+    const runId = typeof obj.run_id === 'string' ? obj.run_id.trim() : '';
+    const taskId = typeof obj.task_id === 'string' ? obj.task_id.trim() : '';
+    if (!lock) continue;
+    out.push({
+      lock,
+      run_id: runId,
+      run_name: typeof obj.run_name === 'string' ? obj.run_name : undefined,
+      task_id: taskId,
+      worker: typeof obj.worker === 'string' ? obj.worker : undefined,
+      model: typeof obj.model === 'string' ? obj.model : undefined,
+      started_at: typeof obj.started_at === 'number' ? obj.started_at : null,
+    });
+  }
+  return out;
+}
+
+export function parseControlState(raw: unknown, supported = true): ControlState {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      supported,
+      pause_writes: {...DEFAULT_PAUSE_WRITES_STATE},
+      active_locks: [],
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const pauseRaw = obj.pause_writes && typeof obj.pause_writes === 'object' ? obj.pause_writes : obj;
+  const locksRaw = obj.active_locks ?? obj.resource_locks;
+  const csrfToken = typeof obj.csrf_token === 'string' && obj.csrf_token.trim()
+    ? obj.csrf_token.trim()
+    : undefined;
+  return {
+    supported,
+    pause_writes: parsePauseWritesState(pauseRaw),
+    active_locks: parseActiveResourceLocks(locksRaw),
+    csrf_token: csrfToken,
+  };
+}
+
+export function parsePauseWritesResult(raw: unknown): PauseWritesResult {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const pauseRaw = obj.pause_writes && typeof obj.pause_writes === 'object' ? obj.pause_writes : obj;
+  const pauseState = parsePauseWritesState(pauseRaw);
+  const ok = typeof obj.ok === 'boolean' ? obj.ok : true;
+  const message = typeof obj.message === 'string' && obj.message.trim() ? obj.message.trim() : undefined;
+  return {ok, pause_writes: pauseState, message};
+}
+
+export function parseRollbackRunResult(raw: unknown): RollbackRunResult {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const rawResults = Array.isArray(obj.results) ? obj.results : [];
+  const results: RollbackItemResult[] = [];
+  for (const item of rawResults) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    results.push({
+      task_id: typeof rec.task_id === 'string' ? rec.task_id : '',
+      repo: typeof rec.repo === 'string' ? rec.repo : '',
+      checkpoint_path: typeof rec.checkpoint_path === 'string' ? rec.checkpoint_path : undefined,
+      restored: Boolean(rec.restored),
+      pre_rollback_checkpoint: typeof rec.pre_rollback_checkpoint === 'string' ? rec.pre_rollback_checkpoint : null,
+      head_sha: typeof rec.head_sha === 'string' ? rec.head_sha : null,
+      branch: typeof rec.branch === 'string' ? rec.branch : null,
+      restored_stash: Boolean(rec.restored_stash),
+      restored_untracked_count: typeof rec.restored_untracked_count === 'number' ? rec.restored_untracked_count : 0,
+      error: typeof rec.error === 'string' ? rec.error : null,
+    });
+  }
+  const errors = Array.isArray(obj.errors)
+    ? obj.errors.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+    : [];
+  const rolledBackCount = typeof obj.rolled_back_count === 'number'
+    ? obj.rolled_back_count
+    : results.filter((r) => r.restored).length;
+  return {
+    run_id: typeof obj.run_id === 'string' ? obj.run_id : '',
+    task_id: typeof obj.task_id === 'string' ? obj.task_id : null,
+    repo: typeof obj.repo === 'string' ? obj.repo : null,
+    ok: typeof obj.ok === 'boolean' ? obj.ok : rolledBackCount > 0 && errors.length === 0,
+    rolled_back_count: rolledBackCount,
+    results,
+    errors,
+  };
+}
+
+export function canRollbackTask(task: RollbackTaskCandidate | null | undefined): boolean {
+  if (!task || isActiveRunOrTaskStatus(task.status) || task.rolled_back) return false;
+  return Array.isArray(task.checkpoints) && task.checkpoints.length > 0;
+}
+
+export function collectRollbackableTasks<T extends RollbackTaskCandidate>(
+  detail: RollbackRunCandidate<T> | null | undefined,
+): T[] {
+  if (!detail || isActiveRunOrTaskStatus(detail.status) || !Array.isArray(detail.tasks)) {
+    return [];
+  }
+  return detail.tasks.filter((task) => canRollbackTask(task));
+}
+
+export function canRollbackRun(detail: RollbackRunCandidate | null | undefined): boolean {
+  return collectRollbackableTasks(detail).length > 0;
+}
+
+export function formatRollbackBanner(report: RollbackRunResult): {tone: 'ok' | 'bad'; message: string} {
+  if (report.ok) {
+    const targets = report.results
+      .filter((r) => r.restored)
+      .map((r) => (r.task_id && r.repo ? `${r.task_id}/${r.repo}` : r.repo || r.task_id))
+      .filter(Boolean);
+    const targetText =
+      targets.length > 0
+        ? t('bridge.rollback.targets_wrap', {
+            targets: targets.join(t('bridge.rollback.target_separator')),
+          })
+        : '';
+    return {
+      tone: 'ok',
+      message: t('bridge.rollback.ok', {
+        count: report.rolled_back_count,
+        targets: targetText,
+      }),
+    };
+  }
+  const errDetail =
+    report.errors.length > 0
+      ? report.errors.join(t('bridge.rollback.error_separator'))
+      : t('bridge.rollback.error_fallback');
+  if (report.rolled_back_count > 0) {
+    return {
+      tone: 'bad',
+      message: t('bridge.rollback.partial', {
+        count: report.rolled_back_count,
+        detail: errDetail,
+      }),
+    };
+  }
+  return {
+    tone: 'bad',
+    message: t('bridge.rollback.failed', {detail: errDetail}),
+  };
+}
+
+export function mergeActiveResourceLocks(
+  globalLocks: readonly ActiveResourceLock[],
+  detail?: {run_id: string; run_name?: string; active_resource_locks?: readonly string[]} | null,
+): ActiveResourceLock[] {
+  if (globalLocks.length > 0) {
+    return [...globalLocks];
+  }
+  const fallbackNames = Array.isArray(detail?.active_resource_locks) ? detail.active_resource_locks : [];
+  return fallbackNames
+    .map((name) => (typeof name === 'string' ? name.trim() : ''))
+    .filter(Boolean)
+    .map((lock) => ({
+      lock,
+      run_id: detail?.run_id || '',
+      run_name: detail?.run_name,
+      task_id: '',
+    }));
+}
+
+export interface MonitorHostBridge {
+  readonly hostKind: 'antigravity' | 'ide';
+  getHandoffMode(): HandoffMode;
+  connect(callbacks: HostAppCallbacks): Promise<void>;
+  callTool<T>(name: string, args: Record<string, unknown>): Promise<T>;
+  openFile(absPath: string): Promise<{ok: boolean; message?: string}>;
+  performHandoff(runId: string, handoffPrompt: string): Promise<{ok: boolean; message?: string}>;
+  copyText?(text: string): Promise<{ok: boolean; message?: string}>;
+  openExternal?(url: string): Promise<{ok: boolean; message?: string}>;
+  loadViewState?(): PersistedViewState | undefined;
+  saveViewState?(state: PersistedViewState): void;
+  getControlState?(): Promise<ControlState>;
+  setPauseWrites?(paused: boolean, reason?: string): Promise<PauseWritesResult>;
+  rollbackRun?(runId: string, taskId?: string, repo?: string): Promise<RollbackRunResult>;
+  getMonitorConfig?(): Promise<MonitorConfig>;
+  updateMonitorConfig?(patch: MonitorConfigPatch): Promise<MonitorConfig>;
+  resetMonitorConfig?(): Promise<MonitorConfig>;
+  getOverlayDiagnostics?(): Promise<OverlayDiagnostics>;
+  authorizeOverlayHost?(host: OverlayHostId): Promise<OverlayAuthorizeResult>;
+  consumeMonitorFocus?(): Promise<MonitorFocusDirective | null>;
+  loadMermaidBundle?(): Promise<string>;
+  loadKatexBundle?(): Promise<string>;
+  subscribeEvents?(options: EventSubscriptionOptions): () => void;
+}
+
+export function resolveVsCodeTheme(classListOrText: string): 'light' | 'dark' {
+  const classes = classListOrText.split(/\s+/);
+  if (classes.includes('vscode-light') || classes.includes('vscode-high-contrast-light')) {
+    return 'light';
+  }
+  return 'dark';
+}
+
+export function handoffButtonLabel(mode: HandoffMode): string | null {
+  if (mode === 'new-session') return t('bridge.handoff.new_session');
+  if (mode === 'copy') return t('bridge.handoff.copy');
+  return null;
+}

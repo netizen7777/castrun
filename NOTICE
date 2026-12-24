@@ -1,0 +1,15 @@
+castrun
+Copyright 2026 netizen7777
+
+This product includes software developed by netizen7777
+(https://github.com/netizen7777/castrun).
+
+This repository bundles selected pixel-art PNG assets derived from:
+- Pixel Agents (https://github.com/pixel-agents-hq/pixel-agents),
+  Copyright (c) 2026 Pablo De Lucca, licensed under the MIT License.
+- JIK-A-4 Metro City free top-down character pack
+  (https://jik-a-4.itch.io/metrocity-free-topdown-character-pack),
+  dedicated to the public domain under CC0 1.0.
+
+See THIRD_PARTY_NOTICES.md and ui/src/office/assets/ASSET-LICENSE.md for full
+license texts and attribution details.

@@ -1,0 +1,1182 @@
+"""Pure-local loopback Admin HTTP + SSE server (`127.0.0.1:28891`) for CastRun Monitor."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import secrets
+import threading
+import time
+import webbrowser
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from . import security
+from .cli import build_handoff
+from .config import atomic_write_json, get_home_dir
+from .engine import DispatcherEngine
+from .external_sessions import list_external_sessions
+from .mcp_server import load_katex_bundle, load_mermaid_bundle, load_monitor_html
+from .monitor_config import (
+    SUPPORTED_OVERLAY_HOSTS,
+    load_monitor_config,
+    reset_monitor_config,
+    save_monitor_config,
+)
+from .origin import normalize_origin, resolve_origin
+from .overlay_hosts import authorize_overlay_host, get_overlay_diagnostics
+from .store import RunStore
+from .timeline import (
+    get_active_resource_locks,
+    get_run_live_detail,
+    get_task_artifacts,
+    kill_run_process,
+    list_runs,
+    resolve_workspace_filter,
+)
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 28891
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_ACTIVE_RUN_STATUSES = frozenset({"queued", "running", "pending"})
+_FAILED_STATUSES = frozenset({"failed", "partial", "verify_failed"})
+_FOCUS_TTL_SECONDS = 30.0
+_FOCUS_LOCK = threading.Lock()
+_MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB
+_MAX_SSE_CONNECTIONS = 32
+_ADMIN_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'; "
+    "form-action 'self'"
+)
+
+
+def is_loopback_host(host_header: str | None) -> bool:
+    """Return True strictly when *host_header* targets a loopback host with optional valid port."""
+    if not host_header or not isinstance(host_header, str):
+        return False
+    raw = host_header.strip()
+    if not raw or any(ch in raw for ch in ("/", "\\", "@", " ", "\t", "\r", "\n")):
+        return False
+
+    hostname = ""
+    port_str: str | None = None
+
+    if raw.startswith("["):
+        end_bracket = raw.find("]")
+        if end_bracket <= 1:
+            return False
+        hostname = raw[1:end_bracket].lower()
+        rest = raw[end_bracket + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return False
+            port_str = rest[1:]
+    else:
+        if raw.count(":") > 1:
+            return False
+        if ":" in raw:
+            hostname_raw, port_str = raw.split(":", 1)
+            hostname = hostname_raw.lower()
+        else:
+            hostname = raw.lower()
+
+    if hostname not in _LOOPBACK_HOSTS:
+        return False
+
+    if port_str is not None:
+        if not port_str.isdigit():
+            return False
+        port = int(port_str)
+        if port < 1 or port > 65535:
+            return False
+
+    return True
+
+
+def is_loopback_origin(origin_header: str | None) -> bool:
+    """Return True if *origin_header* is absent or strictly a loopback http(s) origin."""
+    if origin_header is None:
+        return True
+    raw = origin_header.strip()
+    if not raw or raw.lower() == "null":
+        return False
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in _LOOPBACK_HOSTS:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and (port < 1 or port > 65535):
+        return False
+    return True
+
+
+class _EventBroadcaster:
+    """Thread-safe signal hub waking active SSE streams immediately on local mutations."""
+
+    def __init__(self, max_connections: int = _MAX_SSE_CONNECTIONS) -> None:
+        self._lock = threading.Lock()
+        self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+        self._max_connections = max(1, int(max_connections))
+
+    def register(self, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+        with self._lock:
+            self._waiters.add((loop, event))
+
+    def try_register(self, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> bool:
+        with self._lock:
+            if len(self._waiters) >= self._max_connections:
+                return False
+            self._waiters.add((loop, event))
+            return True
+
+    def unregister(self, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+        with self._lock:
+            self._waiters.discard((loop, event))
+
+    def notify(self) -> None:
+        with self._lock:
+            waiters = list(self._waiters)
+        for loop, event in waiters:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(event.set)
+                except RuntimeError:
+                    pass
+
+
+def _parse_int_param(raw: str | None, default: int, *, minimum: int, maximum: int) -> int:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, val))
+
+
+def _parse_float_param(raw: str | None, default: float, *, minimum: float, maximum: float) -> float:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, val))
+
+
+def _format_sse_event(event_name: str, payload: dict[str, Any]) -> str:
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return f"event: {event_name}\ndata: {data}\n\n"
+
+
+def _parse_iso_ts(raw: Any) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    cleaned = raw.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _compute_run_elapsed(run: dict[str, Any], now: float) -> float:
+    status = str(run.get("status") or "")
+    created_ts = _parse_iso_ts(run.get("created_at"))
+    updated_ts = _parse_iso_ts(run.get("updated_at"))
+    if status in _ACTIVE_RUN_STATUSES:
+        if created_ts is not None:
+            return round(max(0.0, now - created_ts), 1)
+        task_elapsed = [
+            float(t["elapsed_seconds"])
+            for t in (run.get("active_tasks") or [])
+            if isinstance(t, dict)
+            and isinstance(t.get("elapsed_seconds"), (int, float))
+            and not isinstance(t.get("elapsed_seconds"), bool)
+        ]
+        return round(max(task_elapsed, default=0.0), 1)
+    if created_ts is not None and updated_ts is not None:
+        return round(max(0.0, updated_ts - created_ts), 1)
+    return 0.0
+
+
+def _get_focus_file_path(home_override: Path | str | None = None) -> Path:
+    return get_home_dir(home_override) / "state" / "monitor_focus.json"
+
+
+def _read_focus_map_unlocked(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, dict):
+            out[k] = v
+    return out
+
+
+def _is_focus_valid(entry: Any, now: float, ttl: float = _FOCUS_TTL_SECONDS) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    ts = entry.get("ts")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return False
+    return (now - float(ts)) <= ttl
+
+
+def _write_monitor_focus(
+    home_override: Path | str | None,
+    origin_key: str,
+    *,
+    storage_key: str | None = None,
+    run_id: str | None,
+    task_id: str | None,
+    open_settings: bool,
+    workspace: str | None = None,
+    conversation_id: str | None = None,
+    project_id: str | None = None,
+    project_label: str | None = None,
+) -> dict[str, Any]:
+    now = time.time()
+    focus: dict[str, Any] = {
+        "origin": origin_key,
+        "run_id": run_id,
+        "task_id": task_id,
+        "open_settings": bool(open_settings),
+        "ts": now,
+    }
+    if storage_key:
+        focus["host_id"] = storage_key
+    if workspace:
+        focus["workspace"] = workspace
+    if conversation_id:
+        focus["conversation_id"] = conversation_id
+    if project_id:
+        focus["project_id"] = project_id
+    if project_label:
+        focus["project_label"] = project_label
+    focus_path = _get_focus_file_path(home_override)
+    key_to_store = (storage_key or "").strip() or origin_key
+    with _FOCUS_LOCK:
+        data = _read_focus_map_unlocked(focus_path)
+        cleaned = {k: v for k, v in data.items() if _is_focus_valid(v, now)}
+        cleaned[key_to_store] = focus
+        atomic_write_json(focus_path, cleaned)
+    return focus
+
+
+def _read_monitor_focus(
+    home_override: Path | str | None,
+    origin_key: str,
+    *,
+    consume: bool = False,
+) -> dict[str, Any] | None:
+    now = time.time()
+    focus_path = _get_focus_file_path(home_override)
+    with _FOCUS_LOCK:
+        data = _read_focus_map_unlocked(focus_path)
+        entry = data.get(origin_key)
+        if not _is_focus_valid(entry, now):
+            if origin_key in data:
+                del data[origin_key]
+                atomic_write_json(focus_path, data)
+            return None
+        assert entry is not None
+        focus: dict[str, Any] = {
+            "origin": str(entry.get("origin") or origin_key),
+            "run_id": entry.get("run_id"),
+            "task_id": entry.get("task_id"),
+            "open_settings": bool(entry.get("open_settings", False)),
+            "ts": float(entry["ts"]),
+        }
+        for extra_key in ("workspace", "conversation_id", "project_id", "project_label"):
+            val = entry.get(extra_key)
+            if isinstance(val, str) and val.strip():
+                focus[extra_key] = val.strip()
+        if consume:
+            del data[origin_key]
+            atomic_write_json(focus_path, data)
+        return focus
+
+
+def _config_digest(cfg: dict[str, Any]) -> str:
+    encoded = json.dumps(cfg, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def create_admin_app(
+    *,
+    home_override: Path | str | None = None,
+    origin: str | None = None,
+    csrf_token: str | None = None,
+    sse_poll_interval: float = 1.0,
+    max_sse_connections: int = _MAX_SSE_CONNECTIONS,
+    max_request_body_bytes: int = _MAX_REQUEST_BODY_BYTES,
+) -> Any:
+    """Build the loopback-only Starlette ASGI app serving Monitor UI, REST API, and SSE."""
+    try:
+        from starlette.applications import Starlette
+        from starlette.middleware import Middleware
+        from starlette.middleware.base import BaseHTTPMiddleware
+        from starlette.requests import Request
+        from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+        from starlette.routing import Route
+    except ImportError as exc:
+        raise RuntimeError(
+            "Starlette is not installed in this Python interpreter. "
+            "Install admin dependencies (`pip install '.[admin]'`) or run via your project `.venv/bin/python`."
+        ) from exc
+
+    resolved_origin = resolve_origin(origin)
+    expected_csrf = csrf_token if (csrf_token and str(csrf_token).strip()) else secrets.token_urlsafe(32)
+    default_poll = max(0.05, min(10.0, float(sse_poll_interval)))
+    body_limit = max(1024, int(max_request_body_bytes))
+    broadcaster = _EventBroadcaster(max_connections=max_sse_connections)
+
+    class LoopbackAndCsrfMiddleware(BaseHTTPMiddleware):
+        async def dispatch(self, request: Request, call_next: Any) -> Response:
+            host_hdr = request.headers.get("host")
+            if not is_loopback_host(host_hdr):
+                return JSONResponse(
+                    {"error": "Forbidden: non-loopback Host header"},
+                    status_code=403,
+                )
+
+            origin_hdr = request.headers.get("origin")
+            if origin_hdr is not None and not is_loopback_origin(origin_hdr):
+                return JSONResponse(
+                    {"error": "Forbidden: non-loopback Origin header"},
+                    status_code=403,
+                )
+
+            content_length_hdr = request.headers.get("content-length")
+            if content_length_hdr is not None:
+                try:
+                    if int(content_length_hdr) > body_limit:
+                        return JSONResponse(
+                            {"error": f"Payload Too Large (max {body_limit} bytes)"},
+                            status_code=413,
+                        )
+                except ValueError:
+                    return JSONResponse({"error": "Invalid Content-Length header"}, status_code=400)
+
+            if request.method.upper() in _WRITE_METHODS:
+                provided_token = request.headers.get("x-csrf-token") or ""
+                if not provided_token or not secrets.compare_digest(provided_token, expected_csrf):
+                    return JSONResponse(
+                        {"error": "Forbidden: invalid or missing X-CSRF-Token"},
+                        status_code=403,
+                    )
+                raw_body = await request.body()
+                if len(raw_body) > body_limit:
+                    return JSONResponse(
+                        {"error": f"Payload Too Large (max {body_limit} bytes)"},
+                        status_code=413,
+                    )
+
+            response = await call_next(request)
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault("Referrer-Policy", "no-referrer")
+            response.headers.setdefault("Content-Security-Policy", _ADMIN_CSP)
+            if request.url.path.startswith("/api/"):
+                response.headers.setdefault("Cache-Control", "no-store")
+            return response
+
+    def _resolve_request_origin(request: Request, *, body_origin: Any = None) -> str:
+        raw_query = request.query_params.get("origin")
+        if raw_query is not None and str(raw_query).strip():
+            return normalize_origin(str(raw_query), strict=True)
+        if body_origin is not None:
+            if not isinstance(body_origin, str):
+                raise ValueError(f"Invalid origin identifier: {body_origin!r}")
+            if body_origin.strip():
+                return normalize_origin(body_origin, strict=True)
+        return resolved_origin
+
+    def _collect_state_snapshot(
+        *,
+        req_origin: str,
+        limit: int = 30,
+        workspace_file: str | None = None,
+        workspace_folders: list[str] | None = None,
+        include_csrf: bool = False,
+        focus_run_id: str | None = None,
+    ) -> dict[str, Any]:
+        runs = security.redact_deep(
+            list_runs(limit=limit, home_override=home_override, origin=req_origin)
+        )
+        pause_state = security.redact_deep(security.get_writes_paused_state(home_override))
+        active_locks = security.redact_deep(
+            get_active_resource_locks(home_override=home_override, origin=req_origin)
+        )
+        snapshot: dict[str, Any] = {
+            "origin": req_origin,
+            "runs": runs,
+            "pause_writes": pause_state,
+            "active_locks": active_locks,
+            "resource_locks": active_locks,
+        }
+        if workspace_file is not None or workspace_folders is not None:
+            ws_filter = resolve_workspace_filter(
+                workspace_file=workspace_file,
+                workspace_folders=workspace_folders,
+                home_override=home_override,
+                origin=req_origin,
+            )
+            snapshot["matched_project_keys"] = ws_filter["matched_project_keys"]
+            snapshot["matched_paths"] = ws_filter["matched_paths"]
+            snapshot["workspace_label"] = ws_filter["workspace_label"]
+        if focus_run_id:
+            try:
+                snapshot["detail"] = security.redact_deep(
+                    get_run_live_detail(
+                        focus_run_id,
+                        home_override=home_override,
+                        origin=req_origin,
+                    )
+                )
+            except FileNotFoundError:
+                snapshot["detail"] = None
+        if include_csrf:
+            # Attach CSRF token AFTER redaction (csrf_token is a sensitive key name in security.py).
+            snapshot["csrf_token"] = expected_csrf
+        return snapshot
+
+    def _collect_capsule_snapshot(
+        *,
+        req_origin: str,
+        limit_param: str | None = None,
+    ) -> dict[str, Any]:
+        cfg = load_monitor_config(home_override=home_override)
+        default_limit = int(cfg["capsule"]["hover"]["recent_runs_limit"])
+        limit = _parse_int_param(limit_param, default_limit, minimum=1, maximum=5)
+        scan_limit = max(50, int(cfg["view"]["history_limit"]), limit)
+
+        all_runs = security.redact_deep(
+            list_runs(limit=scan_limit, home_override=home_override, origin=req_origin)
+        )
+        pause_state = security.redact_deep(security.get_writes_paused_state(home_override))
+        active_locks = security.redact_deep(
+            get_active_resource_locks(home_override=home_override, origin=req_origin)
+        )
+        now = time.time()
+
+        def _run_sort_rank(item: dict[str, Any]) -> int:
+            st = str(item.get("status") or "")
+            if st == "running":
+                return 0
+            if st in _ACTIVE_RUN_STATUSES:
+                return 1
+            return 2
+
+        ordered_runs = sorted(all_runs, key=_run_sort_rank)
+        active_runs = [r for r in ordered_runs if str(r.get("status") or "") in _ACTIVE_RUN_STATUSES]
+
+        active_count = len(active_runs)
+        running_tasks = 0
+        queued_tasks = 0
+        completed_tasks = 0
+        failed_tasks = 0
+        total_tasks = 0
+        active_elapsed_values: list[float] = []
+
+        for r in active_runs:
+            tasks = r.get("active_tasks") or []
+            for t in tasks:
+                if not isinstance(t, dict):
+                    continue
+                t_status = str(t.get("status") or "")
+                if t_status == "running":
+                    running_tasks += 1
+                elif t_status in ("pending", "queued"):
+                    queued_tasks += 1
+            completed_tasks += int(r.get("completed_count") or 0)
+            failed_tasks += int(r.get("failed_count") or 0)
+            total_tasks += int(r.get("task_count") or 0)
+            active_elapsed_values.append(_compute_run_elapsed(r, now))
+
+        elapsed_seconds = round(max(active_elapsed_values, default=0.0), 1)
+
+        selected_runs = ordered_runs[:limit]
+        capsule_runs: list[dict[str, Any]] = []
+        for r in selected_runs:
+            capsule_runs.append(
+                {
+                    "run_id": r["run_id"],
+                    "run_name": r["run_name"],
+                    "status": r["status"],
+                    "completed_count": int(r.get("completed_count") or 0),
+                    "task_count": int(r.get("task_count") or 0),
+                    "failed_count": int(r.get("failed_count") or 0),
+                    "elapsed_seconds": _compute_run_elapsed(r, now),
+                    "active_tasks": list(r.get("active_tasks") or []),
+                }
+            )
+
+        has_unread_failure = failed_tasks > 0 or any(
+            str(r.get("status") or "") in _FAILED_STATUSES or int(r.get("failed_count") or 0) > 0
+            for r in selected_runs
+        )
+
+        agent_candidates: list[tuple[int, dict[str, Any]]] = []
+        seen_agent_keys: set[str] = set()
+
+        for r in active_runs:
+            rid = str(r.get("run_id") or "")
+            for t in r.get("active_tasks") or []:
+                if not isinstance(t, dict):
+                    continue
+                st = str(t.get("status") or "")
+                if st == "running":
+                    prio = 0
+                elif st in ("failed", "verify_failed"):
+                    prio = 1
+                elif st in ("pending", "queued"):
+                    prio = 2
+                else:
+                    continue
+                tid = str(t.get("task_id") or "")
+                key = f"{rid}:{tid}"
+                if not tid or key in seen_agent_keys:
+                    continue
+                seen_agent_keys.add(key)
+                agent_candidates.append(
+                    (
+                        prio,
+                        {
+                            "key": key,
+                            "run_id": rid,
+                            "task_id": tid,
+                            "role": t.get("role"),
+                            "role_label": t.get("role_label"),
+                            "worker": t.get("worker") or "-",
+                            "status": st,
+                            "latest_title": t.get("latest_title"),
+                        },
+                    )
+                )
+
+        if len(agent_candidates) < 12:
+            store = RunStore(home_override=home_override, origin=req_origin)
+            for r in selected_runs:
+                if str(r.get("status") or "") in _ACTIVE_RUN_STATUSES:
+                    continue
+                if int(r.get("failed_count") or 0) <= 0 and str(r.get("status") or "") not in _FAILED_STATUSES:
+                    continue
+                rid = str(r.get("run_id") or "")
+                try:
+                    manifest = store.load_manifest(rid)
+                except Exception:
+                    continue
+                route_map = {rt.task_id: rt for rt in manifest.routes}
+                for task in manifest.plan.tasks:
+                    res = manifest.results.get(task.id)
+                    if res is None or res.status not in ("failed", "verify_failed"):
+                        continue
+                    key = f"{rid}:{task.id}"
+                    if key in seen_agent_keys:
+                        continue
+                    seen_agent_keys.add(key)
+                    rt = route_map.get(task.id)
+                    role = (rt.role if rt else None) or task.role or None
+                    role_label = (rt.role_label if rt else None) or None
+                    raw_title = (res.error or res.response_summary or "").strip()
+                    latest_title = security.redact_secrets(raw_title)[:120] if raw_title else None
+                    agent_candidates.append(
+                        (
+                            1,
+                            {
+                                "key": key,
+                                "run_id": rid,
+                                "task_id": task.id,
+                                "role": role,
+                                "role_label": role_label,
+                                "worker": res.worker or (rt.worker if rt else "-"),
+                                "status": res.status,
+                                "latest_title": latest_title,
+                            },
+                        )
+                    )
+                    if len(agent_candidates) >= 12:
+                        break
+                if len(agent_candidates) >= 12:
+                    break
+
+        agent_candidates.sort(key=lambda item: item[0])
+        mini_office_agents = [item[1] for item in agent_candidates[:12]]
+
+        return {
+            "origin": req_origin,
+            "active_count": active_count,
+            "running_tasks": running_tasks,
+            "queued_tasks": queued_tasks,
+            "completed_tasks": completed_tasks,
+            "failed_tasks": failed_tasks,
+            "total_tasks": total_tasks,
+            "elapsed_seconds": elapsed_seconds,
+            "has_unread_failure": has_unread_failure,
+            "pause_writes": pause_state,
+            "active_locks": active_locks,
+            "runs": capsule_runs,
+            "mini_office_agents": mini_office_agents,
+            "capsule_config": cfg["capsule"],
+            "office_fps_mode": cfg["office"]["fps_mode"],
+            "reduced_motion": cfg["appearance"]["reduced_motion"],
+            "language": cfg["appearance"]["language"],
+        }
+
+    async def index(request: Request) -> Response:
+        _ = request
+        return HTMLResponse(load_monitor_html())
+
+    async def api_state(request: Request) -> Response:
+        try:
+            req_origin = _resolve_request_origin(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        limit = _parse_int_param(request.query_params.get("limit"), 30, minimum=1, maximum=200)
+        ws_file = request.query_params.get("workspace_file")
+        raw_folders = request.query_params.getlist("workspace_folders")
+        ws_folders: list[str] = []
+        for item in raw_folders:
+            for part in str(item).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    ws_folders.append(cleaned)
+        payload = _collect_state_snapshot(
+            req_origin=req_origin,
+            limit=limit,
+            workspace_file=ws_file,
+            workspace_folders=ws_folders,
+            include_csrf=True,
+        )
+        return JSONResponse(payload)
+
+    async def api_run_detail(request: Request) -> Response:
+        try:
+            req_origin = _resolve_request_origin(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        run_id = str(request.path_params["run_id"])
+        try:
+            security.validate_safe_id(run_id, label="run_id")
+            detail = get_run_live_detail(
+                run_id,
+                home_override=home_override,
+                origin=req_origin,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except FileNotFoundError:
+            return JSONResponse({"error": f"Run not found: {run_id}"}, status_code=404)
+        return JSONResponse(security.redact_deep(detail))
+
+    async def api_task_diff(request: Request) -> Response:
+        try:
+            req_origin = _resolve_request_origin(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        run_id = str(request.path_params["run_id"])
+        task_id = str(request.path_params["task_id"])
+        try:
+            security.validate_safe_id(run_id, label="run_id")
+            security.validate_safe_id(task_id, label="task_id")
+            store = RunStore(home_override=home_override, origin=req_origin)
+            manifest_path = store.run_dir(run_id) / "manifest.json"
+            tdir = store.task_dir(run_id, task_id)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if not manifest_path.is_file() and not tdir.is_dir():
+            return JSONResponse({"error": f"Run or task not found: {run_id}/{task_id}"}, status_code=404)
+        artifacts = get_task_artifacts(
+            run_id,
+            task_id,
+            home_override=home_override,
+            origin=req_origin,
+        )
+        return JSONResponse(security.redact_deep(artifacts))
+
+    async def api_run_handoff(request: Request) -> Response:
+        try:
+            req_origin = _resolve_request_origin(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        run_id = str(request.path_params["run_id"])
+        try:
+            security.validate_safe_id(run_id, label="run_id")
+            prompt = build_handoff(
+                run_id,
+                home_override=home_override,
+                origin=req_origin,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except FileNotFoundError:
+            return JSONResponse({"error": f"Run not found: {run_id}"}, status_code=404)
+        redacted_prompt = security.redact_secrets(prompt)
+        return JSONResponse({"run_id": run_id, "handoff_prompt": redacted_prompt})
+
+    async def api_external_sessions(request: Request) -> Response:
+        try:
+            req_origin = _resolve_request_origin(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        kwargs: dict[str, Any] = {
+            "home_override": home_override,
+            "origin": req_origin,
+        }
+        raw_age = request.query_params.get("max_age_seconds")
+        if raw_age is not None and str(raw_age).strip():
+            kwargs["max_age_seconds"] = _parse_int_param(raw_age, 1800, minimum=1, maximum=86400 * 7)
+        payload = list_external_sessions(**kwargs)
+        return JSONResponse(security.redact_deep(payload))
+
+    async def api_pause(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict) or not isinstance(body.get("paused"), bool):
+            return JSONResponse({"error": "Field 'paused' (boolean) is required"}, status_code=400)
+        reason = str(body.get("reason") or "")
+        state = security.set_writes_paused(
+            body["paused"],
+            reason=reason,
+            home_override=home_override,
+        )
+        broadcaster.notify()
+        return JSONResponse({"ok": True, "pause_writes": state, **state})
+
+    async def api_rollback(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object body is required"}, status_code=400)
+        try:
+            req_origin = _resolve_request_origin(request, body_origin=body.get("origin"))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        raw_run_id = body.get("run_id")
+        if not isinstance(raw_run_id, str) or not raw_run_id.strip():
+            return JSONResponse({"error": "Field 'run_id' (non-empty string) is required"}, status_code=400)
+        run_id = raw_run_id.strip()
+        raw_task_id = body.get("task_id")
+        raw_repo = body.get("repo")
+        task_id = str(raw_task_id).strip() if raw_task_id not in (None, "") else None
+        repo = str(raw_repo).strip() if raw_repo not in (None, "") else None
+        try:
+            security.validate_safe_id(run_id, label="run_id")
+            if task_id is not None:
+                security.validate_safe_id(task_id, label="task_id")
+            report = DispatcherEngine(
+                home_override=home_override,
+                origin=req_origin,
+            ).rollback_run(run_id, task_id=task_id, repo=repo)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (FileNotFoundError, KeyError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        broadcaster.notify()
+        return JSONResponse(security.redact_deep(report))
+
+    async def api_kill_run(request: Request) -> Response:
+        try:
+            req_origin = _resolve_request_origin(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        run_id = str(request.path_params["run_id"])
+        try:
+            security.validate_safe_id(run_id, label="run_id")
+            result = kill_run_process(
+                run_id,
+                home_override=home_override,
+                origin=req_origin,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except FileNotFoundError:
+            return JSONResponse({"error": f"Run not found: {run_id}"}, status_code=404)
+        broadcaster.notify()
+        return JSONResponse(security.redact_deep(result))
+
+    async def api_monitor_config_get(request: Request) -> Response:
+        _ = request
+        return JSONResponse(load_monitor_config(home_override=home_override))
+
+    async def api_monitor_config_patch(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object body is required"}, status_code=400)
+        updated = save_monitor_config(body, home_override=home_override)
+        broadcaster.notify()
+        return JSONResponse(updated)
+
+    async def api_monitor_config_reset(request: Request) -> Response:
+        _ = request
+        defaults = reset_monitor_config(home_override=home_override)
+        broadcaster.notify()
+        return JSONResponse(defaults)
+
+    async def api_monitor_capsule(request: Request) -> Response:
+        try:
+            req_origin = _resolve_request_origin(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        payload = _collect_capsule_snapshot(
+            req_origin=req_origin,
+            limit_param=request.query_params.get("limit"),
+        )
+        return JSONResponse(payload)
+
+    async def api_monitor_overlay_diagnostics(request: Request) -> Response:
+        _ = request
+        diag = get_overlay_diagnostics(home_override=home_override)
+        return JSONResponse(diag)
+
+    async def api_monitor_overlay_authorize(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object body is required"}, status_code=400)
+        raw_host = body.get("host")
+        if not isinstance(raw_host, str) or raw_host.strip() not in SUPPORTED_OVERLAY_HOSTS:
+            return JSONResponse(
+                {"error": f"Invalid or unsupported overlay host: {raw_host!r}"},
+                status_code=400,
+            )
+        try:
+            result = authorize_overlay_host(raw_host.strip(), home_override=home_override)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        broadcaster.notify()
+        return JSONResponse(result)
+
+    async def api_monitor_focus_get(request: Request) -> Response:
+        try:
+            req_origin = _resolve_request_origin(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if str(request.query_params.get("consume") or "").strip().lower() in ("1", "true", "yes"):
+            return JSONResponse(
+                {"error": "Method Not Allowed: use POST /api/monitor/focus/consume to consume focus"},
+                status_code=405,
+            )
+        focus = _read_monitor_focus(home_override, req_origin, consume=False)
+        return JSONResponse({"origin": req_origin, "focus": focus})
+
+    async def api_monitor_focus_consume(request: Request) -> Response:
+        body: dict[str, Any] = {}
+        try:
+            raw = await request.body()
+            if raw.strip():
+                parsed = json.loads(raw.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    return JSONResponse({"error": "JSON object body is required"}, status_code=400)
+                body = parsed
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        try:
+            req_origin = _resolve_request_origin(request, body_origin=body.get("origin"))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        focus = _read_monitor_focus(home_override, req_origin, consume=True)
+        return JSONResponse({"origin": req_origin, "focus": focus})
+
+    async def api_monitor_focus_post(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object body is required"}, status_code=400)
+        try:
+            req_origin = _resolve_request_origin(request, body_origin=body.get("origin"))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        raw_run_id = body.get("run_id")
+        raw_task_id = body.get("task_id")
+        raw_workspace = body.get("workspace")
+        raw_conv_id = body.get("conversation_id")
+        raw_proj_id = body.get("project_id")
+        raw_proj_label = body.get("project_label")
+        run_id = raw_run_id.strip() if isinstance(raw_run_id, str) and raw_run_id.strip() else None
+        task_id = raw_task_id.strip() if isinstance(raw_task_id, str) and raw_task_id.strip() else None
+        workspace = raw_workspace.strip() if isinstance(raw_workspace, str) and raw_workspace.strip() else None
+        conversation_id = raw_conv_id.strip() if isinstance(raw_conv_id, str) and raw_conv_id.strip() else None
+        project_id = raw_proj_id.strip() if isinstance(raw_proj_id, str) and raw_proj_id.strip() else None
+        project_label = raw_proj_label.strip() if isinstance(raw_proj_label, str) and raw_proj_label.strip() else None
+        raw_host_id = body.get("host_id")
+        host_id = raw_host_id.strip() if isinstance(raw_host_id, str) and raw_host_id.strip() else None
+        storage_key = "antigravity_desktop" if host_id == "antigravity_desktop" else None
+        open_settings = bool(body.get("open_settings", False))
+        focus = _write_monitor_focus(
+            home_override,
+            req_origin,
+            storage_key=storage_key,
+            run_id=run_id,
+            task_id=task_id,
+            open_settings=open_settings,
+            workspace=workspace,
+            conversation_id=conversation_id,
+            project_id=project_id,
+            project_label=project_label,
+        )
+        broadcaster.notify()
+        return JSONResponse({"ok": True, "focus": focus})
+
+    async def api_events(request: Request) -> Response:
+        try:
+            req_origin = _resolve_request_origin(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        limit = _parse_int_param(request.query_params.get("limit"), 30, minimum=1, maximum=200)
+        focus_run_id = (request.query_params.get("run_id") or "").strip() or None
+        if focus_run_id is not None:
+            try:
+                security.validate_safe_id(focus_run_id, label="run_id")
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+        interval = _parse_float_param(
+            request.query_params.get("interval"),
+            default_poll,
+            minimum=0.05,
+            maximum=10.0,
+        )
+        once_flag = str(request.query_params.get("once") or "").strip().lower() in ("1", "true", "yes")
+        max_events_raw = request.query_params.get("max_events")
+        max_events: int | None = 1 if once_flag else None
+        if max_events_raw is not None and str(max_events_raw).strip():
+            max_events = _parse_int_param(max_events_raw, 1, minimum=1, maximum=1000)
+
+        loop = asyncio.get_running_loop()
+        wake_event = asyncio.Event()
+        if not broadcaster.try_register(loop, wake_event):
+            return JSONResponse(
+                {"error": "Too many concurrent SSE connections"},
+                status_code=429,
+            )
+
+        async def event_stream():
+            emitted = 0
+            last_digest: str | None = None
+            last_config_digest = _config_digest(load_monitor_config(home_override=home_override))
+            init_focus = _read_monitor_focus(home_override, req_origin, consume=False)
+            last_focus_ts: float | None = init_focus["ts"] if init_focus is not None else None
+            last_emit_ts = time.monotonic()
+            try:
+                while True:
+                    sent_this_tick = False
+                    snapshot = _collect_state_snapshot(
+                        req_origin=req_origin,
+                        limit=limit,
+                        include_csrf=False,
+                        focus_run_id=focus_run_id,
+                    )
+                    encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
+                    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+                    now = time.monotonic()
+
+                    if digest != last_digest:
+                        last_digest = digest
+                        last_emit_ts = now
+                        sent_this_tick = True
+                        emitted += 1
+                        yield _format_sse_event("state", {**snapshot, "timestamp": time.time()})
+                        if max_events is not None and emitted >= max_events:
+                            break
+
+                    cfg = load_monitor_config(home_override=home_override)
+                    cfg_digest = _config_digest(cfg)
+                    if cfg_digest != last_config_digest:
+                        last_config_digest = cfg_digest
+                        last_emit_ts = now
+                        sent_this_tick = True
+                        emitted += 1
+                        yield _format_sse_event(
+                            "config_updated",
+                            {"config": cfg, "timestamp": time.time()},
+                        )
+                        if max_events is not None and emitted >= max_events:
+                            break
+
+                    cur_focus = _read_monitor_focus(home_override, req_origin, consume=False)
+                    cur_focus_ts = cur_focus["ts"] if cur_focus is not None else None
+                    if cur_focus is not None and cur_focus_ts != last_focus_ts:
+                        last_focus_ts = cur_focus_ts
+                        last_emit_ts = now
+                        sent_this_tick = True
+                        emitted += 1
+                        yield _format_sse_event(
+                            "focus",
+                            {**cur_focus, "focus": cur_focus, "timestamp": time.time()},
+                        )
+                        if max_events is not None and emitted >= max_events:
+                            break
+                    elif cur_focus is None:
+                        last_focus_ts = None
+
+                    if not sent_this_tick and (now - last_emit_ts) >= 15.0:
+                        last_emit_ts = now
+                        yield ": keepalive\n\n"
+
+                    if await request.is_disconnected():
+                        break
+
+                    wake_event.clear()
+                    try:
+                        await asyncio.wait_for(wake_event.wait(), timeout=interval)
+                    except asyncio.TimeoutError:
+                        pass
+            except asyncio.CancelledError:
+                return
+            finally:
+                broadcaster.unregister(loop, wake_event)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-store",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def asset_mermaid_js(_request: Request) -> Response:
+        js_code = load_mermaid_bundle()
+        if not js_code:
+            return Response("// mermaid bundle not built\n", media_type="application/javascript", status_code=404)
+        return Response(
+            js_code,
+            media_type="application/javascript; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    async def asset_katex_js(_request: Request) -> Response:
+        js_code = load_katex_bundle()
+        if not js_code:
+            return Response("// katex bundle not built\n", media_type="application/javascript", status_code=404)
+        return Response(
+            js_code,
+            media_type="application/javascript; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    routes = [
+        Route("/", index, methods=["GET"]),
+        Route("/assets/mermaid.js", asset_mermaid_js, methods=["GET"]),
+        Route("/assets/katex.js", asset_katex_js, methods=["GET"]),
+        Route("/api/state", api_state, methods=["GET"]),
+        Route("/api/runs/{run_id}", api_run_detail, methods=["GET"]),
+        Route("/api/runs/{run_id}/tasks/{task_id}/diff", api_task_diff, methods=["GET"]),
+        Route("/api/runs/{run_id}/handoff", api_run_handoff, methods=["GET"]),
+        Route("/api/external-sessions", api_external_sessions, methods=["GET"]),
+        Route("/api/pause", api_pause, methods=["POST"]),
+        Route("/api/rollback", api_rollback, methods=["POST"]),
+        Route("/api/runs/{run_id}/kill", api_kill_run, methods=["POST"]),
+        Route("/api/monitor/config", api_monitor_config_get, methods=["GET"]),
+        Route("/api/monitor/config", api_monitor_config_patch, methods=["PATCH"]),
+        Route("/api/monitor/config/reset", api_monitor_config_reset, methods=["POST"]),
+        Route("/api/monitor/capsule", api_monitor_capsule, methods=["GET"]),
+        Route("/api/monitor/overlay/diagnostics", api_monitor_overlay_diagnostics, methods=["GET"]),
+        Route("/api/monitor/overlay/authorize", api_monitor_overlay_authorize, methods=["POST"]),
+        Route("/api/monitor/focus", api_monitor_focus_get, methods=["GET"]),
+        Route("/api/monitor/focus", api_monitor_focus_post, methods=["POST"]),
+        Route("/api/monitor/focus/consume", api_monitor_focus_consume, methods=["POST"]),
+        Route("/api/events", api_events, methods=["GET"]),
+    ]
+
+    app = Starlette(
+        debug=False,
+        routes=routes,
+        middleware=[Middleware(LoopbackAndCsrfMiddleware)],
+    )
+    app.state.csrf_token = expected_csrf
+    app.state.broadcaster = broadcaster
+    return app
+
+
+def _open_browser_delayed(url: str, delay_seconds: float = 0.6) -> threading.Timer:
+    timer = threading.Timer(delay_seconds, lambda: webbrowser.open(url))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def run_admin_server(
+    *,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    home_override: Path | str | None = None,
+    origin: str | None = None,
+    open_browser: bool = False,
+    log_level: str = "warning",
+) -> None:
+    """Start the pure-local loopback Admin HTTP + SSE server via uvicorn."""
+    if host != DEFAULT_HOST:
+        raise ValueError(
+            f"Admin server strictly requires loopback binding to {DEFAULT_HOST!r}; got {host!r}"
+        )
+    if not isinstance(port, int) or port < 1 or port > 65535:
+        raise ValueError(f"Invalid port: {port!r}")
+
+    try:
+        import uvicorn
+    except ImportError as exc:
+        raise RuntimeError(
+            "uvicorn is not installed in this Python interpreter. "
+            "Install admin dependencies (`pip install '.[admin]'`) or run via your project `.venv/bin/python`."
+        ) from exc
+
+    app = create_admin_app(home_override=home_override, origin=origin)
+    url = f"http://{DEFAULT_HOST}:{port}/"
+    timer: threading.Timer | None = None
+    if open_browser:
+        timer = _open_browser_delayed(url)
+    try:
+        uvicorn.run(app, host=DEFAULT_HOST, port=port, log_level=log_level)
+    finally:
+        if timer is not None:
+            timer.cancel()

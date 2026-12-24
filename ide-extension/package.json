@@ -1,0 +1,104 @@
+{
+  "name": "castrun-ide",
+  "displayName": "CastRun",
+  "description": "%ext.description%",
+  "publisher": "netizen7777",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/netizen7777/castrun.git"
+  },
+  "version": "1.0.0",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "main": "./dist/extension.js",
+  "scripts": {
+    "build": "node scripts/build-ext.mjs",
+    "test": "node --test src/bridgeClient.test.ts src/overlayIntegration.test.ts src/i18n/i18n.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "activationEvents": [
+    "onStartupFinished",
+    "onWebviewPanel:castrun.monitor"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "castrun.openMonitor",
+        "title": "%cmd.openMonitor.title%"
+      },
+      {
+        "command": "castrun.openMonitorBeside",
+        "title": "%cmd.openMonitorBeside.title%"
+      },
+      {
+        "command": "castrun.openSettings",
+        "title": "%cmd.openSettings.title%"
+      }
+    ],
+    "configuration": {
+      "title": "CastRun",
+      "properties": {
+        "castrun.repoPath": {
+          "type": "string",
+          "scope": "application",
+          "default": "~/.castrun/runtime/current",
+          "description": "%cfg.repoPath.description%"
+        },
+        "castrun.pythonPath": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "%cfg.pythonPath.description%"
+        },
+        "castrun.homeDir": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "%cfg.homeDir.description%"
+        },
+        "castrun.openFileColumn": {
+          "type": "string",
+          "enum": [
+            "beside",
+            "active"
+          ],
+          "default": "beside",
+          "description": "%cfg.openFileColumn.description%"
+        },
+        "castrun.autoOpenOnNewRun": {
+          "type": "boolean",
+          "default": false,
+          "description": "%cfg.autoOpenOnNewRun.description%"
+        },
+        "castrun.origin": {
+          "type": "string",
+          "enum": [
+            "",
+            "antigravity",
+            "cursor",
+            "codebuddy",
+            "unknown"
+          ],
+          "default": "",
+          "description": "%cfg.origin.description%"
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "@types/vscode": "^1.90.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "i18next": "^27.2.16"
+  }
+}

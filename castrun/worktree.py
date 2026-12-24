@@ -1,0 +1,425 @@
+"""Git worktree lifecycle, multi-stack environment bootstrap, and boundary auditing."""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from . import platform_utils
+from .config import get_runs_dir, load_repo_override
+from .origin import resolve_origin
+from .security import (
+    UnsafePathError,
+    assert_safe_path,
+    copy_sanitized_env_file,
+    ensure_within_dir,
+    is_repo_hooks_trusted,
+    is_writes_paused,
+    protect_runtime_env,
+    redact_secrets,
+    validate_safe_id,
+    validate_safe_repo_name,
+)
+
+
+def _git(repo_path: Path | str, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_path), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
+
+def _parse_porcelain_paths(porcelain_output: str) -> set[str]:
+    paths: set[str] = set()
+    for line in porcelain_output.splitlines():
+        if not line or len(line) < 4:
+            continue
+        entry = line[3:]
+        if " -> " in entry:
+            old_p, new_p = entry.split(" -> ", 1)
+            paths.add(old_p.strip().strip('"'))
+            paths.add(new_p.strip().strip('"'))
+        else:
+            paths.add(entry.strip().strip('"'))
+    return paths
+
+
+def path_matches_owned(file_path: str, owned_paths: list[str]) -> bool:
+    """Return True if file_path is allowed by owned_paths (prefix or glob)."""
+    if not owned_paths:
+        return True
+    norm = file_path.lstrip("./")
+    for raw_pat in owned_paths:
+        pat = raw_pat.strip().lstrip("./")
+        if not pat:
+            continue
+        if pat.endswith("/**"):
+            prefix = pat[:-3].rstrip("/")
+            if norm == prefix or norm.startswith(prefix + "/"):
+                return True
+        elif pat.endswith("/"):
+            prefix = pat.rstrip("/")
+            if norm == prefix or norm.startswith(prefix + "/"):
+                return True
+        elif any(ch in pat for ch in "*?["):
+            if fnmatch.fnmatch(norm, pat):
+                return True
+        else:
+            if norm == pat or norm.startswith(pat + "/"):
+                return True
+    return False
+
+
+def capture_git_baseline(repo_path: Path | str) -> dict[str, Any]:
+    """Capture current HEAD and dirty working-tree files for a git repository."""
+    p = Path(repo_path)
+    inside = _git(p, ["rev-parse", "--is-inside-work-tree"])
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        return {"is_git": False, "head": None, "dirty_files": set()}
+
+    head_res = _git(p, ["rev-parse", "HEAD"])
+    head = head_res.stdout.strip() if head_res.returncode == 0 else None
+    status_res = _git(p, ["status", "--porcelain=v1", "-uall"])
+    dirty = _parse_porcelain_paths(status_res.stdout) if status_res.returncode == 0 else set()
+    return {"is_git": True, "head": head, "dirty_files": dirty}
+
+
+def collect_diff_and_audit(
+    work_path: Path | str,
+    base_head: str | None,
+    owned_paths: list[str],
+    initial_dirty: set[str] | None = None,
+) -> tuple[list[str], list[str], str]:
+    """Collect changed files, out-of-bounds files, and unified diff text."""
+    p = Path(work_path)
+    inside = _git(p, ["rev-parse", "--is-inside-work-tree"])
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        return [], [], ""
+
+    pre_dirty = initial_dirty or set()
+    changed: set[str] = set()
+
+    cur_head_res = _git(p, ["rev-parse", "HEAD"])
+    cur_head = cur_head_res.stdout.strip() if cur_head_res.returncode == 0 else None
+    if base_head and cur_head and base_head != cur_head:
+        diff_names = _git(p, ["diff", "--name-only", base_head, cur_head])
+        if diff_names.returncode == 0:
+            for line in diff_names.stdout.splitlines():
+                if line.strip():
+                    changed.add(line.strip())
+
+    status_res = _git(p, ["status", "--porcelain=v1", "-uall"])
+    if status_res.returncode == 0:
+        cur_dirty = _parse_porcelain_paths(status_res.stdout)
+        changed.update(cur_dirty - pre_dirty)
+
+    sorted_changed = sorted(changed)
+    out_of_bounds = [
+        f for f in sorted_changed if not path_matches_owned(f, owned_paths)
+    ]
+
+    patch_parts: list[str] = []
+    if base_head:
+        diff_res = _git(p, ["diff", base_head])
+        if diff_res.returncode == 0 and diff_res.stdout:
+            patch_parts.append(diff_res.stdout)
+    else:
+        diff_res = _git(p, ["diff"])
+        if diff_res.returncode == 0 and diff_res.stdout:
+            patch_parts.append(diff_res.stdout)
+
+    untracked_res = _git(p, ["ls-files", "--others", "--exclude-standard"])
+    if untracked_res.returncode == 0:
+        repo_resolved = p.resolve()
+        untracked_new = [
+            f.strip()
+            for f in untracked_res.stdout.splitlines()
+            if f.strip() and f.strip() not in pre_dirty
+        ]
+        for uf in untracked_new:
+            uf_path = p / uf
+            if uf_path.is_symlink():
+                patch_parts.append(f"\n=== Untracked symlink skipped: {uf} ===\n")
+                continue
+            try:
+                resolved_uf = uf_path.resolve()
+                if not resolved_uf.is_relative_to(repo_resolved):
+                    patch_parts.append(f"\n=== Untracked file skipped (outside repo): {uf} ===\n")
+                    continue
+                assert_safe_path(resolved_uf)
+            except (OSError, UnsafePathError):
+                patch_parts.append(f"\n=== Untracked file skipped (unsafe path): {uf} ===\n")
+                continue
+            if resolved_uf.is_file():
+                try:
+                    preview = redact_secrets(
+                        resolved_uf.read_text(encoding="utf-8", errors="replace")[:4000]
+                    )
+                except Exception:
+                    preview = "<unreadable>"
+                patch_parts.append(f"\n=== Untracked file: {uf} ===\n{preview}\n")
+
+    return sorted_changed, out_of_bounds, "\n".join(patch_parts)
+
+
+def audit_read_repos(
+    read_baselines: dict[str, dict[str, Any]],
+) -> dict[str, list[str]]:
+    """Verify read-only repositories were not modified during task execution."""
+    violations: dict[str, list[str]] = {}
+    for repo_name, before in read_baselines.items():
+        if not before.get("is_git"):
+            continue
+        repo_path = Path(before["path"])
+        after = capture_git_baseline(repo_path)
+        bad_files: set[str] = set()
+        if before.get("head") and after.get("head") and before["head"] != after["head"]:
+            diff_res = _git(repo_path, ["diff", "--name-only", before["head"], after["head"]])
+            if diff_res.returncode == 0:
+                bad_files.update(line.strip() for line in diff_res.stdout.splitlines() if line.strip())
+        new_dirty = set(after.get("dirty_files", set())) - set(before.get("dirty_files", set()))
+        bad_files.update(new_dirty)
+        if bad_files:
+            violations[repo_name] = sorted(bad_files)
+    return violations
+
+
+class WorktreeManager:
+    """Manages isolated git worktrees, environment bootstrapping, and merges."""
+
+    def __init__(
+        self,
+        home_override: Path | str | None = None,
+        origin: str | None = None,
+    ) -> None:
+        self.home_override = home_override
+        self.origin = resolve_origin(origin)
+
+    def worktree_path(self, run_id: str, task_id: str, repo_name: str) -> Path:
+        safe_run_id = validate_safe_id(run_id, label="run_id")
+        safe_task_id = validate_safe_id(task_id, label="task_id")
+        safe_repo = validate_safe_repo_name(repo_name, label="repo_name")
+        runs_root = get_runs_dir(self.home_override, origin=self.origin)
+        wt_base = ensure_within_dir(runs_root, runs_root / safe_run_id, label="run_dir") / "worktrees" / safe_task_id
+        return ensure_within_dir(wt_base, wt_base / safe_repo, label="worktree_path")
+
+    @staticmethod
+    def branch_name(run_id: str, task_id: str, repo_name: str) -> str:
+        safe_task = task_id.replace(" ", "-")
+        safe_repo = repo_name.replace(" ", "-")
+        return f"agent/{run_id}/{safe_task}/{safe_repo}"
+
+    def create_worktree(
+        self,
+        repo_path: Path | str,
+        run_id: str,
+        task_id: str,
+        repo_name: str,
+        base_ref: str = "HEAD",
+    ) -> tuple[Path, str, str]:
+        """Create an isolated git worktree + branch and return (worktree_path, branch, base_head)."""
+        src = Path(repo_path).resolve()
+        head_res = _git(src, ["rev-parse", base_ref])
+        if head_res.returncode != 0:
+            raise RuntimeError(
+                f"Cannot create worktree for '{src}': repo has no valid {base_ref} ({head_res.stderr.strip()})"
+            )
+        base_head = head_res.stdout.strip()
+
+        wt_path = self.worktree_path(run_id, task_id, repo_name)
+        wt_path.parent.mkdir(parents=True, exist_ok=True)
+        branch = self.branch_name(run_id, task_id, repo_name)
+
+        res = _git(src, ["worktree", "add", "-B", branch, str(wt_path), base_head])
+        if res.returncode != 0:
+            raise RuntimeError(f"git worktree add failed for {src}: {res.stderr.strip()}")
+        return wt_path, branch, base_head
+
+    def bootstrap_worktree(
+        self,
+        src_repo: Path | str,
+        dst_worktree: Path | str,
+        strategy: str = "auto",
+        owned_paths: list[str] | None = None,
+        copy_env_files: bool = True,
+        trust_repo_hooks: bool = False,
+    ) -> dict[str, str]:
+        """Prepare ignored env files, dependencies, and optional setup hooks inside worktree.
+
+        Returns extra environment variables to inject into the worker subprocess.
+        """
+        src = assert_safe_path(Path(src_repo).resolve())
+        dst = assert_safe_path(Path(dst_worktree).resolve())
+        override = load_repo_override(src)
+        effective_strategy = str(override.get("bootstrap_strategy") or strategy or "auto")
+        extra_env: dict[str, str] = {}
+
+        if copy_env_files:
+            for item in src.iterdir():
+                if not item.name.startswith(".env") or item.name.endswith((".example", ".sample", ".template")):
+                    continue
+                if item.is_symlink():
+                    # Always check sensitive anchors first, then block any symlink escaping src
+                    assert_safe_path(item)
+                    ensure_within_dir(src, item, label="env_file")
+                    raise UnsafePathError(f"Symlinked env file is not allowed in copy_env_files: '{item}'")
+                if not item.is_file():
+                    continue
+                ensure_within_dir(src, item, label="env_file")
+                target = ensure_within_dir(dst, dst / item.name, label="env_file_dst")
+                if not target.exists():
+                    copy_sanitized_env_file(item, target)
+
+        for raw_rel in override.get("copy_files", []):
+            rel_str = str(raw_rel or "").strip()
+            if (
+                not rel_str
+                or "\x00" in rel_str
+                or rel_str.startswith(("/", "\\"))
+                or Path(rel_str).is_absolute()
+                or ".." in Path(rel_str).parts
+            ):
+                raise UnsafePathError(f"Unsafe copy_files entry in .castrun.json: {raw_rel!r}")
+            rel_parts = Path(rel_str).parts
+            cur_src = src
+            cur_dst = dst
+            for part in rel_parts:
+                cur_src = cur_src / part
+                cur_dst = cur_dst / part
+                if cur_src.is_symlink():
+                    raise UnsafePathError(f"Symlink not allowed in copy_files source: {raw_rel!r}")
+                if cur_dst.is_symlink():
+                    raise UnsafePathError(f"Symlink not allowed in copy_files destination: {raw_rel!r}")
+            src_f = assert_safe_path(ensure_within_dir(src, cur_src, label="copy_files_src"))
+            dst_f = assert_safe_path(ensure_within_dir(dst, cur_dst, label="copy_files_dst"))
+            if src_f.is_file() and not dst_f.exists():
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_f, dst_f)
+
+        touches_pkg_json = any(
+            Path(p).name == "package.json" or p.rstrip("/") == "package.json"
+            for p in (owned_paths or [])
+        )
+
+        # Node / Vue3 / TS projects
+        if (dst / "pnpm-lock.yaml").is_file() and effective_strategy != "none":
+            use_offline = effective_strategy == "pnpm-offline" or (
+                effective_strategy == "auto" and touches_pkg_json
+            )
+            if use_offline:
+                subprocess.run(
+                    ["pnpm", "install", "--offline", "--prefer-offline", "--ignore-scripts"],
+                    cwd=str(dst),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+            elif (src / "node_modules").exists() and not (dst / "node_modules").exists():
+                platform_utils.create_dir_link(src / "node_modules", dst / "node_modules")
+        elif (
+            ((dst / "package-lock.json").is_file() or (dst / "yarn.lock").is_file() or (dst / "package.json").is_file())
+            and effective_strategy in ("auto", "symlink")
+            and (src / "node_modules").exists()
+            and not (dst / "node_modules").exists()
+        ):
+            platform_utils.create_dir_link(src / "node_modules", dst / "node_modules")
+
+        # Python projects: only prepend repo .venv/bin to PATH when repo hooks are trusted
+        # so untrusted repos cannot hijack worker/git binaries via .venv/bin.
+        if ((dst / "pyproject.toml").is_file() or (dst / "requirements.txt").is_file()) and (src / ".venv").is_dir():
+            venv_dir = src / ".venv"
+            extra_env["VIRTUAL_ENV"] = str(venv_dir)
+            if trust_repo_hooks:
+                venv_bin = platform_utils.venv_bin_dir(venv_dir)
+                if venv_bin.is_dir():
+                    existing_path = os.environ.get("PATH", "")
+                    extra_env["PATH"] = (
+                        f"{venv_bin}{os.pathsep}{existing_path}" if existing_path else str(venv_bin)
+                    )
+
+        setup_cmd = override.get("setup_cmd")
+        if setup_cmd:
+            hooks_trusted = is_repo_hooks_trusted(
+                src,
+                home_override=self.home_override,
+                explicit_trust=trust_repo_hooks,
+            )
+            if hooks_trusted and not is_writes_paused(self.home_override):
+                subprocess.run(
+                    str(setup_cmd),
+                    shell=True,
+                    cwd=str(dst),
+                    env=protect_runtime_env({**os.environ, **extra_env}, os.environ),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+
+        return extra_env
+
+    @staticmethod
+    def commit_worktree_changes(
+        worktree_path: Path | str,
+        files: list[str],
+        message: str,
+    ) -> tuple[bool, str]:
+        """Stage and commit specific worker-changed files inside a worktree before merge."""
+        wt = Path(worktree_path)
+        if not wt.exists() or not files:
+            return True, "No uncommitted files to stage"
+        add_res = _git(wt, ["add", "--", *files])
+        if add_res.returncode != 0:
+            return False, (add_res.stderr or add_res.stdout).strip()
+        diff_cached = _git(wt, ["diff", "--cached", "--quiet"])
+        if diff_cached.returncode == 0:
+            return True, "Nothing new staged"
+        commit_res = _git(wt, ["commit", "--no-verify", "-m", message])
+        if commit_res.returncode != 0:
+            return False, (commit_res.stderr or commit_res.stdout).strip()
+        return True, commit_res.stdout.strip()
+
+    @staticmethod
+    def merge_worktree_branch(repo_path: Path | str, branch_name: str) -> tuple[bool, str]:
+        """Merge a task worktree branch back into the repository's current branch."""
+        src = Path(repo_path).resolve()
+        res = _git(src, ["merge", "--no-ff", branch_name, "-m", f"Merge {branch_name}"])
+        if res.returncode != 0:
+            return False, (res.stderr or res.stdout).strip()
+        return True, res.stdout.strip()
+
+    @staticmethod
+    def remove_worktree(
+        repo_path: Path | str,
+        worktree_path: Path | str,
+        branch_name: str | None = None,
+        delete_branch: bool = True,
+    ) -> list[str]:
+        """Remove a git worktree and optionally delete its temporary branch."""
+        errors: list[str] = []
+        src = Path(repo_path).resolve()
+        wt = Path(worktree_path)
+        if wt.exists():
+            res = _git(src, ["worktree", "remove", "--force", str(wt)])
+            if res.returncode != 0:
+                try:
+                    shutil.rmtree(wt)
+                except Exception as exc:
+                    errors.append(f"Failed to remove {wt}: {exc}")
+        _git(src, ["worktree", "prune"])
+        if delete_branch and branch_name:
+            br_res = _git(src, ["branch", "-D", branch_name])
+            if br_res.returncode != 0 and "not found" not in br_res.stderr:
+                errors.append(f"Failed to delete branch {branch_name}: {br_res.stderr.strip()}")
+        return errors

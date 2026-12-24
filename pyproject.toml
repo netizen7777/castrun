@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "castrun"
+version = "1.0.0"
+description = "Local-first multi-agent coding orchestrator for CLI and ACP coding agents"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.11"
+authors = [
+    { name = "netizen7777", email = "373111373+netizen7777@users.noreply.github.com" },
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/netizen7777/castrun"
+Repository = "https://github.com/netizen7777/castrun"
+Issues = "https://github.com/netizen7777/castrun/issues"
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.0.0"]
+admin = ["starlette>=0.37.0", "uvicorn>=0.29.0"]
+all = ["mcp>=1.0.0", "starlette>=0.37.0", "uvicorn>=0.29.0"]
+
+[project.scripts]
+castrun = "castrun.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["castrun*"]
+
+[tool.setuptools.package-data]
+castrun = ["rules/*.md", "scenes/*.md", "agents.json", "ui/monitor.html", "ui/mermaid.js", "ui/katex.js", "locales/*.json"]

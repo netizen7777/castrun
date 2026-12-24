@@ -1,0 +1,1650 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+
+import {
+  CdpClient,
+  PortProbeCache,
+  fetchJsonLoopback,
+} from '../cdp-client.mjs';
+import {
+  HOST_SPECS,
+  SUPPORTED_HOST_IDS,
+  buildPanelOpenPlan,
+  classifyHostTarget,
+  getHostDevToolsPortPaths,
+  openExternalUrl,
+  readDevToolsActivePort,
+} from '../hosts.mjs';
+import {
+  AdminLoopbackProxy,
+  OverlayDaemon,
+  atomicWriteJson,
+  parseCliArgs,
+  pruneDeadOwners,
+} from '../daemon.mjs';
+import {
+  REVEAL_HOOK_NAME,
+  RPC_BINDING_NAME,
+  UNMOUNT_HOOK_NAME,
+  UPDATE_HOOK_NAME,
+} from '../capsule-inject.mjs';
+import {
+  buildLocalHandoff,
+  clearLocalManifestCache,
+  collectLocalCapsuleSnapshot,
+  killLocalRun,
+  readLocalPauseWritesState,
+  redactLocalSecrets,
+  writeLocalPauseWritesState,
+} from '../local-store.mjs';
+
+class FakeWebSocket {
+  constructor(url, onSend) {
+    this.url = url;
+    this.readyState = 0;
+    this.sent = [];
+    this._onSend = onSend || null;
+    this._listeners = new Map();
+    queueMicrotask(() => {
+      if (this.readyState === 0) {
+        this.readyState = 1;
+        this._dispatch('open', {});
+      }
+    });
+  }
+
+  addEventListener(event, fn) {
+    let set = this._listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this._listeners.set(event, set);
+    }
+    set.add(fn);
+  }
+
+  removeEventListener(event, fn) {
+    const set = this._listeners.get(event);
+    if (set) set.delete(fn);
+  }
+
+  send(raw) {
+    const parsed = JSON.parse(raw);
+    this.sent.push(parsed);
+    if (this._onSend) {
+      this._onSend(parsed, this);
+    }
+  }
+
+  emitServerMessage(obj) {
+    this._dispatch('message', { data: JSON.stringify(obj) });
+  }
+
+  close() {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this._dispatch('close', { code: 1000 });
+  }
+
+  _dispatch(event, payload) {
+    const set = this._listeners.get(event);
+    if (!set) return;
+    for (const fn of [...set]) {
+      fn(payload);
+    }
+  }
+}
+
+function makeTempDir(prefix = 'castrun-overlay-test-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+// ---------------------------------------------------------------------------
+// 1. cdp-client.mjs tests
+// ---------------------------------------------------------------------------
+
+test('fetchJsonLoopback fetches JSON over 127.0.0.1 and handles HTTP errors and timeouts', async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/json/list') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 't1', type: 'page' }]));
+      return;
+    }
+    if (req.url === '/fail') {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'boom' }));
+      return;
+    }
+    if (req.url === '/slow') {
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{}');
+        }
+      }, 400);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const list = await fetchJsonLoopback(port, '/json/list', { timeoutMs: 1000 });
+    assert.deepEqual(list, [{ id: 't1', type: 'page' }]);
+
+    await assert.rejects(
+      () => fetchJsonLoopback(port, '/fail', { timeoutMs: 1000 }),
+      (err) => err.status === 500,
+    );
+
+    await assert.rejects(
+      () => fetchJsonLoopback(port, '/slow', { timeoutMs: 40 }),
+      (err) => err.code === 'ETIMEDOUT',
+    );
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('PortProbeCache negatively caches failed ports until TTL expires', async () => {
+  let now = 1000;
+  const cache = new PortProbeCache({ negativeTtlMs: 15000, now: () => now });
+
+  let probeCalls = 0;
+  const failingProbe = async () => {
+    probeCalls += 1;
+    throw new Error('ECONNREFUSED');
+  };
+
+  const first = await cache.probe(9222, failingProbe);
+  assert.equal(first.ok, false);
+  assert.equal(first.cached, false);
+  assert.equal(probeCalls, 1);
+  assert.equal(cache.isDead(9222), true);
+
+  // Within 15s TTL: must short-circuit without calling probeFn
+  now += 14999;
+  const second = await cache.probe(9222, failingProbe);
+  assert.equal(second.ok, false);
+  assert.equal(second.cached, true);
+  assert.equal(probeCalls, 1);
+
+  // At/after 15s TTL: re-probe is allowed and success clears negative cache
+  now += 1;
+  assert.equal(cache.isDead(9222), false);
+  const third = await cache.probe(9222, async () => {
+    probeCalls += 1;
+    return [{ id: 'ok' }];
+  });
+  assert.equal(third.ok, true);
+  assert.equal(third.cached, false);
+  assert.deepEqual(third.value, [{ id: 'ok' }]);
+  assert.equal(probeCalls, 2);
+  assert.equal(cache.isDead(9222), false);
+});
+
+test('CdpClient sends commands, dispatches events, handles CDP errors and close cleanup', async () => {
+  let socketRef = null;
+  const client = new CdpClient({
+    webSocketFactory: (url) => {
+      socketRef = new FakeWebSocket(url, (msg, ws) => {
+        if (msg.method === 'Runtime.evaluate' && msg.params.expression === 'THROW') {
+          ws.emitServerMessage({ id: msg.id, error: { code: -32000, message: 'eval failed' } });
+          return;
+        }
+        if (msg.method === 'Never.Responds') {
+          return;
+        }
+        ws.emitServerMessage({ id: msg.id, result: { ok: true, method: msg.method } });
+      });
+      return socketRef;
+    },
+  });
+
+  await client.connect('ws://127.0.0.1:9222/devtools/page/1');
+  assert.equal(client.connected, true);
+
+  const events = [];
+  const off = client.on('Runtime.bindingCalled', (params) => events.push(params));
+
+  await client.enableRuntime();
+  await client.addBinding(RPC_BINDING_NAME);
+  await client.addScriptOnNewDocument('window.__boot = 1;');
+  const evalRes = await client.evaluate('1 + 1');
+  assert.equal(evalRes.method, 'Runtime.evaluate');
+
+  assert.deepEqual(
+    socketRef.sent.map((m) => m.method),
+    [
+      'Runtime.enable',
+      'Runtime.addBinding',
+      'Page.addScriptToEvaluateOnNewDocument',
+      'Runtime.evaluate',
+    ],
+  );
+
+  await assert.rejects(() => client.evaluate('THROW'), /eval failed/);
+
+  socketRef.emitServerMessage({
+    method: 'Runtime.bindingCalled',
+    params: { name: RPC_BINDING_NAME, payload: '{"action":"refresh"}' },
+  });
+  assert.equal(events.length, 1);
+  assert.equal(events[0].name, RPC_BINDING_NAME);
+  off();
+
+  const hanging = client.send('Never.Responds', {});
+  client.close();
+  await assert.rejects(() => hanging, /closed/i);
+  assert.equal(client.connected, false);
+});
+
+// ---------------------------------------------------------------------------
+// 2. hosts.mjs tests
+// ---------------------------------------------------------------------------
+
+test('HOST_SPECS covers all 5 hosts with cross-platform DevToolsActivePort paths', () => {
+  assert.deepEqual(SUPPORTED_HOST_IDS, [
+    'antigravity_desktop',
+    'antigravity_ide',
+    'cursor',
+    'codebuddy',
+    'vscode',
+  ]);
+
+  assert.equal(HOST_SPECS.antigravity_desktop.origin, 'antigravity');
+  assert.equal(HOST_SPECS.antigravity_ide.origin, 'antigravity');
+  assert.equal(HOST_SPECS.cursor.scheme, 'cursor');
+  assert.equal(HOST_SPECS.codebuddy.scheme, 'codebuddy');
+  assert.equal(HOST_SPECS.vscode.scheme, 'vscode');
+
+  assert.deepEqual(
+    getHostDevToolsPortPaths('codebuddy', { platform: 'darwin', homeDir: '/Users/alice' }),
+    [
+      '/Users/alice/Library/Application Support/CodeBuddy CN/DevToolsActivePort',
+      '/Users/alice/Library/Application Support/CodeBuddy/DevToolsActivePort',
+    ],
+  );
+  assert.deepEqual(
+    getHostDevToolsPortPaths('vscode', {
+      platform: 'win32',
+      homeDir: 'C:\\Users\\alice',
+      env: { APPDATA: 'C:\\Users\\alice\\AppData\\Roaming' },
+    }),
+    ['C:\\Users\\alice\\AppData\\Roaming\\Code\\DevToolsActivePort'],
+  );
+  assert.deepEqual(
+    getHostDevToolsPortPaths('cursor', {
+      platform: 'linux',
+      homeDir: '/home/alice',
+      env: { XDG_CONFIG_HOME: '/home/alice/.cfg' },
+    }),
+    ['/home/alice/.cfg/Cursor/DevToolsActivePort'],
+  );
+});
+
+test('readDevToolsActivePort parses valid files and rejects invalid/missing ones', () => {
+  const dir = makeTempDir();
+  try {
+    const validFile = path.join(dir, 'DevToolsActivePort');
+    fs.writeFileSync(validFile, '9333\n/devtools/browser/abc-123\n', 'utf8');
+    assert.deepEqual(readDevToolsActivePort(validFile), {
+      port: 9333,
+      wsPath: '/devtools/browser/abc-123',
+    });
+
+    const singleLine = path.join(dir, 'single');
+    fs.writeFileSync(singleLine, '9222\n', 'utf8');
+    assert.deepEqual(readDevToolsActivePort(singleLine), {
+      port: 9222,
+      wsPath: null,
+    });
+
+    const invalidPort = path.join(dir, 'bad');
+    fs.writeFileSync(invalidPort, '99999\n/devtools/browser/x\n', 'utf8');
+    assert.equal(readDevToolsActivePort(invalidPort), null);
+
+    assert.equal(readDevToolsActivePort(path.join(dir, 'missing')), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('classifyHostTarget accepts main workbench pages and filters out devtools/webviews/workers', () => {
+  const workbench = classifyHostTarget('cursor', {
+    id: 'page-1',
+    type: 'page',
+    title: 'castrun — Cursor',
+    url: 'vscode-file://vscode-app/Applications/Cursor.app/workbench.html',
+    webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/page-1',
+  });
+  assert.deepEqual(workbench, {
+    hostId: 'cursor',
+    origin: 'cursor',
+    title: 'castrun — Cursor',
+    url: 'vscode-file://vscode-app/Applications/Cursor.app/workbench.html',
+    wsUrl: 'ws://127.0.0.1:9222/devtools/page/page-1',
+    targetId: 'page-1',
+  });
+
+  const antigravityMain = classifyHostTarget('antigravity_desktop', {
+    id: 'ag-1',
+    type: 'page',
+    title: 'Antigravity',
+    url: 'file:///Applications/Antigravity.app/Contents/Resources/app/index.html',
+    webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/ag-1',
+  });
+  assert.equal(antigravityMain?.origin, 'antigravity');
+
+  // Must exclude devtools, webviews, extensions, workers, embedded frames
+  const rejectedTargets = [
+    {
+      id: 'dt',
+      type: 'page',
+      title: 'DevTools',
+      url: 'devtools://devtools/bundled/inspector.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/dt',
+    },
+    {
+      id: 'wv1',
+      type: 'page',
+      title: 'Monitor',
+      url: 'vscode-webview://12345/index.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/wv1',
+    },
+    {
+      id: 'wv2',
+      type: 'page',
+      title: 'Webview Frame',
+      url: 'https://example.local/webview/index.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/wv2',
+    },
+    {
+      id: 'wk',
+      type: 'service_worker',
+      title: 'SW',
+      url: 'vscode-file://vscode-app/sw.js',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/wk',
+    },
+    {
+      id: 'child',
+      type: 'page',
+      parentId: 'page-1',
+      title: 'Embedded',
+      url: 'http://127.0.0.1:28891/',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/child',
+    },
+  ];
+  for (const t of rejectedTargets) {
+    assert.equal(classifyHostTarget('vscode', t), null);
+  }
+});
+
+test('buildPanelOpenPlan routes browser vs auto across all 5 hosts', () => {
+  const browserPlan = buildPanelOpenPlan({
+    hostId: 'cursor',
+    origin: 'cursor',
+    clickTarget: 'browser',
+    adminPort: 28891,
+    runId: 'run-1',
+    taskId: 't-2',
+    openSettings: true,
+  });
+  assert.deepEqual(browserPlan, {
+    strategy: 'browser',
+    url: 'http://127.0.0.1:28891/?origin=cursor&run=run-1&task=t-2&settings=1',
+  });
+
+  for (const [hostId, scheme] of [
+    ['cursor', 'cursor'],
+    ['codebuddy', 'codebuddy'],
+    ['vscode', 'vscode'],
+  ]) {
+    const plan = buildPanelOpenPlan({
+      hostId,
+      clickTarget: 'auto',
+      adminPort: 28891,
+      runId: 'r9',
+    });
+    assert.equal(plan.strategy, 'ide_uri');
+    assert.equal(plan.uri, `${scheme}://netizen7777.castrun-ide/open?origin=${scheme}&run=r9`);
+    assert.equal(plan.fallbackUrl, `http://127.0.0.1:28891/?origin=${scheme}&run=r9`);
+  }
+
+  const cbCn = buildPanelOpenPlan({
+    hostId: 'codebuddy',
+    clickTarget: 'auto',
+    adminPort: 28891,
+    runId: 'r-cn',
+    portFile: '/Users/alice/Library/Application Support/CodeBuddy CN/DevToolsActivePort',
+  });
+  assert.equal(cbCn.strategy, 'ide_uri');
+  assert.equal(cbCn.uri, 'codebuddycn://netizen7777.castrun-ide/open?origin=codebuddy&run=r-cn');
+
+  const agDesktop = buildPanelOpenPlan({
+    hostId: 'antigravity_desktop',
+    clickTarget: 'auto',
+    adminPort: 28891,
+    runId: 'r1',
+  });
+  assert.deepEqual(agDesktop, {
+    strategy: 'focus_and_reveal',
+    fallbackUrl: 'http://127.0.0.1:28891/?origin=antigravity&run=r1',
+  });
+
+  const agIde = buildPanelOpenPlan({
+    hostId: 'antigravity_ide',
+    clickTarget: 'auto',
+    adminPort: 28891,
+    openSettings: true,
+  });
+  assert.deepEqual(agIde, {
+    strategy: 'focus_and_reveal',
+    uri: 'antigravity-ide://netizen7777.castrun-ide/open?origin=antigravity&settings=1',
+    fallbackUrl: 'http://127.0.0.1:28891/?origin=antigravity&settings=1',
+  });
+});
+
+test('openExternalUrl uses argv arrays with shell:false and rejects unsafe schemes', async () => {
+  const calls = [];
+  const spawnMock = (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    const ee = new EventEmitter();
+    ee.unref = () => {};
+    queueMicrotask(() => ee.emit('spawn'));
+    return ee;
+  };
+
+  await openExternalUrl('cursor://netizen7777.castrun-ide/open?origin=cursor', 'darwin', {
+    spawnImpl: spawnMock,
+  });
+  await openExternalUrl('antigravity-ide://netizen7777.castrun-ide/open?origin=antigravity', 'darwin', {
+    spawnImpl: spawnMock,
+  });
+  await openExternalUrl('http://127.0.0.1:28891/?origin=vscode', 'linux', {
+    spawnImpl: spawnMock,
+  });
+  await openExternalUrl('http://127.0.0.1:28891/?origin=codebuddy', 'win32', {
+    spawnImpl: spawnMock,
+  });
+
+  assert.equal(calls.length, 4);
+  assert.equal(calls[0].cmd, 'open');
+  assert.deepEqual(calls[0].args, ['cursor://netizen7777.castrun-ide/open?origin=cursor']);
+  assert.equal(calls[0].opts.shell, false);
+
+  assert.equal(calls[1].cmd, 'open');
+  assert.deepEqual(calls[1].args, ['antigravity-ide://netizen7777.castrun-ide/open?origin=antigravity']);
+  assert.equal(calls[1].opts.shell, false);
+
+  assert.equal(calls[2].cmd, 'xdg-open');
+  assert.deepEqual(calls[2].args, ['http://127.0.0.1:28891/?origin=vscode']);
+  assert.equal(calls[2].opts.shell, false);
+
+  assert.equal(calls[3].cmd, 'powershell.exe');
+  assert.deepEqual(calls[3].args, [
+    '-NoProfile',
+    '-NonInteractive',
+    '-Command',
+    'Start-Process -FilePath $env:CASTRUN_OPEN_URL',
+  ]);
+  assert.equal(calls[3].opts.shell, false);
+  assert.equal(calls[3].opts.env.CASTRUN_OPEN_URL, 'http://127.0.0.1:28891/?origin=codebuddy');
+
+  await assert.rejects(() => openExternalUrl('javascript:alert(1)', 'darwin', { spawnImpl: spawnMock }));
+  await assert.rejects(() => openExternalUrl('http://127.0.0.1/\nrm -rf /', 'darwin', { spawnImpl: spawnMock }));
+});
+
+// ---------------------------------------------------------------------------
+// 3. daemon.mjs: AdminLoopbackProxy, pruneDeadOwners, CLI & OverlayDaemon
+// ---------------------------------------------------------------------------
+
+test('parseCliArgs and pruneDeadOwners handle flags and dead/duplicate PIDs', () => {
+  const parsed = parseCliArgs([
+    '--home', '/tmp/h',
+    '--port', '29999',
+    '--standalone',
+    '--grace-ms', '2500',
+  ]);
+  assert.deepEqual(parsed, {
+    home: '/tmp/h',
+    port: 29999,
+    standalone: true,
+    graceMs: 2500,
+  });
+
+  const alive = new Set([101, 202]);
+  const owners = pruneDeadOwners(
+    [
+      { kind: 'admin', pid: 101, registered_at: '2026-12-22T00:00:00Z' },
+      { kind: 'admin', pid: 101, registered_at: '2026-12-22T00:00:01Z' },
+      { kind: 'ide', pid: 999 },
+      { kind: 'mcp', pid: 202 },
+      { kind: '', pid: 101 },
+      { kind: 'bad', pid: -5 },
+    ],
+    (pid) => alive.has(pid),
+  );
+  assert.deepEqual(owners, [
+    { kind: 'admin', pid: 101, registered_at: '2026-12-22T00:00:00Z' },
+    { kind: 'mcp', pid: 202 },
+  ]);
+});
+
+test('AdminLoopbackProxy fetches CSRF token, attaches X-CSRF-Token, and retries once on 403', async () => {
+  const calls = [];
+  let activeToken = 'tok-v1';
+  let pauseAttempts = 0;
+
+  const fetchMock = async (url, init = {}) => {
+    calls.push({ url, method: init.method || 'GET', headers: init.headers || {}, body: init.body });
+
+    if (url.endsWith('/api/state?limit=1')) {
+      return {
+        status: 200,
+        text: async () => JSON.stringify({ csrf_token: activeToken }),
+      };
+    }
+
+    if (url.endsWith('/api/pause')) {
+      pauseAttempts += 1;
+      const provided = init.headers['X-CSRF-Token'];
+      // Simulate server restart / token rotation on second call
+      if (pauseAttempts === 2) {
+        activeToken = 'tok-v2';
+        return {
+          status: 403,
+          text: async () => JSON.stringify({ error: 'Forbidden: invalid or missing X-CSRF-Token' }),
+        };
+      }
+      if (provided !== activeToken) {
+        return {
+          status: 403,
+          text: async () => JSON.stringify({ error: 'Forbidden' }),
+        };
+      }
+      return {
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, paused: JSON.parse(init.body).paused }),
+      };
+    }
+
+    return { status: 404, text: async () => '{"error":"not found"}' };
+  };
+
+  const proxy = new AdminLoopbackProxy({ port: 28891, fetchImpl: fetchMock });
+
+  // First write: fetches tok-v1 then POST /api/pause
+  const res1 = await proxy.setPauseWrites(true, 'manual');
+  assert.equal(res1.ok, true);
+  assert.equal(proxy.csrfToken, 'tok-v1');
+  assert.equal(calls[0].url, 'http://127.0.0.1:28891/api/state?limit=1');
+  assert.equal(calls[1].headers['X-CSRF-Token'], 'tok-v1');
+
+  // Second write: receives 403 -> refreshes tok-v2 -> retries once and succeeds
+  const res2 = await proxy.setPauseWrites(false);
+  assert.equal(res2.ok, true);
+  assert.equal(res2.paused, false);
+  assert.equal(proxy.csrfToken, 'tok-v2');
+  assert.equal(calls.filter((c) => c.url.endsWith('/api/state?limit=1')).length, 2);
+  assert.equal(calls[calls.length - 1].headers['X-CSRF-Token'], 'tok-v2');
+});
+
+test('OverlayDaemon mounts hosts, handles all RPC actions, writes status, and unmounts/exits after owner grace period', async () => {
+  const homeDir = makeTempDir();
+  const hostFilesDir = makeTempDir('castrun-hosts-');
+  let now = 1_700_000_000_000;
+
+  try {
+    const cursorPortFile = path.join(hostFilesDir, 'cursor-port');
+    const agDesktopPortFile = path.join(hostFilesDir, 'ag-desktop-port');
+    const deadVscodePortFile = path.join(hostFilesDir, 'vscode-port');
+    fs.writeFileSync(cursorPortFile, '9222\n/devtools/browser/c1\n', 'utf8');
+    fs.writeFileSync(agDesktopPortFile, '9223\n/devtools/browser/ag1\n', 'utf8');
+    fs.writeFileSync(deadVscodePortFile, '9999\n/devtools/browser/dead\n', 'utf8');
+
+    const alivePids = new Set([5001, 6001]); // 5001 = daemon, 6001 = owner
+    atomicWriteJson(path.join(homeDir, 'overlay-daemon.lock'), {
+      pid: null,
+      admin_port: 28891,
+      standalone: false,
+      owners: [
+        { kind: 'admin', pid: 6001, registered_at: '2026-12-22T00:00:00Z' },
+        { kind: 'dead-ide', pid: 99999 },
+      ],
+    });
+
+    const apiCalls = [];
+    const fetchMock = async (url, init = {}) => {
+      const method = init.method || 'GET';
+      const body = init.body ? JSON.parse(init.body) : null;
+      apiCalls.push({ method, url, headers: init.headers || {}, body });
+
+      if (url.includes('/api/state?limit=1')) {
+        return { status: 200, text: async () => JSON.stringify({ csrf_token: 'csrf-ok' }) };
+      }
+      if (url.includes('/api/monitor/config')) {
+        return {
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              capsule: {
+                enabled: true,
+                click_target: 'auto',
+                hosts: {
+                  antigravity_desktop: true,
+                  antigravity_ide: true,
+                  cursor: true,
+                  codebuddy: true,
+                  vscode: true,
+                },
+              },
+            }),
+        };
+      }
+      if (url.includes('/api/monitor/capsule')) {
+        const origin = new URL(url).searchParams.get('origin') || 'local';
+        return {
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              origin,
+              active_count: 1,
+              runs: [{ run_id: 'run-42', status: 'running' }],
+            }),
+        };
+      }
+      if (url.includes('/api/pause')) {
+        assert.equal(init.headers['X-CSRF-Token'], 'csrf-ok');
+        return { status: 200, text: async () => JSON.stringify({ ok: true, paused: body.paused }) };
+      }
+      if (url.includes('/api/runs/run-42/kill')) {
+        assert.equal(init.headers['X-CSRF-Token'], 'csrf-ok');
+        return { status: 200, text: async () => JSON.stringify({ ok: true, killed: true }) };
+      }
+      if (url.includes('/api/runs/run-42/handoff')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({ run_id: 'run-42', handoff_prompt: 'HANDOFF-TEXT' }),
+        };
+      }
+      if (url.includes('/api/monitor/focus')) {
+        assert.equal(init.headers['X-CSRF-Token'], 'csrf-ok');
+        return { status: 200, text: async () => JSON.stringify({ ok: true, focus: body }) };
+      }
+      return { status: 404, text: async () => '{}' };
+    };
+
+    const targetProbeCounts = new Map();
+    const fetchTargetsFn = async (port) => {
+      targetProbeCounts.set(port, (targetProbeCounts.get(port) || 0) + 1);
+      if (port === 9222) {
+        return [
+          {
+            id: 'cursor-main',
+            type: 'page',
+            title: 'castrun — Cursor',
+            url: 'vscode-file://vscode-app/workbench.html',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/cursor-main',
+          },
+          {
+            id: 'cursor-dt',
+            type: 'page',
+            title: 'DevTools',
+            url: 'devtools://devtools/bundled/inspector.html',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/cursor-dt',
+          },
+        ];
+      }
+      if (port === 9223) {
+        return [
+          {
+            id: 'ag-main',
+            type: 'page',
+            title: 'Antigravity',
+            url: 'file:///Applications/Antigravity.app/index.html',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/ag-main',
+          },
+        ];
+      }
+      throw new Error(`ECONNREFUSED ${port}`);
+    };
+
+    const socketsByUrl = new Map();
+    const createCdpClient = () =>
+      new CdpClient({
+        webSocketFactory: (url) => {
+          const ws = new FakeWebSocket(url, (msg, sock) => {
+            sock.emitServerMessage({ id: msg.id, result: {} });
+          });
+          socketsByUrl.set(url, ws);
+          return ws;
+        },
+      });
+
+    const openedUrls = [];
+    const openExternalUrlFn = async (url) => {
+      openedUrls.push(url);
+      if (url.startsWith('cursor://')) {
+        throw new Error('protocol handler missing');
+      }
+      return { ok: true };
+    };
+
+    const clipboardWrites = [];
+    const writeClipboardFn = async (text) => {
+      clipboardWrites.push(text);
+    };
+
+    const exitCalls = [];
+    const daemon = new OverlayDaemon({
+      homeDir,
+      adminPort: 28891,
+      standalone: false,
+      graceMs: 10000,
+      pid: 5001,
+      now: () => now,
+      isPidAlive: (pid) => alivePids.has(pid),
+      fetchImpl: fetchMock,
+      fetchTargetsFn,
+      getHostPortPathsFn: (hostId) => {
+        if (hostId === 'cursor') return [cursorPortFile];
+        if (hostId === 'antigravity_desktop') return [agDesktopPortFile];
+        if (hostId === 'vscode') return [deadVscodePortFile];
+        return [path.join(hostFilesDir, `${hostId}-missing`)];
+      },
+      createCdpClient,
+      openExternalUrlFn,
+      writeClipboardFn,
+      onExit: (code, reason) => exitCalls.push({ code, reason }),
+    });
+
+    const lockRes = daemon.acquireLock();
+    assert.equal(lockRes.acquired, true);
+    assert.equal(lockRes.owners.length, 1);
+    assert.equal(lockRes.owners[0].pid, 6001);
+
+    await daemon.scanAndMountHosts();
+
+    // Verify status file written atomically with expected schema
+    const status = JSON.parse(fs.readFileSync(path.join(homeDir, 'overlay-status.json'), 'utf8'));
+    assert.equal(status.pid, 5001);
+    assert.equal(status.admin_port, 28891);
+    assert.equal(typeof status.updated_at, 'string');
+    assert.deepEqual(status.mounted_hosts, ['antigravity_desktop', 'cursor']);
+    assert.equal(status.hosts.cursor.mounted, true);
+    assert.equal(status.hosts.antigravity_desktop.mounted, true);
+    assert.equal(status.hosts.vscode.status, 'stale_port');
+    assert.equal(status.hosts.codebuddy.status, 'port_disabled');
+
+    // Second scan immediately afterwards should NOT re-probe dead port 9999 due to negative cache
+    await daemon.scanAndMountHosts();
+    assert.equal(targetProbeCounts.get(9999), 1);
+
+    // Verify Runtime.addBinding and inject script were sent to cursor page
+    const cursorWs = socketsByUrl.get('ws://127.0.0.1:9222/devtools/page/cursor-main');
+    const agWs = socketsByUrl.get('ws://127.0.0.1:9223/devtools/page/ag-main');
+    assert.ok(cursorWs);
+    assert.ok(agWs);
+    assert.ok(cursorWs.sent.some((m) => m.method === 'Runtime.addBinding' && m.params.name === RPC_BINDING_NAME));
+    assert.ok(cursorWs.sent.some((m) => m.method === 'Page.addScriptToEvaluateOnNewDocument'));
+    assert.ok(cursorWs.sent.some((m) => m.method === 'Runtime.evaluate' && m.params.expression.includes('castrun-topbar-capsule-root')));
+
+    // Test all RPC actions via Runtime.bindingCalled
+    const cursorSession = daemon.sessions.get('cursor:cursor-main');
+    const agSession = daemon.sessions.get('antigravity_desktop:ag-main');
+
+    // refresh
+    const refreshRes = await daemon.handleBindingCalled(cursorSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({ action: 'refresh', origin: 'cursor' }),
+    });
+    assert.equal(refreshRes.handled, true);
+    assert.ok(cursorWs.sent.some((m) => m.method === 'Runtime.evaluate' && m.params.expression.includes(UPDATE_HOOK_NAME)));
+
+    // togglePause
+    const pauseRes = await daemon.handleBindingCalled(cursorSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({ action: 'togglePause', paused: true, origin: 'cursor' }),
+    });
+    assert.equal(pauseRes.handled, true);
+    assert.equal(pauseRes.result.paused, true);
+
+    // killRun
+    const killRes = await daemon.handleBindingCalled(cursorSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({ action: 'killRun', runId: 'run-42', origin: 'cursor' }),
+    });
+    assert.equal(killRes.handled, true);
+    assert.equal(killRes.result.killed, true);
+
+    // copyHandoff
+    const copyRes = await daemon.handleBindingCalled(cursorSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({ action: 'copyHandoff', runId: 'run-42', origin: 'cursor' }),
+    });
+    assert.equal(copyRes.handled, true);
+    assert.deepEqual(clipboardWrites, ['HANDOFF-TEXT']);
+
+    // openPanel on cursor: tries cursor:// URI and does not silently fall back to localhost browser
+    const openCursorRes = await daemon.handleBindingCalled(cursorSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({ action: 'openPanel', origin: 'cursor', runId: 'run-42', taskId: 't-1' }),
+    });
+    assert.equal(openCursorRes.handled, true);
+    assert.equal(openCursorRes.outcome.usedFallback, false);
+    assert.equal(
+      openedUrls[openedUrls.length - 1],
+      'cursor://netizen7777.castrun-ide/open?origin=cursor&run=run-42&task=t-1',
+    );
+
+    // openSettings on antigravity_desktop: posts focus and stays in-host without launching localhost browser
+    const urlsBeforeAg = openedUrls.length;
+    const openSettingsRes = await daemon.handleBindingCalled(agSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({ action: 'openSettings', origin: 'antigravity' }),
+    });
+    assert.equal(openSettingsRes.handled, true);
+    assert.ok(apiCalls.some((c) => c.url.includes('/api/monitor/focus') && c.body.open_settings === true));
+    assert.equal(openSettingsRes.outcome.usedFallback, false);
+    assert.equal(openedUrls.length, urlsBeforeAg);
+
+    // Lease check while owner 6001 is alive -> keep_alive
+    const leaseAlive = await daemon.checkLease();
+    assert.equal(leaseAlive.action, 'keep_alive');
+
+    // Owner 6001 exits -> starts 10s grace period
+    alivePids.delete(6001);
+    const leaseStart = await daemon.checkLease();
+    assert.equal(leaseStart.action, 'grace_started');
+    assert.equal(exitCalls.length, 0);
+
+    // 9.5s later -> still waiting, no unmount yet
+    now += 9500;
+    const leaseWait = await daemon.checkLease();
+    assert.equal(leaseWait.action, 'grace_waiting');
+    assert.equal(exitCalls.length, 0);
+
+    // Past 10s grace -> must call window.__castrunOverlayUnmount?.() on all targets, clean lock, and exit
+    now += 600;
+    const leaseDone = await daemon.checkLease();
+    assert.equal(leaseDone.action, 'shutdown');
+    assert.equal(exitCalls.length, 1);
+    assert.deepEqual(exitCalls[0], { code: 0, reason: 'lease_expired' });
+
+    assert.ok(
+      cursorWs.sent.some(
+        (m) => m.method === 'Runtime.evaluate' && m.params.expression === `window.${UNMOUNT_HOOK_NAME}?.()`,
+      ),
+    );
+    assert.ok(
+      agWs.sent.some(
+        (m) => m.method === 'Runtime.evaluate' && m.params.expression === `window.${UNMOUNT_HOOK_NAME}?.()`,
+      ),
+    );
+    assert.equal(fs.existsSync(path.join(homeDir, 'overlay-daemon.lock')), false);
+
+    const finalStatus = JSON.parse(fs.readFileSync(path.join(homeDir, 'overlay-status.json'), 'utf8'));
+    assert.deepEqual(finalStatus.mounted_hosts, []);
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(hostFilesDir, { recursive: true, force: true });
+  }
+});
+
+test('OverlayDaemon respects singleton lock conflict and standalone mode keeps daemon alive with 0 owners', async () => {
+  const homeDir = makeTempDir();
+  let now = 5000;
+  try {
+    atomicWriteJson(path.join(homeDir, 'overlay-daemon.lock'), {
+      pid: 7777,
+      admin_port: 28891,
+      standalone: false,
+      owners: [],
+    });
+
+    const contender = new OverlayDaemon({
+      homeDir,
+      pid: 8888,
+      isPidAlive: (pid) => pid === 7777,
+    });
+    const res = await contender.start();
+    assert.equal(res.started, false);
+    assert.equal(res.reason, 'already_running');
+    assert.equal(res.existingPid, 7777);
+
+    // Standalone daemon with no owners must NOT shut down even past graceMs
+    const exitCalls = [];
+    const standaloneDaemon = new OverlayDaemon({
+      homeDir,
+      pid: 9001,
+      standalone: true,
+      graceMs: 1000,
+      now: () => now,
+      isPidAlive: (pid) => pid === 9001,
+      onExit: (c, r) => exitCalls.push({ c, r }),
+    });
+    assert.equal(standaloneDaemon.acquireLock().acquired, true);
+    const l1 = await standaloneDaemon.checkLease();
+    assert.equal(l1.action, 'keep_alive');
+    now += 60000;
+    const l2 = await standaloneDaemon.checkLease();
+    assert.equal(l2.action, 'keep_alive');
+    assert.equal(exitCalls.length, 0);
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('OverlayDaemon forwards language snapshot field and pushes updates when appearance.language changes', async () => {
+  const homeDir = makeTempDir('castrun-lang-');
+  const hostFilesDir = makeTempDir('castrun-lang-hosts-');
+  try {
+    const cursorPortFile = path.join(hostFilesDir, 'cursor-port');
+    fs.writeFileSync(cursorPortFile, '9222\n/devtools/browser/lang\n', 'utf8');
+
+    let remoteConfigAvailable = true;
+    let currentLang = 'zh-CN';
+    let capsuleSnapLang = undefined;
+
+    const fetchMock = async (url) => {
+      if (url.includes('/api/monitor/config')) {
+        if (!remoteConfigAvailable) {
+          throw new Error('admin unavailable');
+        }
+        return {
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              appearance: { language: currentLang },
+              capsule: { enabled: true, hosts: { cursor: true } },
+            }),
+        };
+      }
+      if (url.includes('/api/monitor/capsule')) {
+        const payload = { origin: 'cursor', active_count: 1, runs: [{ run_id: 'r1', status: 'running' }] };
+        if (capsuleSnapLang !== undefined) {
+          payload.language = capsuleSnapLang;
+        }
+        return { status: 200, text: async () => JSON.stringify(payload) };
+      }
+      return { status: 404, text: async () => '{}' };
+    };
+
+    const socketsByUrl = new Map();
+    const daemon = new OverlayDaemon({
+      homeDir,
+      adminPort: 28891,
+      fetchImpl: fetchMock,
+      fetchTargetsFn: async () => [
+        {
+          id: 'cursor-main',
+          type: 'page',
+          title: 'castrun — Cursor',
+          url: 'vscode-file://vscode-app/workbench.html',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/cursor-main',
+        },
+      ],
+      getHostPortPathsFn: (hostId) =>
+        hostId === 'cursor' ? [cursorPortFile] : [path.join(hostFilesDir, `${hostId}-missing`)],
+      createCdpClient: () =>
+        new CdpClient({
+          webSocketFactory: (url) => {
+            const ws = new FakeWebSocket(url, (msg, sock) => {
+              sock.emitServerMessage({ id: msg.id, result: {} });
+            });
+            socketsByUrl.set(url, ws);
+            return ws;
+          },
+        }),
+    });
+
+    // 1. Initial mount injects snapshot containing language: "zh-CN"
+    await daemon.scanAndMountHosts();
+    const ws = socketsByUrl.get('ws://127.0.0.1:9222/devtools/page/cursor-main');
+    assert.ok(ws);
+    const injectEval = ws.sent.find(
+      (m) => m.method === 'Runtime.evaluate' && m.params.expression.includes('INITIAL_OPTIONS')
+    );
+    assert.ok(injectEval);
+    assert.match(injectEval.params.expression, /"language":"zh-CN"/);
+
+    const isUpdateCall = (m) =>
+      m.method === 'Runtime.evaluate' &&
+      m.params.expression.startsWith(`window.${UPDATE_HOOK_NAME}?.(`);
+
+    // 2. Changing remote config appearance.language triggers immediate push refresh on scan
+    currentLang = 'en';
+    await daemon.scanAndMountHosts();
+    const updateEvals = ws.sent.filter(isUpdateCall);
+    assert.equal(updateEvals.length, 1);
+    assert.match(updateEvals[0].params.expression, /"language":"en"/);
+
+    // 3. Fallback to local monitor.json when remote config is unreachable
+    remoteConfigAvailable = false;
+    atomicWriteJson(path.join(homeDir, 'monitor.json'), {
+      appearance: { language: 'auto' },
+      capsule: { enabled: true, hosts: { cursor: true } },
+    });
+    await daemon.pollAndPushState();
+    const afterFallback = ws.sent.filter(isUpdateCall);
+    assert.equal(afterFallback.length, 2);
+    assert.match(afterFallback[1].params.expression, /"language":"auto"/);
+
+    // 4. Snapshot language from /api/monitor/capsule is forwarded when config omits appearance.language
+    remoteConfigAvailable = true;
+    currentLang = undefined;
+    capsuleSnapLang = 'zh-CN';
+    await daemon.pollAndPushState();
+    const afterSnapLang = ws.sent.filter(isUpdateCall);
+    assert.equal(afterSnapLang.length, 3);
+    assert.match(afterSnapLang[2].params.expression, /"language":"zh-CN"/);
+
+    await daemon.shutdown('test_done');
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(hostFilesDir, { recursive: true, force: true });
+  }
+});
+
+test('OverlayDaemon reveals Antigravity Desktop aux pane in-host without launching external browser', async () => {
+  const homeDir = makeTempDir('castrun-ag-reveal-home-');
+  const openedUrls = [];
+  const focusPosts = [];
+  const evalCalls = [];
+
+  try {
+    const fakeSession = {
+      hostId: 'antigravity_desktop',
+      origin: 'antigravity',
+      client: {
+        connected: true,
+        async evaluate(expr, opts) {
+          evalCalls.push({ expr, opts });
+          return { result: { value: { ok: true, mode: 'aux_tab' } } };
+        },
+      },
+    };
+
+    const daemon = new OverlayDaemon({
+      homeDir,
+      standalone: true,
+      adminProxy: {
+        async getMonitorConfig() {
+          return { capsule: { enabled: true, click_target: 'auto' } };
+        },
+        async postFocus(payload) {
+          focusPosts.push(payload);
+          return { ok: true };
+        },
+      },
+      openExternalUrlFn: async (url) => {
+        openedUrls.push(url);
+        return { ok: true };
+      },
+    });
+
+    const res = await daemon.handleBindingCalled(fakeSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({
+        action: 'openSettings',
+        origin: 'antigravity',
+      }),
+    });
+
+    assert.equal(res.handled, true);
+    assert.equal(focusPosts.length, 1);
+    assert.equal(focusPosts[0].openSettings, true);
+    assert.equal(evalCalls.length, 1);
+    assert.match(evalCalls[0].expr, new RegExp(REVEAL_HOOK_NAME));
+    assert.equal(evalCalls[0].opts.awaitPromise, true);
+    assert.equal(res.outcome.opened, 'host_pane');
+    assert.equal(res.outcome.usedFallback, false);
+    assert.deepEqual(openedUrls, [], 'must not open external browser when host aux pane reveal succeeds');
+
+    // When host reveal fails under click_target=auto, must NOT pop an external localhost browser
+    fakeSession.client.evaluate = async () => ({ result: { value: { ok: false, reason: 'not_found' } } });
+    const noFallbackRes = await daemon.handleBindingCalled(fakeSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({
+        action: 'openPanel',
+        origin: 'antigravity',
+      }),
+    });
+    assert.equal(noFallbackRes.outcome.usedFallback, false);
+    assert.equal(noFallbackRes.outcome.opened, null);
+    assert.deepEqual(openedUrls, [], 'must not launch external localhost browser under auto click_target');
+
+    // When Admin Server is down (MCP-only Antigravity Desktop mode), fallback writes state/monitor_focus.json locally
+    daemon.adminProxy.postFocus = async () => {
+      throw new Error('ECONNREFUSED');
+    };
+    fakeSession.client.evaluate = async () => ({ result: { value: { ok: true, mode: 'aux_plugins_menu' } } });
+    const offlineSettingsRes = await daemon.handleBindingCalled(fakeSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({
+        action: 'openSettings',
+        origin: 'antigravity',
+        conversationId: 'conv-sample-01',
+        projectLabel: 'sample-app',
+      }),
+    });
+    assert.equal(offlineSettingsRes.outcome.opened, 'host_pane');
+    const focusFile = path.join(homeDir, 'state', 'monitor_focus.json');
+    assert.equal(fs.existsSync(focusFile), true);
+    const focusMap = JSON.parse(fs.readFileSync(focusFile, 'utf8'));
+    assert.equal(focusMap.antigravity_desktop?.open_settings, true);
+    assert.equal(focusMap.antigravity_desktop?.conversation_id, 'conv-sample-01');
+    assert.equal(focusMap.antigravity, undefined, 'desktop focus must stay isolated from Antigravity IDE');
+    const desktopCtxFile = path.join(homeDir, 'state', 'antigravity_desktop_context.json');
+    assert.equal(fs.existsSync(desktopCtxFile), true);
+    const desktopCtx = JSON.parse(fs.readFileSync(desktopCtxFile, 'utf8'));
+    assert.equal(desktopCtx.conversation_id, 'conv-sample-01');
+    assert.equal(desktopCtx.project_label, 'sample-app');
+
+    // syncWorkspaceContext updates sticky desktop context file without overwriting monitor_focus
+    const syncRes = await daemon.handleBindingCalled(fakeSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({
+        action: 'syncWorkspaceContext',
+        origin: 'antigravity',
+        conversationId: 'conv-castrun-02',
+        projectLabel: '[castrun]demo-workspace',
+      }),
+    });
+    assert.equal(syncRes.handled, true);
+    assert.equal(syncRes.persisted, true);
+    const desktopCtx2 = JSON.parse(fs.readFileSync(desktopCtxFile, 'utf8'));
+    assert.equal(desktopCtx2.conversation_id, 'conv-castrun-02');
+    assert.equal(desktopCtx2.project_label, '[castrun]demo-workspace');
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('OverlayDaemon self-heals when injected capsule is unmounted externally or lost on page reload', async () => {
+  const homeDir = makeTempDir('castrun-heal-home-');
+  const hostFilesDir = makeTempDir('castrun-heal-hosts-');
+  try {
+    const cursorPortFile = path.join(hostFilesDir, 'cursor-port');
+    fs.writeFileSync(cursorPortFile, '9222\n/devtools/browser/heal\n', 'utf8');
+
+    let mountedInPage = false;
+    let activeCount = 0;
+
+    const fetchMock = async (url) => {
+      if (url.includes('/api/monitor/config')) {
+        return {
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              appearance: { language: 'zh-CN' },
+              capsule: { enabled: true, hosts: { cursor: true } },
+            }),
+        };
+      }
+      if (url.includes('/api/monitor/capsule')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({ origin: 'cursor', active_count: activeCount, runs: [] }),
+        };
+      }
+      return { status: 404, text: async () => '{}' };
+    };
+
+    const socketsByUrl = new Map();
+    const daemon = new OverlayDaemon({
+      homeDir,
+      adminPort: 28891,
+      fetchImpl: fetchMock,
+      fetchTargetsFn: async () => [
+        {
+          id: 'cursor-main',
+          type: 'page',
+          title: 'castrun — Cursor',
+          url: 'vscode-file://vscode-app/workbench.html',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/cursor-main',
+        },
+      ],
+      getHostPortPathsFn: (hostId) =>
+        hostId === 'cursor' ? [cursorPortFile] : [path.join(hostFilesDir, `${hostId}-missing`)],
+      createCdpClient: () =>
+        new CdpClient({
+          webSocketFactory: (url) => {
+            const ws = new FakeWebSocket(url, (msg, sock) => {
+              if (msg.method === 'Runtime.evaluate') {
+                const expr = String(msg.params?.expression || '');
+                if (expr.includes('INITIAL_OPTIONS')) {
+                  mountedInPage = true;
+                  sock.emitServerMessage({ id: msg.id, result: { result: { type: 'undefined' } } });
+                  return;
+                }
+                if (expr.includes('getElementById')) {
+                  sock.emitServerMessage({
+                    id: msg.id,
+                    result: { result: { type: 'boolean', value: mountedInPage } },
+                  });
+                  return;
+                }
+                if (expr.startsWith(`window.${UPDATE_HOOK_NAME}?.(`)) {
+                  sock.emitServerMessage({
+                    id: msg.id,
+                    result: { result: { type: 'boolean', value: mountedInPage } },
+                  });
+                  return;
+                }
+              }
+              sock.emitServerMessage({ id: msg.id, result: {} });
+            });
+            socketsByUrl.set(url, ws);
+            return ws;
+          },
+        }),
+    });
+
+    // 1. Initial mount enables Page domain and injects capsule
+    await daemon.scanAndMountHosts();
+    const ws = socketsByUrl.get('ws://127.0.0.1:9222/devtools/page/cursor-main');
+    assert.ok(ws);
+    assert.equal(mountedInPage, true);
+    assert.ok(ws.sent.some((m) => m.method === 'Page.enable'));
+    const countInjects = () =>
+      ws.sent.filter((m) => m.method === 'Runtime.evaluate' && m.params.expression.includes('INITIAL_OPTIONS')).length;
+    assert.equal(countInjects(), 1);
+
+    // 2. Simulate external unmount / window reload wiping hook & DOM while WS stays open
+    mountedInPage = false;
+    await daemon.scanAndMountHosts();
+    assert.equal(mountedInPage, true, 'scanAndMountHosts must detect missing capsule and re-inject');
+    assert.equal(countInjects(), 2);
+
+    // 3. Simulate loss right before a state push -> pollAndPushState must also self-heal
+    mountedInPage = false;
+    activeCount = 1;
+    await daemon.pollAndPushState();
+    assert.equal(mountedInPage, true, 'pollAndPushState must re-inject when update hook is missing');
+    assert.equal(countInjects(), 3);
+
+    await daemon.shutdown('test_done');
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(hostFilesDir, { recursive: true, force: true });
+  }
+});
+
+test('OverlayDaemon does not mark target mounted when inject Runtime.evaluate throws exceptionDetails', async () => {
+  const homeDir = makeTempDir('castrun-exc-home-');
+  const hostFilesDir = makeTempDir('castrun-exc-hosts-');
+  try {
+    const cursorPortFile = path.join(hostFilesDir, 'cursor-port');
+    fs.writeFileSync(cursorPortFile, '9222\n/devtools/browser/exc\n', 'utf8');
+
+    const daemon = new OverlayDaemon({
+      homeDir,
+      adminPort: 28891,
+      fetchImpl: async () => ({ status: 404, text: async () => '{}' }),
+      fetchTargetsFn: async () => [
+        {
+          id: 'cursor-err',
+          type: 'page',
+          title: 'castrun — Cursor',
+          url: 'vscode-file://vscode-app/workbench.html',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/cursor-err',
+        },
+      ],
+      getHostPortPathsFn: (hostId) =>
+        hostId === 'cursor' ? [cursorPortFile] : [path.join(hostFilesDir, `${hostId}-missing`)],
+      createCdpClient: () =>
+        new CdpClient({
+          webSocketFactory: (url) =>
+            new FakeWebSocket(url, (msg, sock) => {
+              if (msg.method === 'Runtime.evaluate' && String(msg.params?.expression || '').includes('INITIAL_OPTIONS')) {
+                sock.emitServerMessage({
+                  id: msg.id,
+                  result: {
+                    result: { type: 'object', subtype: 'error' },
+                    exceptionDetails: { text: 'Uncaught Error: boom' },
+                  },
+                });
+                return;
+              }
+              sock.emitServerMessage({ id: msg.id, result: {} });
+            }),
+        }),
+    });
+
+    await daemon.scanAndMountHosts();
+    assert.equal(daemon.sessions.size, 0);
+    const status = JSON.parse(fs.readFileSync(path.join(homeDir, 'overlay-status.json'), 'utf8'));
+    assert.equal(status.hosts.cursor.mounted, false);
+    assert.equal(status.hosts.cursor.targets, 0);
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(hostFilesDir, { recursive: true, force: true });
+  }
+});
+
+test('collectLocalCapsuleSnapshot aggregates active runs, recent history, locks, mini agents, and pause state', () => {
+  const homeDir = makeTempDir('castrun-local-snap-');
+  clearLocalManifestCache();
+  try {
+    const runsRoot = path.join(homeDir, 'runs', 'antigravity');
+
+    // 1. Active run with running task, event tail (with secret), and browser lock
+    const activeRunDir = path.join(runsRoot, 'run-active');
+    fs.mkdirSync(path.join(activeRunDir, 'tasks', 't1'), { recursive: true });
+    fs.writeFileSync(path.join(activeRunDir, 'runner.pid'), '424242\n', 'utf8');
+    fs.writeFileSync(
+      path.join(activeRunDir, 'manifest.json'),
+      JSON.stringify({
+        run_id: 'run-active',
+        run_name: 'feature-alpha',
+        status: 'running',
+        created_at: '2026-12-23T10:00:00Z',
+        updated_at: '2026-12-23T10:01:00Z',
+        origin: 'antigravity',
+        plan: {
+          run_name: 'feature-alpha',
+          tasks: [
+            { id: 't1', role: 'qa', resource_locks: ['browser'], depends_on: [] },
+            { id: 't2', role: 'builder', resource_locks: [], depends_on: ['t1'] },
+          ],
+        },
+        routes: [
+          { task_id: 't1', worker: 'antigravity', model: 'm1', role: 'qa', role_label: 'QA' },
+          { task_id: 't2', worker: 'cursor', model: 'm2', role: 'builder', role_label: 'Builder' },
+        ],
+        results: {},
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(activeRunDir, 'tasks', 't1', 'status.json'),
+      JSON.stringify({ status: 'running', worker: 'antigravity', model: 'm1', started_at: 1798020030 }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(activeRunDir, 'tasks', 't1', 'events.jsonl'),
+      `${JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', text_delta: 'auth Bearer supersecrettoken123456' } })}\n`,
+      'utf8',
+    );
+
+    // 2. Older completed_with_errors run (populates failed mini agent)
+    const failedRunDir = path.join(runsRoot, 'run-failed');
+    fs.mkdirSync(failedRunDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(failedRunDir, 'manifest.json'),
+      JSON.stringify({
+        run_id: 'run-failed',
+        run_name: 'fix-beta',
+        status: 'completed_with_errors',
+        created_at: '2026-12-23T09:00:00Z',
+        updated_at: '2026-12-23T09:05:00Z',
+        origin: 'antigravity',
+        plan: {
+          run_name: 'fix-beta',
+          tasks: [
+            { id: 'f1', role: 'builder', depends_on: [] },
+            { id: 'f2', role: 'reviewer', depends_on: [] },
+          ],
+        },
+        routes: [
+          { task_id: 'f1', worker: 'antigravity', model: 'm1', role: 'builder', role_label: 'Builder' },
+          { task_id: 'f2', worker: 'codebuddy', model: 'm2', role: 'reviewer', role_label: 'Reviewer' },
+        ],
+        results: {
+          f1: { task_id: 'f1', status: 'completed', worker: 'antigravity', model: 'm1', duration_seconds: 12 },
+          f2: {
+            task_id: 'f2',
+            status: 'verify_failed',
+            worker: 'codebuddy',
+            model: 'm2',
+            error: 'verify failed with sk-abcdefghijklmnopqrstuv',
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    // 3. Pause state
+    writeLocalPauseWritesState(homeDir, true, 'maintenance', Date.parse('2026-12-23T10:02:00Z'));
+
+    const snap = collectLocalCapsuleSnapshot({
+      homeDir,
+      origin: 'antigravity',
+      config: {
+        capsule: { enabled: true, hover: { recent_runs_limit: 3 } },
+        office: { fps_mode: 'eco' },
+        appearance: { reduced_motion: 'never', language: 'en' },
+      },
+      nowMs: Date.parse('2026-12-23T10:02:00Z'),
+      isPidAlive: (pid) => pid === 424242,
+    });
+
+    assert.equal(snap.origin, 'antigravity');
+    assert.equal(snap.active_count, 1);
+    assert.equal(snap.running_tasks, 1);
+    assert.equal(snap.queued_tasks, 1);
+    assert.equal(snap.total_tasks, 2);
+    assert.equal(snap.elapsed_seconds, 120);
+    assert.equal(snap.has_unread_failure, true);
+    assert.equal(snap.pause_writes.paused, true);
+    assert.equal(snap.pause_writes.reason, 'maintenance');
+    assert.equal(snap.active_locks.length, 1);
+    assert.equal(snap.active_locks[0].lock, 'browser');
+    assert.equal(snap.runs.length, 2);
+    assert.equal(snap.runs[0].run_id, 'run-active');
+    assert.equal(snap.runs[1].run_id, 'run-failed');
+    assert.equal(snap.runs[1].completed_count, 1);
+    assert.equal(snap.runs[1].failed_count, 1);
+    assert.equal(snap.runs[1].elapsed_seconds, 300);
+    assert.equal(snap.office_fps_mode, 'eco');
+    assert.equal(snap.reduced_motion, 'never');
+    assert.equal(snap.language, 'en');
+
+    // Mini agents ordered by priority: running (t1) -> verify_failed (f2) -> pending (t2)
+    assert.equal(snap.mini_office_agents.length, 3);
+    assert.equal(snap.mini_office_agents[0].task_id, 't1');
+    assert.match(snap.mini_office_agents[0].latest_title, /\[REDACTED\]/);
+    assert.doesNotMatch(snap.mini_office_agents[0].latest_title, /supersecrettoken/);
+    assert.equal(snap.mini_office_agents[1].task_id, 'f2');
+    assert.match(snap.mini_office_agents[1].latest_title, /\[REDACTED\]/);
+    assert.equal(snap.mini_office_agents[2].task_id, 't2');
+
+    // Corrupted pause_writes.json fails closed
+    fs.writeFileSync(path.join(homeDir, 'state', 'pause_writes.json'), '{bad json', 'utf8');
+    const corrupted = readLocalPauseWritesState(homeDir);
+    assert.equal(corrupted.paused, true);
+    assert.match(corrupted.reason, /Corrupted/);
+
+    // Secret redaction helper covers query params and bearer tokens
+    assert.equal(
+      redactLocalSecrets('https://example.test?api_key=secret123&ok=1'),
+      'https://example.test?api_key=[REDACTED]&ok=1',
+    );
+  } finally {
+    clearLocalManifestCache();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('OverlayDaemon falls back to local disk for snapshots and quick actions when Admin Server is down', async () => {
+  const homeDir = makeTempDir('castrun-offline-home-');
+  const hostFilesDir = makeTempDir('castrun-offline-hosts-');
+  clearLocalManifestCache();
+  try {
+    const portFile = path.join(hostFilesDir, 'antigravity-port');
+    fs.writeFileSync(portFile, '52098\n/devtools/browser/offline\n', 'utf8');
+
+    const runDir = path.join(homeDir, 'runs', 'antigravity', 'run-offline-1');
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, 'runner.pid'), '889900\n', 'utf8');
+    fs.writeFileSync(
+      path.join(runDir, 'manifest.json'),
+      JSON.stringify({
+        run_id: 'run-offline-1',
+        run_name: 'offline-demo',
+        status: 'running',
+        created_at: '2026-12-23T11:00:00Z',
+        updated_at: '2026-12-23T11:00:30Z',
+        origin: 'antigravity',
+        plan: {
+          run_name: 'offline-demo',
+          tasks: [{ id: 't1', role: 'builder', context_files: ['docs/spec.md'], depends_on: [] }],
+        },
+        routes: [{ task_id: 't1', worker: 'antigravity', model: 'm1', role: 'builder', role_label: 'Builder' }],
+        results: {},
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(homeDir, 'monitor.json'),
+      JSON.stringify({
+        capsule: { enabled: true, hover: { recent_runs_limit: 3 } },
+        appearance: { language: 'zh-CN' },
+      }),
+      'utf8',
+    );
+
+    const evals = [];
+    const clipboardWrites = [];
+    const killedPids = [];
+
+    const daemon = new OverlayDaemon({
+      homeDir,
+      adminPort: 28891,
+      now: () => Date.parse('2026-12-23T11:01:00Z'),
+      isPidAlive: (pid) => pid === 889900,
+      terminatePid: (pid) => {
+        killedPids.push(pid);
+        return true;
+      },
+      fetchImpl: async () => {
+        const err = new Error('connect ECONNREFUSED 127.0.0.1:28891');
+        err.code = 'ECONNREFUSED';
+        throw err;
+      },
+      fetchTargetsFn: async () => [
+        {
+          id: 'ag-offline-1',
+          type: 'page',
+          title: 'Antigravity',
+          url: 'file:///Applications/Antigravity.app/Contents/Resources/app/index.html',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:52098/devtools/page/ag-offline-1',
+        },
+      ],
+      getHostPortPathsFn: (hostId) =>
+        hostId === 'antigravity_desktop'
+          ? [portFile]
+          : [path.join(hostFilesDir, `${hostId}-missing`)],
+      writeClipboardFn: async (text) => {
+        clipboardWrites.push(text);
+        return { ok: true };
+      },
+      createCdpClient: () =>
+        new CdpClient({
+          webSocketFactory: (url) =>
+            new FakeWebSocket(url, (msg, sock) => {
+              if (msg.method === 'Runtime.evaluate') {
+                evals.push(String(msg.params?.expression || ''));
+              }
+              sock.emitServerMessage({ id: msg.id, result: { result: { type: 'boolean', value: true } } });
+            }),
+        }),
+    });
+
+    await daemon.scanAndMountHosts();
+    assert.equal(daemon.sessions.size, 1);
+
+    // Initial injected snapshot should contain the local run instead of empty fallback
+    const initialInject = evals.find((expr) => expr.includes('INITIAL_OPTIONS'));
+    assert.ok(initialInject, 'expected initial inject expression');
+    assert.match(initialInject, /"run_id":"run-offline-1"/);
+    assert.match(initialInject, /"run_name":"offline-demo"/);
+    assert.match(initialInject, /"active_count":1/);
+
+    const session = [...daemon.sessions.values()][0];
+
+    // togglePause falls back to writing state/pause_writes.json
+    const pauseRes = await daemon.handleBindingCalled(session, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({ action: 'togglePause', paused: true, reason: 'local-pause', origin: 'antigravity' }),
+    });
+    assert.equal(pauseRes.handled, true);
+    assert.equal(pauseRes.result.fallback, 'local');
+    assert.equal(readLocalPauseWritesState(homeDir).paused, true);
+
+    // copyHandoff falls back to buildLocalHandoff
+    const handoffRes = await daemon.handleBindingCalled(session, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({ action: 'copyHandoff', runId: 'run-offline-1', origin: 'antigravity' }),
+    });
+    assert.equal(handoffRes.handled, true);
+    assert.match(handoffRes.handoffPrompt, /run-offline-1/);
+    assert.match(handoffRes.handoffPrompt, /docs\/spec\.md/);
+    assert.equal(clipboardWrites.length, 1);
+    assert.equal(clipboardWrites[0], handoffRes.handoffPrompt);
+
+    // killRun falls back to killLocalRun, terminates PID, and updates manifest.json
+    const killRes = await daemon.handleBindingCalled(session, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({ action: 'killRun', runId: 'run-offline-1', origin: 'antigravity' }),
+    });
+    assert.equal(killRes.handled, true);
+    assert.equal(killRes.result.killed, true);
+    assert.equal(killRes.result.fallback, 'local');
+    assert.deepEqual(killedPids, [889900]);
+
+    const updatedManifest = JSON.parse(fs.readFileSync(path.join(runDir, 'manifest.json'), 'utf8'));
+    assert.equal(updatedManifest.status, 'failed');
+    assert.equal(updatedManifest.results.t1.status, 'failed');
+
+    // Direct buildLocalHandoff on now-terminal run lists task result summary
+    const terminalHandoff = buildLocalHandoff({
+      homeDir,
+      origin: 'antigravity',
+      runId: 'run-offline-1',
+    });
+    assert.match(terminalHandoff.handoff_prompt, /status=failed/);
+    assert.match(terminalHandoff.handoff_prompt, /castrun inspect run-offline-1 --origin antigravity/);
+
+    // Direct killLocalRun on zombie active run archives without terminating
+    const zombieDir = path.join(homeDir, 'runs', 'antigravity', 'run-zombie');
+    fs.mkdirSync(zombieDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(zombieDir, 'manifest.json'),
+      JSON.stringify({
+        run_id: 'run-zombie',
+        run_name: 'zombie',
+        status: 'running',
+        plan: { tasks: [{ id: 'z1' }] },
+        routes: [],
+        results: {},
+      }),
+      'utf8',
+    );
+    const zombieRes = killLocalRun({
+      homeDir,
+      origin: 'antigravity',
+      runId: 'run-zombie',
+      isPidAlive: () => false,
+    });
+    assert.equal(zombieRes.killed, false);
+    assert.equal(zombieRes.archived, true);
+    assert.equal(zombieRes.status, 'failed');
+
+    await daemon.shutdown('test_done');
+  } finally {
+    clearLocalManifestCache();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(hostFilesDir, { recursive: true, force: true });
+  }
+});

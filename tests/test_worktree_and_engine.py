@@ -1,0 +1,522 @@
+"""Integration tests for worktree management, DAG engine, fallback, and locking."""
+
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from castrun.config import DEFAULT_CONFIG, init_origin_config, save_config
+from castrun.engine import DispatcherEngine, _resolve_npm_registry_env
+from castrun.models import PlanSpec, TaskSpec
+from castrun.runners.base import ProcessResult
+
+
+def _init_git_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo_dir), check=True)
+    (repo_dir / "src").mkdir(exist_ok=True)
+    (repo_dir / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo_dir / ".env.local").write_text("SECRET=1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src/app.py"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo_dir), check=True)
+
+
+class TestWorktreeAndEngine(unittest.TestCase):
+    def test_single_direct_vs_concurrent_worktree_upgrade_and_audits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / ".castrun"
+            repo_w = root / "repo-write"
+            repo_r = root / "repo-read"
+            _init_git_repo(repo_w)
+            _init_git_repo(repo_r)
+
+            ws_file = root / "demo.code-workspace"
+            ws_file.write_text(
+                json.dumps({"folders": [{"path": str(repo_w)}, {"path": str(repo_r)}]}),
+                encoding="utf-8",
+            )
+            save_config(
+                {**DEFAULT_CONFIG, "default_track": "default"},
+                home_override=home,
+            )
+            engine = DispatcherEngine(home_override=home)
+
+            # Single task -> direct mode
+            single_plan = PlanSpec(
+                run_name="single",
+                tasks=[
+                    TaskSpec(
+                        id="only-one",
+                        workspace=str(ws_file),
+                        write_repos=["repo-write"],
+                        read_repos=["repo-read"],
+                        prompt="edit app.py",
+                    )
+                ],
+            )
+            with patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")):
+                _, routes = engine.resolve_plan(single_plan)
+            self.assertEqual(routes[0].isolation, "direct")
+            self.assertFalse(routes[0].auto_upgraded_worktree)
+
+            # Two concurrent tasks writing same repo -> auto-upgraded to worktree
+            parallel_plan = PlanSpec(
+                run_name="parallel-conflict",
+                tasks=[
+                    TaskSpec(
+                        id="task-a",
+                        workspace=str(ws_file),
+                        write_repos=["repo-write"],
+                        read_repos=["repo-read"],
+                        owned_paths=["src/app.py"],
+                        prompt="edit app.py",
+                        verify_cmd="python3 -c 'import sys; sys.exit(0)'",
+                    ),
+                    TaskSpec(
+                        id="task-b",
+                        workspace=str(ws_file),
+                        write_repos=["repo-write"],
+                        read_repos=["repo-read"],
+                        owned_paths=["src/other.py"],
+                        prompt="create other.py",
+                    ),
+                ],
+            )
+            with patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")):
+                _, p_routes = engine.resolve_plan(parallel_plan)
+            self.assertTrue(all(r.isolation == "worktree" and r.auto_upgraded_worktree for r in p_routes))
+
+            async def _fake_execute(runner, ctx, events_path, stderr_path, resume_session_id=None):
+                events_path.parent.mkdir(parents=True, exist_ok=True)
+                events_path.write_text('{"ok":true}\n', encoding="utf-8")
+                stderr_path.write_text("", encoding="utf-8")
+                wt_dir = Path(ctx.primary_dir)
+                if ctx.task_id == "task-a":
+                    # Edit allowed file AND an out-of-bounds file
+                    (wt_dir / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+                    (wt_dir / "README_EXTRA.md").write_text("oob\n", encoding="utf-8")
+                    # Simulate accidental modification of read-only repo
+                    (repo_r / "README_VIOLATION.txt").write_text("oops\n", encoding="utf-8")
+                else:
+                    (wt_dir / "src" / "other.py").write_text("OTHER = 1\n", encoding="utf-8")
+                return ProcessResult(
+                    exit_code=0,
+                    duration_seconds=0.1,
+                    session_id=f"sess-{ctx.task_id}",
+                    response_text="Done",
+                    filtered_stderr="",
+                    rate_limited=False,
+                    is_error=False,
+                )
+
+            with (
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                patch("castrun.engine.execute_process", side_effect=_fake_execute),
+            ):
+                manifest = engine.run_plan(parallel_plan, run_id="test-run-1")
+
+            self.assertEqual(manifest.status, "completed")
+            res_a = manifest.results["task-a"]
+            self.assertIn("repo-write", res_a.changed_files)
+            self.assertEqual(res_a.out_of_bounds_files.get("repo-write"), ["README_EXTRA.md"])
+            self.assertEqual(res_a.read_repo_violations.get("repo-read"), ["README_VIOLATION.txt"])
+            self.assertEqual(res_a.verify_exit_code, 0)
+
+            # Merge task-b and cleanup all worktrees
+            merges = engine.merge_run("test-run-1", task_ids=["task-b"])
+            self.assertTrue(merges[0]["merged"])
+            self.assertTrue((repo_w / "src" / "other.py").is_file())
+            errors = engine.cleanup_run("test-run-1")
+            self.assertEqual(errors, [])
+
+    def test_dag_order_rate_limit_fallback_and_resource_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / ".castrun"
+            repo = root / "app"
+            _init_git_repo(repo)
+            save_config({**DEFAULT_CONFIG, "default_track": "default"}, home_override=home)
+            engine = DispatcherEngine(home_override=home)
+
+            plan = PlanSpec(
+                run_name="dag-fallback",
+                tasks=[
+                    TaskSpec(
+                        id="step1",
+                        workspace=str(repo),
+                        worker="cursor",
+                        resource_locks=["browser"],
+                        prompt="first",
+                    ),
+                    TaskSpec(
+                        id="step2",
+                        workspace=str(repo),
+                        depends_on=["step1"],
+                        resource_locks=["browser"],
+                        prompt="second",
+                    ),
+                ],
+            )
+
+            call_log: list[tuple[str, str]] = []
+
+            async def _fake_exec(runner, ctx, events_path, stderr_path, resume_session_id=None):
+                events_path.parent.mkdir(parents=True, exist_ok=True)
+                events_path.write_text("", encoding="utf-8")
+                stderr_path.write_text("", encoding="utf-8")
+                call_log.append((ctx.task_id, runner.worker_name))
+                if ctx.task_id == "step1" and runner.worker_name == "cursor":
+                    return ProcessResult(
+                        exit_code=1,
+                        duration_seconds=0.1,
+                        session_id=None,
+                        response_text="",
+                        filtered_stderr="429 rate limit exceeded",
+                        rate_limited=True,
+                        is_error=True,
+                        error_message="429 rate limit exceeded",
+                    )
+                if ctx.task_id == "step2":
+                    self.assertIn("## 上游", ctx.prompt)
+                    self.assertIn("`step1`", ctx.prompt)
+                return ProcessResult(
+                    exit_code=0,
+                    duration_seconds=0.1,
+                    session_id=f"s-{ctx.task_id}",
+                    response_text="OK",
+                    filtered_stderr="",
+                    rate_limited=False,
+                    is_error=False,
+                )
+
+            with (
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                patch("castrun.quota.is_worker_binary_available", return_value=False),
+                patch("castrun.engine.execute_process", side_effect=_fake_exec),
+            ):
+                manifest = engine.run_plan(plan, run_id="test-dag")
+
+            self.assertEqual(manifest.status, "completed")
+            # step1 failed cursor with rate limit and fell back to antigravity before step2 started
+            self.assertEqual(call_log[0], ("step1", "cursor"))
+            self.assertEqual(call_log[1], ("step1", "antigravity"))
+            self.assertEqual(call_log[2][0], "step2")
+            self.assertEqual(manifest.results["step1"].fallback_from, f"cursor:{DEFAULT_CONFIG['models']['cursor']['fast']}")
+
+    def test_non_utf8_git_diff_does_not_fail_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / ".castrun"
+            repo = root / "gbk-repo"
+            _init_git_repo(repo)
+            docs_dir = repo / "docs"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            gbk_file = docs_dir / "index.md"
+            gbk_file.write_bytes(b"layout-patterns.md | \xd2\xb3\xc3\xe6\xb2\xbc\xbe\xd6\n")
+            subprocess.run(["git", "add", "docs/index.md"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add gbk file"], cwd=str(repo), check=True)
+
+            save_config({**DEFAULT_CONFIG, "default_track": "default"}, home_override=home)
+            engine = DispatcherEngine(home_override=home)
+
+            plan = PlanSpec(
+                run_name="gbk-diff",
+                tasks=[
+                    TaskSpec(
+                        id="gbk-task",
+                        workspace=str(repo),
+                        prompt="append gbk bytes",
+                    )
+                ],
+            )
+
+            async def _fake_exec(runner, ctx, events_path, stderr_path, resume_session_id=None):
+                events_path.parent.mkdir(parents=True, exist_ok=True)
+                events_path.write_text('{"ok":true}\n', encoding="utf-8")
+                stderr_path.write_text("", encoding="utf-8")
+                existing = (Path(ctx.primary_dir) / "docs" / "index.md").read_bytes()
+                (Path(ctx.primary_dir) / "docs" / "index.md").write_bytes(
+                    existing + b"table | \xc3\x28\xb1\xed\xb8\xf1\n"
+                )
+                return ProcessResult(
+                    exit_code=0,
+                    duration_seconds=1.5,
+                    session_id="sess-gbk",
+                    response_text="Done",
+                    filtered_stderr="",
+                    rate_limited=False,
+                    is_error=False,
+                )
+
+            with (
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                patch("castrun.engine.execute_process", side_effect=_fake_exec),
+            ):
+                manifest = engine.run_plan(plan, run_id="test-gbk-diff")
+
+            self.assertEqual(manifest.status, "completed")
+            res = manifest.results["gbk-task"]
+            self.assertEqual(res.status, "completed")
+            self.assertEqual(res.session_id, "sess-gbk")
+            self.assertIn("docs/index.md", res.changed_files.get("gbk-repo", []))
+            diff_file = engine.store.task_dir("test-gbk-diff", "gbk-task") / "diff.patch"
+            diff_text = diff_file.read_text(encoding="utf-8")
+            self.assertIn("docs/index.md", diff_text)
+
+    def test_npm_registry_path_rules_protection_under_codebuddy_self_track(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / ".castrun"
+            restricted_repo = root / "restricted" / "biz-web"
+            skip_path_repo = root / "restricted-extra" / "portal"
+            default_repo = root / "default" / "side-app"
+            for r in (restricted_repo, skip_path_repo, default_repo):
+                _init_git_repo(r)
+
+            base_cfg = copy.deepcopy(DEFAULT_CONFIG)
+            base_cfg["tracks"]["restricted"] = {
+                "preferred_workers": ["claude"],
+                "allow_auto_escalate": False,
+                "default_profile": "fast",
+            }
+            base_cfg["bootstrap"]["npm_registry"] = "https://registry.example.test/"
+            base_cfg["path_rules"] = [
+                {"match": f"{root}/restricted/**", "track": "restricted"},
+                {"match": f"{root}/default/**", "track": "default"},
+            ]
+            base_cfg["skip_npm_mirror_paths"] = [f"{root}/restricted-extra/**"]
+            save_config(base_cfg, home_override=home)
+            init_origin_config("codebuddy", home_override=home)
+
+            # Unit assertions on _resolve_npm_registry_env (allow_auto_escalate=False implies isolated)
+            self.assertEqual(_resolve_npm_registry_env("self", [str(restricted_repo)], base_cfg), {})
+            self.assertEqual(_resolve_npm_registry_env("restricted", [str(restricted_repo)], base_cfg), {})
+            self.assertEqual(_resolve_npm_registry_env("self", [str(skip_path_repo)], base_cfg), {})
+            self.assertEqual(
+                _resolve_npm_registry_env("self", [str(default_repo)], base_cfg),
+                {"npm_config_registry": "https://registry.example.test/"},
+            )
+            # Explicit isolated=False overrides allow_auto_escalate=False for npm mirror skipping
+            unisolated_cfg = copy.deepcopy(base_cfg)
+            unisolated_cfg["tracks"]["restricted"]["isolated"] = False
+            self.assertEqual(
+                _resolve_npm_registry_env("restricted", [str(restricted_repo)], unisolated_cfg),
+                {"npm_config_registry": "https://registry.example.test/"},
+            )
+            self.assertEqual(
+                _resolve_npm_registry_env("self", [str(restricted_repo)], unisolated_cfg),
+                {"npm_config_registry": "https://registry.example.test/"},
+            )
+            # Explicit skip_npm_mirror on track and rule
+            explicit_cfg = copy.deepcopy(base_cfg)
+            explicit_cfg["tracks"]["default"]["skip_npm_mirror"] = True
+            self.assertEqual(_resolve_npm_registry_env("default", [str(default_repo)], explicit_cfg), {})
+            explicit_cfg["tracks"]["default"]["skip_npm_mirror"] = False
+            explicit_cfg["path_rules"] = [{"match": f"{root}/default/**", "track": "default", "skip_npm_mirror": True}]
+            self.assertEqual(_resolve_npm_registry_env("default", [str(default_repo)], explicit_cfg), {})
+            explicit_cfg["tracks"]["restricted"]["skip_npm_mirror"] = False
+            explicit_cfg["path_rules"] = [{"match": f"{root}/restricted/**", "track": "restricted", "skip_npm_mirror": False}]
+            self.assertEqual(
+                _resolve_npm_registry_env("restricted", [str(restricted_repo)], explicit_cfg),
+                {"npm_config_registry": "https://registry.example.test/"},
+            )
+            self.assertEqual(
+                _resolve_npm_registry_env("self", [str(restricted_repo)], explicit_cfg),
+                {"npm_config_registry": "https://registry.example.test/"},
+            )
+
+            # End-to-end check inside DispatcherEngine(origin="codebuddy")
+            engine = DispatcherEngine(home_override=home, origin="codebuddy")
+            captured_envs: dict[str, dict[str, str]] = {}
+
+            async def _fake_exec(runner, ctx, events_path, stderr_path, resume_session_id=None):
+                events_path.parent.mkdir(parents=True, exist_ok=True)
+                events_path.write_text('{"ok":true}\n', encoding="utf-8")
+                stderr_path.write_text("", encoding="utf-8")
+                captured_envs[ctx.task_id] = dict(ctx.extra_env)
+                return ProcessResult(
+                    exit_code=0,
+                    duration_seconds=0.1,
+                    session_id=f"sess-{ctx.task_id}",
+                    response_text="ok",
+                    filtered_stderr="",
+                    rate_limited=False,
+                    is_error=False,
+                )
+
+            plan = PlanSpec(
+                run_name="cb-npm-protect",
+                tasks=[
+                    TaskSpec(id="t-restricted", workspace=str(restricted_repo), prompt="check restricted"),
+                    TaskSpec(id="t-default", workspace=str(default_repo), prompt="check default"),
+                ],
+            )
+            with (
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")) as fetch,
+                patch("castrun.engine.execute_process", side_effect=_fake_exec),
+            ):
+                manifest = engine.run_plan(plan, run_id="run-cb-npm")
+                fetch.assert_not_called()
+
+            self.assertEqual(manifest.status, "completed")
+            self.assertTrue(all(r.track == "self" and r.worker == "codebuddy" for r in manifest.routes))
+            self.assertNotIn("npm_config_registry", captured_envs["t-restricted"])
+            self.assertEqual(
+                captured_envs["t-default"].get("npm_config_registry"),
+                "https://registry.example.test/",
+            )
+
+    def test_allow_rate_limit_fallback_config_controls_waterfall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / ".castrun"
+            repo = root / "app"
+            _init_git_repo(repo)
+
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["tracks"]["no_rl_fb"] = {
+                "preferred_workers": ["cursor", "antigravity"],
+                "allow_rate_limit_fallback": False,
+                "default_profile": "fast",
+            }
+            cfg["tracks"]["explicit_rl_fb"] = {
+                "preferred_workers": ["cursor", "antigravity"],
+                "allow_auto_escalate": False,
+                "allow_rate_limit_fallback": True,
+                "default_profile": "fast",
+            }
+            save_config(cfg, home_override=home)
+            engine = DispatcherEngine(home_override=home, origin="unknown")
+
+            calls: list[tuple[str, str]] = []
+
+            async def _fake_rl(runner, ctx, events_path, stderr_path, resume_session_id=None):
+                events_path.parent.mkdir(parents=True, exist_ok=True)
+                events_path.write_text("", encoding="utf-8")
+                stderr_path.write_text("", encoding="utf-8")
+                calls.append((ctx.task_id, runner.worker_name))
+                if runner.worker_name == "cursor":
+                    return ProcessResult(
+                        exit_code=1,
+                        duration_seconds=0.1,
+                        session_id=None,
+                        response_text="",
+                        filtered_stderr="429 rate limit",
+                        rate_limited=True,
+                        is_error=True,
+                        error_message="429 rate limit",
+                    )
+                return ProcessResult(
+                    exit_code=0,
+                    duration_seconds=0.1,
+                    session_id="sess-fb",
+                    response_text="ok",
+                    filtered_stderr="",
+                    rate_limited=False,
+                    is_error=False,
+                )
+
+            # 1) allow_rate_limit_fallback=False stops waterfall
+            plan_blocked = PlanSpec(
+                run_name="rl-blocked",
+                tasks=[
+                    TaskSpec(id="t-block", workspace=str(repo), track="no_rl_fb", worker="cursor", prompt="x"),
+                ],
+            )
+            with (
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                patch("castrun.engine.execute_process", side_effect=_fake_rl),
+            ):
+                m_blocked = engine.run_plan(plan_blocked, run_id="run-rl-blocked")
+            self.assertEqual(m_blocked.results["t-block"].status, "failed")
+            self.assertEqual([w for tid, w in calls if tid == "t-block"], ["cursor"])
+
+            # 2) allow_rate_limit_fallback=True overrides allow_auto_escalate=False and falls back
+            plan_allowed = PlanSpec(
+                run_name="rl-allowed",
+                tasks=[
+                    TaskSpec(id="t-allow", workspace=str(repo), track="explicit_rl_fb", worker="cursor", prompt="x"),
+                ],
+            )
+            with (
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                patch("castrun.engine.execute_process", side_effect=_fake_rl),
+            ):
+                m_allowed = engine.run_plan(plan_allowed, run_id="run-rl-allowed")
+            self.assertEqual(m_allowed.results["t-allow"].status, "completed")
+            self.assertEqual([w for tid, w in calls if tid == "t-allow"], ["cursor", "antigravity"])
+
+    def test_resume_escalate_in_codebuddy_self_track_upgrades_in_place_to_strong(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / ".castrun"
+            repo = root / "app"
+            _init_git_repo(repo)
+
+            save_config(copy.deepcopy(DEFAULT_CONFIG), home_override=home)
+            init_origin_config("codebuddy", home_override=home)
+            engine = DispatcherEngine(home_override=home, origin="codebuddy")
+
+            recorded: list[dict[str, object]] = []
+
+            async def _fake_exec(runner, ctx, events_path, stderr_path, resume_session_id=None):
+                events_path.parent.mkdir(parents=True, exist_ok=True)
+                events_path.write_text('{"ok":true}\n', encoding="utf-8")
+                stderr_path.write_text("", encoding="utf-8")
+                recorded.append(
+                    {
+                        "worker": runner.worker_name,
+                        "model": ctx.model,
+                        "context_window": ctx.context_window,
+                        "effort": ctx.effort,
+                        "resume_session_id": resume_session_id,
+                    }
+                )
+                return ProcessResult(
+                    exit_code=0,
+                    duration_seconds=0.1,
+                    session_id=resume_session_id or "cb-sess-1",
+                    response_text="done",
+                    filtered_stderr="",
+                    rate_limited=False,
+                    is_error=False,
+                )
+
+            plan = PlanSpec(
+                run_name="cb-self-esc",
+                tasks=[TaskSpec(id="t1", workspace=str(repo), prompt="initial task")],
+            )
+            with (
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")) as fetch,
+                patch("castrun.engine.execute_process", side_effect=_fake_exec),
+            ):
+                m = engine.run_plan(plan, run_id="run-cb-esc")
+                self.assertEqual(m.status, "completed")
+                res = engine.resume_task("run-cb-esc", "t1", "fix edge case", escalate=True)
+                fetch.assert_not_called()
+
+            self.assertEqual(res.status, "completed")
+            self.assertEqual(len(recorded), 2)
+            # Initial run: codebuddy fast
+            self.assertEqual(recorded[0]["worker"], "codebuddy")
+            self.assertEqual(recorded[0]["model"], DEFAULT_CONFIG["models"]["codebuddy"]["fast"])
+            self.assertEqual(recorded[0]["context_window"], "600k")
+            self.assertIsNone(recorded[0]["effort"])
+            # Escalated resume: same codebuddy worker upgraded in-place to strong (1m / max)
+            self.assertEqual(recorded[1]["worker"], "codebuddy")
+            self.assertEqual(recorded[1]["model"], DEFAULT_CONFIG["models"]["codebuddy"]["strong"])
+            self.assertEqual(recorded[1]["context_window"], "1m")
+            self.assertEqual(recorded[1]["effort"], "max")
+            self.assertEqual(recorded[1]["resume_session_id"], "cb-sess-1")
+
+
+if __name__ == "__main__":
+    unittest.main()

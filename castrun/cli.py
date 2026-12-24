@@ -1,0 +1,2874 @@
+"""Command-line interface (`castrun`) for B1 orchestration."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import platform_utils
+from .audit import _has_token_usage, audit_conversation, current_context_tokens, format_audit
+from .cast import CastError, format_cast_show, run_cast
+from .config import (
+    atomic_write_json,
+    get_runs_dir,
+    init_default_config,
+    init_origin_config,
+    load_config,
+    parse_jsonc,
+    resolve_role_label,
+)
+from .context_adapters import analyze_plan_risks
+from .engine import DispatcherEngine, adapt_npx_command, validate_dev_server_url
+from .i18n import get_runtime_lang, normalize_lang, set_runtime_lang, t
+from .installer import (
+    DEFAULT_REPO,
+    InstallerError,
+    SUPPORTED_IDE_TARGETS,
+    install_ide_extension,
+    install_release,
+    list_releases,
+    rollback_release,
+    sync_skills,
+    uninstall_runtime,
+)
+from .migrate import format_migration_report, migrate_origins
+from .monitor_config import load_monitor_config, save_monitor_config
+from .models import PlanSpec, QuotaSnapshot, RouteDecision, TaskSpec
+from .notify import notify_run_complete
+from .origin import resolve_origin
+from .overlay_hosts import (
+    authorize_overlay_host,
+    get_overlay_diagnostics,
+    start_overlay_daemon,
+    stop_overlay_daemon,
+)
+from .planner import build_planner_plan, validate_serial_exec_plan
+from .quota import (
+    clear_quota_state,
+    get_quota_snapshot,
+    is_worker_binary_available,
+    run_agy_login,
+    set_manual_quota,
+)
+from .registry import discover_agents, load_agents_registry
+from .runtime_env import maybe_warn_source_prod_home, restore_home_backup
+from .scenes import get_scene, reset_scene_prefs, set_scene_pref
+from .security import set_writes_paused
+from .store import RunStore, make_run_id
+from .timeline import list_runs
+from .workspace import resolve_target
+
+TERMINAL_RUN_STATUSES = ("completed", "completed_with_errors", "failed")
+_ORIG_ENGINE_RUN_PLAN = DispatcherEngine.run_plan
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    if pid is None:
+        return False
+    return platform_utils.pid_alive(pid)
+
+
+def _load_plan(path_str: str) -> PlanSpec:
+    p = Path(path_str).expanduser().resolve()
+    data = parse_jsonc(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Plan file {p} must contain a JSON object")
+    return PlanSpec.from_dict(data)
+
+
+def _format_quota_summary(quota: QuotaSnapshot) -> str:
+    parts: list[str] = []
+    if quota.agy_groups:
+        for g in quota.agy_groups:
+            b_str = ", ".join(f"{b.window}:{b.remaining_fraction:.0%}" for b in g.buckets)
+            parts.append(f"AGY[{g.name}]({b_str})")
+    elif quota.agy_error:
+        parts.append(t("cli.quota.agy_probe_failed", error=quota.agy_error))
+    else:
+        parts.append(t("cli.quota.agy_unsampled"))
+
+    parts.append(t("cli.quota.cursor_manual_level", level=quota.cursor_level))
+    gemini_state = (
+        t("cli.status.available")
+        if is_worker_binary_available("gemini-cli")
+        else t("cli.status.not_installed")
+    )
+    parts.append(f"GeminiCLI[{gemini_state}]")
+    if quota.cooldowns:
+        cd = ", ".join(quota.cooldowns.keys())
+        parts.append(t("cli.quota.cooldowns", workers=cd))
+    return " | ".join(parts)
+
+
+def _format_role_cell(
+    task: TaskSpec,
+    route: RouteDecision,
+    roles_cfg: dict[str, Any],
+) -> str:
+    role_id = (route.role or task.role or "").strip()
+    if not role_id:
+        return "-"
+    raw_label = (route.role_label or "").strip()
+    if not raw_label:
+        raw_label = str((roles_cfg.get(role_id) or {}).get("label") or "").strip()
+    role_label = resolve_role_label(role_id, raw_label)
+    if role_label and role_label != role_id:
+        return f"{role_label} ({role_id})"
+    return f"`{role_id}`"
+
+
+def _format_preview_markdown(
+    plan: PlanSpec,
+    quota: QuotaSnapshot,
+    routes: list[RouteDecision],
+    config: dict[str, Any] | None = None,
+) -> str:
+    cfg = config if config is not None else load_config()
+    roles_cfg = cfg.get("roles") or {}
+    task_map = {t_spec.id: t_spec for t_spec in plan.tasks}
+    lines: list[str] = [
+        t("cli.preview.title", run_name=plan.run_name),
+        t("cli.preview.quota_status", summary=_format_quota_summary(quota)),
+        "",
+        t("cli.preview.table_header"),
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for r in routes:
+        task_spec = task_map[r.task_id]
+        role_str = _format_role_cell(task_spec, r, roles_cfg)
+        iso_label = (
+            t("cli.preview.isolation_auto_upgraded", isolation=r.isolation)
+            if r.auto_upgraded_worktree
+            else r.isolation
+        )
+        repos_str = ", ".join(r.write_repos) or "-"
+        shown_verify = task_spec.verify_cmd
+        if shown_verify and r.primary_repo:
+            shown_verify = adapt_npx_command(shown_verify, r.primary_repo)
+        verify_str = f"`{shown_verify}`" if shown_verify else "-"
+        lines.append(
+            f"| `{r.task_id}` | {role_str} | `{task_spec.workspace}` | `{repos_str}` | `{r.track}` | "
+            f"`{iso_label}` | **{r.worker}** | `{r.model}` | {verify_str} | {r.reason} |"
+        )
+    return "\n".join(lines)
+
+
+def _context_warning(config: dict[str, Any], caller_conv: str | None) -> str | None:
+    """Warn when the calling Antigravity session context is large (cache-expiry risk)."""
+    threshold = int(config.get("handoff", {}).get("context_warn_tokens", 100_000))
+    try:
+        cid, tokens = current_context_tokens(caller_conv)
+    except Exception:
+        return None
+    if tokens >= threshold:
+        return t("cli.preview.context_warning", cid=cid, tokens=tokens, threshold=threshold)
+    return None
+
+
+_QA_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+_QA_NEGATIVE_ISSUE_RE = re.compile(
+    r"(?:无阻塞|没有阻塞|未阻塞|0\s*个?阻塞|无缺陷|没有缺陷|未发现缺陷|0\s*个?缺陷|零缺陷|无失败|0\s*失败|"
+    r"\bno\s+(?:blockers?|defects?|issues?|failures?)\b|\b0\s+(?:blockers?|defects?|issues?|failures?)\b)",
+    re.IGNORECASE,
+)
+_QA_ISSUE_SIGNAL_RE = re.compile(
+    r"(?:阻塞|登录门禁|验证码|缺陷|\bD\d{2,}\b|未通过|不通过|失败|\bblocked\b|\bblocker\b|\bdefect\b|\bfailed?\b)",
+    re.IGNORECASE,
+)
+
+
+def _norm_rel_path(path_str: str) -> str:
+    norm = str(path_str).replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _is_qa_artifact_path(path_str: str) -> bool:
+    norm = _norm_rel_path(path_str)
+    return norm.startswith(".qa-artifacts/") or "/.qa-artifacts/" in norm
+
+
+def _qa_result_has_issue(res: Any) -> bool:
+    if res is None:
+        return False
+    if res.status != "completed" or bool(res.error):
+        return True
+    if res.verify_exit_code is not None and res.verify_exit_code != 0:
+        return True
+    summary = str(res.response_summary or "")
+    if not summary:
+        return False
+    cleaned = _QA_NEGATIVE_ISSUE_RE.sub("", summary)
+    return bool(_QA_ISSUE_SIGNAL_RE.search(cleaned))
+
+
+def _extract_qa_artifact_paths(res: Any) -> tuple[list[str], list[str]]:
+    """Extract (report_paths, screenshot_or_artifact_dirs) from a TaskResult's changed_files."""
+    reports: list[str] = []
+    screenshot_dirs: list[str] = []
+    fallback_dirs: list[str] = []
+    if res is None:
+        return reports, screenshot_dirs
+
+    def _append_unique(target: list[str], value: str) -> None:
+        if value and value not in target:
+            target.append(value)
+
+    for repo_name, files in (res.changed_files or {}).items():
+        for raw in files or []:
+            norm = _norm_rel_path(raw)
+            if not _is_qa_artifact_path(norm):
+                continue
+            display = f"{repo_name}:{norm}" if repo_name else norm
+            parent = norm.rsplit("/", 1)[0] if "/" in norm else norm
+            parent_display = f"{repo_name}:{parent}/" if repo_name else f"{parent}/"
+            if norm.endswith("/report.md") or norm == "report.md":
+                _append_unique(reports, display)
+                _append_unique(fallback_dirs, parent_display)
+                continue
+            ext = Path(norm).suffix.lower()
+            if ext in _QA_IMAGE_EXTS or "screenshot" in norm.lower() or "screen" in norm.lower():
+                _append_unique(screenshot_dirs, parent_display)
+            else:
+                _append_unique(fallback_dirs, parent_display)
+
+    return reports, (screenshot_dirs or fallback_dirs)
+
+
+def _build_qa_handoff_section(manifest: Any) -> list[str]:
+    route_roles = {r.task_id: r.role for r in manifest.routes}
+    qa_ids: list[str] = []
+    seen: set[str] = set()
+
+    for task_spec in manifest.plan.tasks:
+        res = manifest.results.get(task_spec.id)
+        has_qa_files = bool(
+            res
+            and any(
+                _is_qa_artifact_path(str(f))
+                for files in (res.changed_files or {}).values()
+                for f in (files or [])
+            )
+        )
+        if task_spec.role == "qa" or route_roles.get(task_spec.id) == "qa" or has_qa_files:
+            qa_ids.append(task_spec.id)
+            seen.add(task_spec.id)
+
+    for tid, res in manifest.results.items():
+        if tid in seen:
+            continue
+        has_qa_files = any(
+            _is_qa_artifact_path(str(f))
+            for files in (res.changed_files or {}).values()
+            for f in (files or [])
+        )
+        if route_roles.get(tid) == "qa" or has_qa_files:
+            qa_ids.append(tid)
+            seen.add(tid)
+
+    if not qa_ids:
+        return []
+
+    list_sep = t("cli.common.list_sep")
+    section: list[str] = ["", t("cli.handoff.qa_title")]
+    has_issue = False
+    for tid in qa_ids:
+        res = manifest.results.get(tid)
+        if res is None:
+            section.append(t("cli.handoff.qa_pending", task_id=tid))
+            continue
+        reports, artifact_dirs = _extract_qa_artifact_paths(res)
+        report_txt = list_sep.join(f"`{p}`" for p in reports) if reports else t("cli.handoff.qa_no_report")
+        dir_txt = list_sep.join(f"`{d}`" for d in artifact_dirs) if artifact_dirs else t("cli.handoff.qa_no_dir")
+        section.append(
+            t(
+                "cli.handoff.qa_item",
+                task_id=tid,
+                status=res.status,
+                duration=res.duration_seconds,
+                reports=report_txt,
+                dirs=dir_txt,
+            )
+        )
+        if _qa_result_has_issue(res):
+            has_issue = True
+
+    if has_issue:
+        section.append(t("cli.handoff.qa_review_issue"))
+    else:
+        section.append(t("cli.handoff.qa_review_ok"))
+    return section
+
+
+def build_handoff(
+    run_id: str,
+    home_override: Path | str | None = None,
+    origin: str | None = None,
+) -> str:
+    store = RunStore(home_override=home_override, origin=origin)
+    manifest = store.load_manifest(run_id)
+    ctx_files: list[str] = []
+    for task_spec in manifest.plan.tasks:
+        for f in task_spec.context_files:
+            if f not in ctx_files:
+                ctx_files.append(f)
+
+    list_sep = t("cli.common.list_sep")
+    is_terminal = manifest.status in TERMINAL_RUN_STATUSES
+    origin_suffix = _origin_flag(manifest.origin or origin)
+    lines = [
+        t("cli.handoff.header", run_id=run_id, run_name=manifest.run_name, status=manifest.status),
+    ]
+    if is_terminal:
+        for tid, res in manifest.results.items():
+            chg_cnt = sum(len(v) for v in res.changed_files.values())
+            lines.append(
+                t(
+                    "cli.handoff.task_summary",
+                    task_id=tid,
+                    status=res.status,
+                    worker=res.worker,
+                    model=res.model,
+                    changed_count=chg_cnt,
+                    verify_exit_code=res.verify_exit_code,
+                    duration=res.duration_seconds,
+                )
+            )
+        lines.append(t("cli.handoff.step_inspect_direct", run_id=run_id, origin_suffix=origin_suffix))
+        lines.append(t("cli.handoff.step_check_fields", step=2))
+        if ctx_files:
+            lines.append(
+                t("cli.handoff.step_context_files", step=3, files=list_sep.join(f"`{f}`" for f in ctx_files))
+            )
+    else:
+        lines.extend(
+            [
+                t("cli.handoff.step_status_wait", run_id=run_id, origin_suffix=origin_suffix),
+                t("cli.handoff.step_inspect_after", run_id=run_id, origin_suffix=origin_suffix),
+                t("cli.handoff.step_check_fields", step=3),
+            ]
+        )
+        if ctx_files:
+            lines.append(
+                t("cli.handoff.step_context_files", step=4, files=list_sep.join(f"`{f}`" for f in ctx_files))
+            )
+    if manifest.origin == "cursor":
+        lines.append(t("cli.handoff.rework_cursor", run_id=run_id, origin_suffix=origin_suffix))
+    else:
+        lines.append(t("cli.handoff.rework_default", run_id=run_id, origin_suffix=origin_suffix))
+    lines.extend(_build_qa_handoff_section(manifest))
+    return "\n".join(lines)
+
+
+def _cmd_origin(args: argparse.Namespace) -> str:
+    return resolve_origin(getattr(args, "origin", None))
+
+
+def _origin_flag(origin: str | None) -> str:
+    val = str(origin or "").strip()
+    if not val or val == "unknown":
+        return ""
+    return f" --origin {val}"
+
+
+def _find_run_in_other_origins(
+    run_id: str,
+    current_origin: str,
+    home_override: Path | str | None = None,
+) -> tuple[list[str], bool]:
+    """Locate run_id in other origin buckets (or legacy flat runs/) for friendly CLI hints."""
+    runs_root = get_runs_dir(home_override, origin=None)
+    if not runs_root.is_dir():
+        return [], False
+    legacy_exists = (runs_root / run_id / "manifest.json").is_file()
+    matches: list[str] = []
+    for entry in sorted(runs_root.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir() or entry.name == current_origin:
+            continue
+        if (entry / run_id / "manifest.json").is_file():
+            matches.append(entry.name)
+    return matches, legacy_exists
+
+
+def _format_run_not_found_hint(
+    run_id: str,
+    command: str,
+    current_origin: str,
+    home_override: Path | str | None = None,
+) -> str:
+    other_origins, legacy_exists = _find_run_in_other_origins(
+        run_id, current_origin, home_override=home_override
+    )
+    lines: list[str] = []
+    if other_origins:
+        joined = ", ".join(other_origins)
+        example_origin = other_origins[0]
+        lines.append(
+            t(
+                "cli.error.run_found_in_other_origins",
+                origins=joined,
+                command=command,
+                run_id=run_id,
+                example_origin=example_origin,
+            )
+        )
+    if legacy_exists:
+        lines.append(t("cli.error.run_found_in_legacy", run_id=run_id))
+    return "\n".join(lines)
+
+
+def _add_origin_arg(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
+    kwargs: dict[str, Any] = {
+        "help": t("cli.argparse.common.origin"),
+    }
+    if suppress_default:
+        kwargs["default"] = argparse.SUPPRESS
+    parser.add_argument("--origin", **kwargs)
+
+
+def _add_lang_arg(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
+    kwargs: dict[str, Any] = {
+        "help": t("cli.argparse.common.lang"),
+    }
+    if suppress_default:
+        kwargs["default"] = argparse.SUPPRESS
+    parser.add_argument("--lang", **kwargs)
+
+
+def _extract_cli_lang(argv: list[str]) -> str | None:
+    """Pre-extract --lang from argv before argparse runs so --help respects it."""
+    raw_lang: str | None = None
+    has_flag = False
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--":
+            break
+        if tok == "--prompt":
+            idx += 2
+            continue
+        if tok == "--lang":
+            has_flag = True
+            if idx + 1 >= len(argv):
+                raise ValueError(t("cli.lang.flag_missing_value"))
+            raw_lang = argv[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--lang="):
+            has_flag = True
+            raw_lang = tok.split("=", 1)[1]
+            idx += 1
+            continue
+        idx += 1
+    if not has_flag:
+        return None
+    normalized = normalize_lang(raw_lang)
+    if normalized is None:
+        raise ValueError(t("cli.lang.flag_unsupported", value=repr(raw_lang)))
+    return normalized
+
+
+def _cmd_lang(args: argparse.Namespace) -> int:
+    raw = args.language
+    if raw is None:
+        cfg = load_monitor_config()
+        configured = str(cfg["appearance"]["language"])
+        effective = get_runtime_lang()
+        payload = {"configured": configured, "effective": effective}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(t("cli.lang.current", configured=configured, effective=effective))
+        return 0
+
+    cleaned = raw.strip().lower()
+    if cleaned == "auto":
+        normalized = "auto"
+    else:
+        normalized = normalize_lang(raw)
+        if normalized is None:
+            raise ValueError(t("cli.lang.value_unsupported", value=repr(raw)))
+    updated = save_monitor_config({"appearance": {"language": normalized}})
+    configured = str(updated["appearance"]["language"])
+    effective = get_runtime_lang()
+    payload = {"configured": configured, "effective": effective}
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(t("cli.lang.updated", configured=configured, effective=effective))
+    return 0
+
+
+def _cmd_handoff(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    print(build_handoff(args.run_id, origin=origin))
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    conv = args.conversation_id
+    if not conv:
+        from .audit import latest_conversation_id
+
+        conv = latest_conversation_id()
+        if not conv:
+            print(t("cli.audit.no_transcript"))
+            return 1
+    report = audit_conversation(conv, invalidation_threshold=args.threshold, origin=origin)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(format_audit(report))
+    return 0
+
+
+SCOUT_TEMPLATE = (
+    "你是只读代码调研员（Scout）。**禁止修改任何文件**。请通读相关源码后，输出不超过 3KB 的结构化摘要：\n"
+    "1. 相关文件路径 + 行号 + 关键符号/函数；\n"
+    "2. 调用链 / 数据流（用箭头列出）；\n"
+    "3. 接口字段 / 配置映射（字段名、类型、来源）；\n"
+    "4. 风险点与待确认问题。\n"
+    "不要粘贴大段源码，只给 `path:line` 引用与一句话说明。\n\n## 调研问题\n"
+)
+
+
+def _cmd_scout(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    if DispatcherEngine.run_plan is not _ORIG_ENGINE_RUN_PLAN:
+        prompt = SCOUT_TEMPLATE + args.question
+        task = TaskSpec(
+            id="scout",
+            prompt=prompt,
+            workspace=args.workspace,
+            read_only=True,
+            profile="fast",
+            role="scout",
+            timeout_seconds=args.timeout,
+            context_files=list(args.context or []),
+        )
+        plan = PlanSpec(run_name=f"scout-{args.workspace}", tasks=[task])
+        engine = DispatcherEngine(origin=origin)
+        manifest = engine.run_plan(plan, run_id=make_run_id(plan.run_name), origin=origin)
+        res = manifest.results.get("scout")
+        if res is None:
+            print(t("cli.scout.no_result"))
+            return 1
+        print(f"Run `{manifest.run_id}` — {res.status} ({res.worker}:{res.model}, {res.duration_seconds}s)")
+        print(res.response_summary or res.error or t("cli.common.empty"))
+        return 0 if res.status == "completed" else 1
+
+    payload = run_cast(
+        "scout",
+        args.workspace,
+        args.question,
+        context_files=list(args.context or []),
+        timeout_seconds=args.timeout,
+        origin=origin,
+    )
+    print(
+        f"Run `{payload['run_id']}` — {payload['status']} "
+        f"({payload['worker']}:{payload['model']}, {payload['duration_seconds']}s)"
+    )
+    print(payload.get("response_summary") or payload.get("response") or t("cli.common.empty"))
+    return 0 if payload.get("status") == "completed" else 1
+
+
+def _cast_usage_text() -> str:
+    return t("cli.cast.usage")
+
+
+def _split_leading_origin(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Extract leading --origin flags placed before the cast sub-action."""
+    lifted: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--origin" and idx + 1 < len(tokens):
+            lifted.extend([tok, tokens[idx + 1]])
+            idx += 2
+            continue
+        if tok.startswith("--origin="):
+            lifted.append(tok)
+            idx += 1
+            continue
+        break
+    return lifted, tokens[idx:]
+
+
+def _parse_cast_model_overrides(raw_items: list[str] | None) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for item in raw_items or []:
+        for chunk in str(item).split(","):
+            part = chunk.strip()
+            if not part:
+                continue
+            sep = ":" if ":" in part else ("=" if "=" in part else "")
+            if not sep:
+                raise ValueError(f"Invalid --model mapping {part!r}; expected 'worker:model'")
+            w, m = part.split(sep, 1)
+            w_clean = w.strip()
+            m_clean = m.strip()
+            if not w_clean or not m_clean:
+                raise ValueError(f"Invalid --model mapping {part!r}; expected 'worker:model'")
+            result[w_clean] = m_clean
+    return result
+
+
+def _cmd_cast(args: argparse.Namespace) -> int:
+    raw_tokens = list(getattr(args, "cast_args", []) or [])
+    lifted_origin, tokens = _split_leading_origin(raw_tokens)
+
+    if not tokens or tokens[0] in ("-h", "--help"):
+        print(_cast_usage_text())
+        return 0
+
+    action = tokens[0]
+
+    if action == "show":
+        p_show = argparse.ArgumentParser(prog="castrun cast show")
+        p_show.add_argument("--me", help=t("cli.argparse.cast.me"))
+        p_show.add_argument("--cwd", help=t("cli.argparse.cast.show.cwd"))
+        _add_origin_arg(p_show)
+        _add_lang_arg(p_show, suppress_default=True)
+        sub_args = p_show.parse_args(lifted_origin + tokens[1:])
+        me_val = sub_args.me or (sub_args.origin if getattr(sub_args, "origin", None) else None)
+        print(format_cast_show(me_val, cwd=sub_args.cwd))
+        return 0
+
+    if action == "set":
+        p_set = argparse.ArgumentParser(prog="castrun cast set")
+        p_set.add_argument("scene", help=t("cli.argparse.cast.set.scene"))
+        p_set.add_argument("--prefer", help=t("cli.argparse.cast.set.prefer"))
+        p_set.add_argument(
+            "--model",
+            action="append",
+            help=t("cli.argparse.cast.set.model"),
+        )
+        p_set.add_argument("--effort", help=t("cli.argparse.cast.set.effort"))
+        p_set.add_argument("--json", action="store_true")
+        _add_origin_arg(p_set)
+        _add_lang_arg(p_set, suppress_default=True)
+        sub_args = p_set.parse_args(lifted_origin + tokens[1:])
+
+        try:
+            existing_scene = get_scene(sub_args.scene)
+        except KeyError as exc:
+            raise ValueError(str(exc)) from exc
+
+        prefer_list: list[str] | None = None
+        if sub_args.prefer is not None:
+            prefer_list = [w.strip() for w in sub_args.prefer.replace(" ", ",").split(",") if w.strip()]
+
+        model_map: dict[str, str] | None = None
+        if sub_args.model:
+            parsed_models = _parse_cast_model_overrides(sub_args.model)
+            model_map = dict(existing_scene.models)
+            model_map.update(parsed_models)
+
+        if prefer_list is None and model_map is None and sub_args.effort is None:
+            raise ValueError(t("cli.cast.set_missing_option"))
+
+        payload = set_scene_pref(
+            sub_args.scene,
+            prefer=prefer_list,
+            model_map=model_map,
+            effort=sub_args.effort,
+        )
+        if sub_args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            entry = (payload.get("scenes") or {}).get(sub_args.scene, {})
+            print(
+                t(
+                    "cli.cast.set_updated",
+                    scene=sub_args.scene,
+                    entry=json.dumps(entry, ensure_ascii=False),
+                )
+            )
+        return 0
+
+    if action == "reset":
+        p_reset = argparse.ArgumentParser(prog="castrun cast reset")
+        p_reset.add_argument("scene", nargs="?", help=t("cli.argparse.cast.reset.scene"))
+        p_reset.add_argument("--json", action="store_true")
+        _add_origin_arg(p_reset)
+        _add_lang_arg(p_reset, suppress_default=True)
+        sub_args = p_reset.parse_args(lifted_origin + tokens[1:])
+        payload = reset_scene_prefs(sub_args.scene)
+        if sub_args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif sub_args.scene:
+            print(t("cli.cast.reset_scene", scene=sub_args.scene))
+        else:
+            print(t("cli.cast.reset_all"))
+        return 0
+
+    p_exec = argparse.ArgumentParser(prog="castrun cast <scene>")
+    p_exec.add_argument("scene", help=t("cli.argparse.cast.exec.scene"))
+    p_exec.add_argument("workspace", help=t("cli.argparse.cast.exec.workspace"))
+    p_exec.add_argument("task", nargs="?", default=None, help=t("cli.argparse.cast.exec.task"))
+    p_exec.add_argument("--to", dest="to_worker", help=t("cli.argparse.cast.exec.to"))
+    p_exec.add_argument("--me", help=t("cli.argparse.cast.me"))
+    p_exec.add_argument("--model", help=t("cli.argparse.cast.exec.model"))
+    p_exec.add_argument("--effort", help=t("cli.argparse.cast.exec.effort"))
+    p_exec.add_argument(
+        "--diff",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="BASE",
+        help=t("cli.argparse.cast.exec.diff"),
+    )
+    p_exec.add_argument("--resume", dest="resume_ref", help=t("cli.argparse.cast.exec.resume"))
+    p_exec.add_argument("--context", action="append", help=t("cli.argparse.cast.exec.context"))
+    p_exec.add_argument("--allow-dirty", action="store_true", help=t("cli.argparse.cast.exec.allow_dirty"))
+    p_exec.add_argument("--force", action="store_true", help=t("cli.argparse.cast.exec.force"))
+    p_exec.add_argument("--timeout", type=int, default=600, help=t("cli.argparse.cast.exec.timeout"))
+    p_exec.add_argument("--json", action="store_true", help=t("cli.argparse.cast.exec.json"))
+    _add_origin_arg(p_exec)
+    _add_lang_arg(p_exec, suppress_default=True)
+    sub_args = p_exec.parse_args(lifted_origin + tokens)
+
+    origin = _cmd_origin(sub_args)
+    payload = run_cast(
+        sub_args.scene,
+        sub_args.workspace,
+        sub_args.task,
+        to_worker=sub_args.to_worker,
+        me=sub_args.me,
+        model=sub_args.model,
+        effort=sub_args.effort,
+        diff_ref=sub_args.diff,
+        resume_ref=sub_args.resume_ref,
+        context_files=list(sub_args.context or []),
+        allow_dirty=bool(sub_args.allow_dirty),
+        force=bool(sub_args.force),
+        timeout_seconds=sub_args.timeout,
+        origin=origin,
+    )
+    if sub_args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    if payload.get("notice"):
+        print(t("cli.cast.notice", notice=payload["notice"]))
+    if payload.get("track_override"):
+        print(
+            t(
+                "cli.cast.track_override",
+                track=payload["track"],
+                worker=payload["worker"],
+            )
+        )
+    print(
+        f"Cast `{payload['run_id']}` [{payload['scene']}] "
+        f"(round {payload['round']}/{payload['max_rounds']}) — "
+        f"{payload['status']} ({payload['worker']}:{payload['model']}, {payload['duration_seconds']}s)"
+    )
+    print(payload.get("response") or t("cli.common.empty"))
+    if payload.get("read_only_violation"):
+        print(t("cli.cast.read_only_violation", files=payload.get("touched_files")))
+    if payload.get("after_guidance"):
+        print(t("cli.cast.after_guidance", guidance=payload["after_guidance"]))
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    raw_origin = getattr(args, "origin", None)
+    if raw_origin is not None:
+        if not str(raw_origin).strip():
+            raise ValueError(f"Invalid origin identifier: {raw_origin!r}")
+        origin = resolve_origin(raw_origin)
+        cfg_path, written = init_origin_config(origin, force=args.force)
+        if written:
+            print(t("cli.init.origin_written", origin=origin, path=cfg_path))
+        else:
+            print(t("cli.init.origin_exists", origin=origin, path=cfg_path))
+        return 0
+
+    cfg_path, written = init_default_config(force=args.force)
+    if written:
+        print(t("cli.init.default_written", path=cfg_path))
+    else:
+        print(t("cli.init.default_exists", path=cfg_path))
+    return 0
+
+
+def _cmd_workspaces(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    config = load_config(origin=origin)
+    workspaces = config.get("workspaces", {})
+    rows: list[dict[str, Any]] = []
+    for alias in workspaces:
+        try:
+            ws = resolve_target(alias, config)
+            rows.append(ws.to_dict())
+        except Exception as exc:
+            rows.append({"alias": alias, "error": str(exc)})
+
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+
+    for item in rows:
+        if "error" in item:
+            print(f"- {item['alias']}: [ERROR] {item['error']}")
+            continue
+        print(f"- {item['alias']} (track={item.get('track') or '-'}, file={item.get('workspace_file')})")
+        for r in item.get("repos", []):
+            git_state = f"branch={r['branch']}, dirty={r['dirty']}" if r["is_git"] else "non-git"
+            print(f"    * {r['name']}: {r['path']} [{git_state}]")
+    return 0
+
+
+def _format_discover_table(rows: list[dict[str, Any]], total_count: int) -> str:
+    installed_count = sum(1 for row in rows if row.get("installed"))
+    if not rows:
+        return t("cli.discover.empty", total=total_count)
+    lines = [
+        t("cli.discover.title", shown=len(rows), total=total_count, installed=installed_count),
+        "",
+        t("cli.discover.table_header"),
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for row in rows:
+        status_str = t("cli.status.installed") if row.get("installed") else t("cli.status.not_installed")
+        tracks_str = ", ".join(row.get("tracks") or []) or "-"
+        cd_secs = int(row.get("cooldown_remaining_seconds") or 0)
+        if cd_secs > 0:
+            reason = row.get("cooldown_reason") or ""
+            cd_str = f"{cd_secs}s ({reason})" if reason else f"{cd_secs}s"
+        else:
+            cd_str = "-"
+        login_str = row.get("login") or "-"
+        path_str = f"`{row['binary_path']}`" if row.get("binary_path") else "-"
+        lines.append(
+            f"| `{row['id']}` | {row['name']} | `{row['transport']}` | {status_str} | "
+            f"{tracks_str} | {cd_str} | {login_str} | {path_str} |"
+        )
+    return "\n".join(lines)
+
+
+def _cmd_discover(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    config = load_config(origin=origin)
+    quota = get_quota_snapshot(config, fetch=False)
+    all_rows = discover_agents(config=config, quota=quota)
+    rows = all_rows if getattr(args, "all", False) else [r for r in all_rows if r.get("installed")]
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    print(_format_discover_table(rows, total_count=len(all_rows)))
+    return 0
+
+
+def _validate_registry_worker(worker: str | None) -> str | None:
+    if not worker:
+        return None
+    registry = load_agents_registry()
+    if worker not in registry:
+        known = ", ".join(sorted(registry.keys()))
+        raise ValueError(f"Unknown worker {worker!r}. Registered workers: {known}")
+    return worker
+
+
+def _cmd_models(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    config = load_config(origin=origin)
+    registry = load_agents_registry()
+    if args.worker and args.worker not in registry:
+        known = ", ".join(sorted(registry.keys()))
+        raise ValueError(f"Unknown worker {args.worker!r}. Registered workers: {known}")
+    if not args.live:
+        models = config.get("models", {})
+        if args.worker:
+            models = {args.worker: models.get(args.worker, {})}
+        print(json.dumps(models, ensure_ascii=False, indent=2))
+        return 0
+
+    targets = [args.worker] if args.worker else ["antigravity", "cursor", "gemini-cli"]
+    for w in targets:
+        if w == "antigravity":
+            print("=== Antigravity (`agy models`) ===")
+            proc = subprocess.run(
+                ["agy", "models"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            print(proc.stdout.strip() or proc.stderr.strip())
+        elif w == "cursor":
+            print("=== Cursor (`agent models`) ===")
+            proc = subprocess.run(
+                ["agent", "models"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            print(proc.stdout.strip() or proc.stderr.strip())
+        elif w == "gemini-cli":
+            print("=== Gemini CLI ===")
+            print(json.dumps(config.get("models", {}).get("gemini-cli", {}), ensure_ascii=False, indent=2))
+            if is_worker_binary_available("gemini-cli"):
+                proc = subprocess.run(
+                    ["gemini", "--version"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                print((proc.stdout or proc.stderr or "").strip())
+            else:
+                print(t("cli.models.gemini_not_installed"))
+        else:
+            entry = registry.get(w)
+            label = entry.name if entry else w
+            print(f"=== {label} (`{w}`) ===")
+            print(json.dumps(config.get("models", {}).get(w, {}), ensure_ascii=False, indent=2))
+            if entry:
+                installed = is_worker_binary_available(w)
+                status = t("cli.status.installed") if installed else t("cli.status.not_installed")
+                print(
+                    t(
+                        "cli.models.worker_summary",
+                        transport=entry.transport,
+                        status=status,
+                        login=entry.login or "-",
+                    )
+                )
+    return 0
+
+
+def _cmd_quota(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    config = load_config(origin=origin)
+    if args.quota_action == "show":
+        snap = get_quota_snapshot(config, force_refresh=args.refresh)
+        if args.json:
+            print(json.dumps(snap.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(_format_quota_summary(snap))
+            for g in snap.agy_groups:
+                print(f"  - {g.name}:")
+                for b in g.buckets:
+                    print(f"      {b.window}: {b.remaining_fraction:.1%} (reset: {b.reset_time})")
+        return 0
+    if args.quota_action == "set":
+        snap = set_manual_quota(args.worker, args.level)
+        print(t("cli.quota.manual_updated", worker=args.worker, level=snap.cursor_level))
+        return 0
+    if args.quota_action == "clear":
+        clear_quota_state()
+        print(t("cli.quota.cleared"))
+        return 0
+    if args.quota_action == "login":
+        code = run_agy_login(getattr(args, "code", None))
+        if code == 0:
+            get_quota_snapshot(config, force_refresh=True)
+            print(t("cli.quota.login_refreshed"))
+        return code
+    return 1
+
+
+def _format_plan_warnings(warnings: list[dict[str, str]]) -> str | None:
+    if not warnings:
+        return None
+    lines = [t("cli.preview.warnings_title")]
+    for item in warnings:
+        lines.append(t("cli.preview.warning_item", task_id=item["task_id"], message=item["message"]))
+    return "\n".join(lines)
+
+
+def _cmd_preview(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    plan = _load_plan(args.plan)
+    engine = DispatcherEngine(origin=origin)
+    quota, routes = engine.resolve_plan(plan, refresh_quota=args.refresh_quota)
+    cfg = load_config(origin=origin)
+    warnings = analyze_plan_risks(plan, config=cfg)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "run_name": plan.run_name,
+                    "quota": quota.to_dict(),
+                    "routes": [r.to_dict() for r in routes],
+                    "warnings": warnings,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2 if (getattr(args, "strict", False) and warnings) else 0
+    print(_format_preview_markdown(plan, quota, routes, config=cfg))
+    warn_block = _format_plan_warnings(warnings)
+    if warn_block:
+        print("\n" + warn_block)
+    warn = _context_warning(cfg, getattr(args, "caller_conv", None))
+    if warn:
+        print("\n" + warn)
+    return 2 if (getattr(args, "strict", False) and warnings) else 0
+
+
+def _start_detached_run(
+    engine: DispatcherEngine,
+    plan: PlanSpec,
+    plan_file_path: Path,
+    actual_run_id: str,
+    origin: str,
+    *,
+    refresh_quota: bool = False,
+    no_notify: bool = False,
+    trust_repo_hooks: bool = False,
+    extra_payload: dict[str, Any] | None = None,
+) -> int:
+    _, routes = engine.resolve_plan(plan, refresh_quota=refresh_quota)
+    manifest = engine.store.init_run(
+        actual_run_id, plan, routes, status="queued", origin=origin
+    )
+    log_path = engine.store.run_dir(actual_run_id) / "runner.log"
+    plan_abs = str(plan_file_path.expanduser().resolve())
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    child_env = os.environ.copy()
+    existing_pp = child_env.get("PYTHONPATH", "")
+    child_env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "castrun.cli",
+        "run",
+        plan_abs,
+        "--run-id",
+        actual_run_id,
+        "--detached-child",
+        "--origin",
+        origin,
+    ]
+    if no_notify:
+        cmd.append("--no-notify")
+    if trust_repo_hooks:
+        cmd.append("--trust-repo-hooks")
+
+    with log_path.open("w", encoding="utf-8") as log_f:
+        proc = subprocess.Popen(
+            cmd,
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+            **platform_utils.subprocess_group_kwargs(detached=True),
+        )
+    engine.store.save_runner_pid(actual_run_id, proc.pid)
+
+    # Startup liveness check so immediate import/CLI failures never masquerade as `queued`.
+    time.sleep(0.35)
+    rc = proc.poll()
+    if rc is not None and rc != 0:
+        log_tail = engine.store.read_runner_log_tail(actual_run_id, max_lines=30)
+        manifest.status = "failed"
+        engine.store.save_manifest(manifest)
+        print(
+            t(
+                "cli.run.detached_startup_failed",
+                code=rc,
+                log_path=log_path,
+                log_tail=log_tail,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    cfg = load_config(home_override=engine.home_override, origin=origin)
+    auto_enabled = bool(
+        (cfg.get("notifications") or {}).get("auto_conversation", {}).get("enabled", True)
+    ) and not no_notify
+    origin_suffix = _origin_flag(origin)
+    payload: dict[str, Any] = {
+        "run_id": manifest.run_id,
+        "status": "queued",
+        "pid": proc.pid,
+        "log_path": str(log_path),
+        "status_cmd": f"castrun status {manifest.run_id}{origin_suffix}",
+        "watch_cmd": f"castrun watch {manifest.run_id}{origin_suffix}",
+        "handoff_cmd": f"castrun handoff {manifest.run_id}{origin_suffix}",
+        "handoff_prompt": build_handoff(
+            manifest.run_id,
+            home_override=engine.home_override,
+            origin=origin,
+        ),
+        "auto_conversation_enabled": auto_enabled,
+    }
+    if extra_payload:
+        payload.update(extra_payload)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _resolve_plan_requirement(args: argparse.Namespace) -> str | None:
+    parts: list[str] = []
+    if getattr(args, "requirement", None) and str(args.requirement).strip():
+        parts.append(str(args.requirement).strip())
+    if getattr(args, "req_file", None):
+        req_path = Path(args.req_file).expanduser().resolve()
+        if not req_path.is_file():
+            print(t("cli.plan.req_file_not_found", path=req_path), file=sys.stderr)
+            return None
+        file_text = req_path.read_text(encoding="utf-8").strip()
+        if file_text:
+            parts.append(file_text)
+    combined = "\n\n".join(parts).strip()
+    if not combined:
+        print(t("cli.plan.requirement_required"), file=sys.stderr)
+        return None
+    return combined
+
+
+def _apply_plan_repo_constraints(
+    task: TaskSpec,
+    write_repos: list[str] | None,
+    read_repos: list[str] | None,
+) -> None:
+    if read_repos:
+        for rr in read_repos:
+            s = str(rr).strip()
+            if not s:
+                continue
+            p = Path(s).expanduser()
+            normalized = str(p.resolve()) if (p.is_absolute() or s.startswith("~") or "/" in s) else s
+            if normalized not in task.read_repos:
+                task.read_repos.append(normalized)
+
+    scope_lines: list[str] = []
+    if write_repos:
+        wr_list = ", ".join(f"`{w}`" for w in write_repos if str(w).strip())
+        if wr_list:
+            scope_lines.append(
+                f"- 阶段 2 `plan-exec.json` 仅允许将以下仓库列入 `write_repos`：{wr_list}；工作区内其余业务仓库归入 `read_repos`。"
+            )
+    if read_repos:
+        rr_list = ", ".join(f"`{r}`" for r in read_repos if str(r).strip())
+        if rr_list:
+            scope_lines.append(
+                f"- 以下仓库须作为只读参考仓库（`read_repos`）：{rr_list}。"
+            )
+    if scope_lines:
+        task.prompt = task.prompt + "\n\n## 阶段 2 仓库范围约束\n" + "\n".join(scope_lines)
+
+
+def _validate_plan_qa_args(args: argparse.Namespace) -> tuple[bool, str | None, str | None, str | None]:
+    """Validate --with-qa and related CLI options before building the Stage-1 plan."""
+    with_qa = bool(getattr(args, "with_qa", False))
+    qa_entry = str(getattr(args, "qa_entry", "url") or "url").strip()
+    qa_url = (getattr(args, "qa_url", None) or "").strip() or None
+    qa_start_cmd = (getattr(args, "qa_start_cmd", None) or "").strip() or None
+    qa_ready_url = (getattr(args, "qa_ready_url", None) or "").strip() or None
+    qa_ready_timeout = getattr(args, "qa_ready_timeout", None)
+
+    if with_qa and qa_entry == "url" and not qa_url:
+        print(t("cli.plan.qa_url_required"), file=sys.stderr)
+        return False, None, None, None
+
+    if qa_start_cmd and not (qa_ready_url or qa_url):
+        print(t("cli.plan.qa_ready_url_required"), file=sys.stderr)
+        return False, None, None, None
+
+    for flag, url_val, require_lb in (
+        ("--qa-url", qa_url, bool(qa_start_cmd and not qa_ready_url)),
+        ("--qa-ready-url", qa_ready_url, True),
+    ):
+        if url_val:
+            try:
+                validate_dev_server_url(url_val, require_loopback=require_lb)
+            except ValueError as exc:
+                print(t("cli.plan.qa_url_invalid", flag=flag, error=exc), file=sys.stderr)
+                return False, None, None, None
+
+    if qa_ready_timeout is not None and qa_ready_timeout <= 0:
+        print(t("cli.plan.qa_timeout_invalid"), file=sys.stderr)
+        return False, None, None, None
+
+    return True, qa_url, qa_start_cmd, qa_ready_url
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    requirement = _resolve_plan_requirement(args)
+    if requirement is None:
+        return 1
+
+    qa_ok, qa_url, qa_start_cmd, qa_ready_url = _validate_plan_qa_args(args)
+    if not qa_ok:
+        return 1
+
+    with_qa = bool(getattr(args, "with_qa", False))
+    qa_entry = str(getattr(args, "qa_entry", "url") or "url").strip()
+    qa_level = str(getattr(args, "qa_level", "L0+L1") or "L0+L1").strip()
+    qa_ready_timeout = getattr(args, "qa_ready_timeout", None)
+
+    cfg = load_config(origin=origin)
+    plan, out_dir = build_planner_plan(
+        workspace=args.workspace,
+        requirement=requirement,
+        config=cfg,
+        out_dir=args.out_dir,
+        name=args.name,
+        profile=args.profile,
+        model=args.model,
+        context_files=list(args.context or []),
+        exec_worker=args.exec_worker,
+        exec_profile=args.exec_profile,
+        timeout_seconds=args.timeout,
+        origin=origin,
+        with_qa=with_qa,
+        qa_url=qa_url,
+        qa_entry=qa_entry,
+        qa_level=qa_level,
+        qa_start_cmd=qa_start_cmd,
+        qa_ready_url=qa_ready_url,
+        qa_ready_timeout=qa_ready_timeout,
+    )
+    task = plan.tasks[0]
+    _apply_plan_repo_constraints(task, args.write_repo, args.read_repo)
+
+    engine = DispatcherEngine(origin=origin)
+    plan_analyze_path = out_dir / "plan-analyze.json"
+    plan_exec_path = out_dir / "plan-exec.json"
+
+    if args.dry_run:
+        quota, routes = engine.resolve_plan(plan, refresh_quota=args.refresh_quota)
+        r = routes[0]
+        print(t("cli.plan.dry_run_title"))
+        print(t("cli.plan.dry_run_workspace", workspace=args.workspace))
+        print(t("cli.plan.dry_run_out_dir", out_dir=out_dir))
+        print(t("cli.plan.dry_run_analyze_path", path=plan_analyze_path))
+        print(t("cli.plan.dry_run_stage2_outputs", path=plan_exec_path))
+        print(
+            t(
+                "cli.plan.dry_run_stage1_route",
+                role=task.role,
+                worker=r.worker,
+                model=r.model,
+                profile=task.profile,
+                track=r.track,
+            )
+        )
+        print(
+            t(
+                "cli.plan.dry_run_read_repos",
+                repos=", ".join(f"`{x}`" for x in task.read_repos) or "-",
+            )
+        )
+        print(
+            t(
+                "cli.plan.dry_run_stage2_prefs",
+                exec_worker=args.exec_worker or t("cli.plan.dry_run_exec_worker_default"),
+                exec_profile=args.exec_profile,
+            )
+        )
+        if args.write_repo:
+            print(
+                t(
+                    "cli.plan.dry_run_write_repos",
+                    repos=", ".join(f"`{x}`" for x in args.write_repo),
+                )
+            )
+        if with_qa:
+            qa_parts = [f"entry=`{qa_entry}`", f"level=`{qa_level}`"]
+            if qa_url:
+                qa_parts.append(f"url=`{qa_url}`")
+            if qa_start_cmd:
+                effective_ready = qa_ready_url or qa_url
+                default_to = int((cfg.get("qa") or {}).get("ready_timeout_seconds") or 45)
+                effective_to = qa_ready_timeout if qa_ready_timeout is not None else default_to
+                qa_parts.append(
+                    f"dev_server=`{qa_start_cmd}` (ready=`{effective_ready}`, timeout={effective_to}s)"
+                )
+            print(t("cli.plan.dry_run_qa_enabled", details=" | ".join(qa_parts)))
+        print("")
+        print(_format_preview_markdown(plan, quota, routes, config=cfg))
+        return 0
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(plan_analyze_path, plan.to_dict())
+
+    actual_run_id = make_run_id(plan.run_name)
+
+    if args.detach:
+        return _start_detached_run(
+            engine,
+            plan,
+            plan_analyze_path,
+            actual_run_id,
+            origin,
+            refresh_quota=args.refresh_quota,
+            extra_payload={
+                "out_dir": str(out_dir),
+                "plan_analyze_path": str(plan_analyze_path),
+                "plan_exec_path": str(plan_exec_path),
+                "next_preview_cmd": f"castrun preview {plan_exec_path} --refresh-quota",
+                "next_run_cmd": f"castrun run {plan_exec_path} --detach",
+            },
+        )
+
+    manifest = engine.run_plan(
+        plan,
+        run_id=actual_run_id,
+        refresh_quota=args.refresh_quota,
+        origin=origin,
+    )
+    print(t("cli.run.finished", run_id=manifest.run_id, status=manifest.status))
+    for tid, res in manifest.results.items():
+        print(
+            f"  - {tid}: {res.status} (worker={res.worker}, model={res.model}, "
+            f"duration={res.duration_seconds}s, changed={sum(len(v) for v in res.changed_files.values())})"
+        )
+
+    if manifest.status != "completed":
+        print(
+            t(
+                "cli.plan.stage1_failed",
+                status=manifest.status,
+                run_id=manifest.run_id,
+                origin_suffix=_origin_flag(origin),
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    validation = validate_serial_exec_plan(plan_exec_path, config=cfg)
+    if not validation["ok"]:
+        print(t("cli.plan.stage2_validation_failed", path=plan_exec_path), file=sys.stderr)
+        for err in validation["errors"]:
+            tid = err.get("task_id") or "-"
+            print(f"  - [{err.get('code')}] ({tid}) {err.get('message')}", file=sys.stderr)
+        warn_block = _format_plan_warnings(validation.get("warnings") or [])
+        if warn_block:
+            print(warn_block, file=sys.stderr)
+        print(
+            t(
+                "cli.plan.stage2_check_hint",
+                out_dir=out_dir,
+                run_id=manifest.run_id,
+                origin_suffix=_origin_flag(origin),
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    exec_plan: PlanSpec = validation["plan"]
+    quota2, routes2 = engine.resolve_plan(exec_plan, refresh_quota=args.refresh_quota)
+    print("")
+    print(_format_preview_markdown(exec_plan, quota2, routes2, config=cfg))
+    warn_block = _format_plan_warnings(validation.get("warnings") or [])
+    if warn_block:
+        print("\n" + warn_block)
+    print(t("cli.plan.output_dir", out_dir=out_dir))
+    print(t("cli.plan.next_steps_title"))
+    print(t("cli.plan.next_step_preview", path=plan_exec_path))
+    print(t("cli.plan.next_step_run", path=plan_exec_path))
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    plan = _load_plan(args.plan)
+    if not getattr(args, "detached_child", False):
+        cfg = load_config(origin=origin)
+        warn_block = _format_plan_warnings(analyze_plan_risks(plan, config=cfg))
+        if warn_block:
+            print(warn_block, file=sys.stderr)
+    trust_repo_hooks = bool(getattr(args, "trust_repo_hooks", False))
+    engine = DispatcherEngine(origin=origin, trust_repo_hooks=trust_repo_hooks)
+    actual_run_id = args.run_id or make_run_id(plan.run_name)
+
+    if args.detach:
+        return _start_detached_run(
+            engine,
+            plan,
+            Path(args.plan),
+            actual_run_id,
+            origin,
+            refresh_quota=args.refresh_quota,
+            no_notify=bool(getattr(args, "no_notify", False)),
+            trust_repo_hooks=trust_repo_hooks,
+        )
+
+    manifest = engine.run_plan(
+        plan,
+        run_id=actual_run_id,
+        refresh_quota=args.refresh_quota,
+        origin=origin,
+    )
+    print(t("cli.run.finished", run_id=manifest.run_id, status=manifest.status))
+    for tid, res in manifest.results.items():
+        print(
+            f"  - {tid}: {res.status} (worker={res.worker}, model={res.model}, "
+            f"duration={res.duration_seconds}s, changed={sum(len(v) for v in res.changed_files.values())})"
+        )
+
+    if not getattr(args, "no_notify", False):
+        notif = notify_run_complete(
+            manifest=manifest,
+            handoff_prompt=build_handoff(
+                manifest.run_id,
+                home_override=engine.home_override,
+                origin=origin,
+            ),
+            config=load_config(home_override=engine.home_override, origin=origin),
+            is_detached=bool(getattr(args, "detached_child", False)),
+            store=engine.store,
+        )
+        if notif.get("auto_conversation_id"):
+            print(t("cli.run.auto_conv_created", conv_id=notif["auto_conversation_id"]))
+        elif notif.get("auto_conversation_error") and getattr(args, "detached_child", False):
+            print(t("cli.run.auto_conv_failed", error=notif["auto_conversation_error"]))
+    return 0 if manifest.status == "completed" else 1
+
+
+def _collect_live_tasks(store: RunStore, manifest: Any) -> list[dict[str, Any]]:
+    route_map = {r.task_id: r for r in manifest.routes}
+    now = time.time()
+    rows: list[dict[str, Any]] = []
+    for task in manifest.plan.tasks:
+        r = route_map.get(task.id)
+        res = manifest.results.get(task.id)
+        if res is not None:
+            rows.append(
+                {
+                    "task_id": task.id,
+                    "status": res.status,
+                    "worker": res.worker,
+                    "model": res.model,
+                    "elapsed_seconds": res.duration_seconds,
+                    "latest_event": None,
+                }
+            )
+            continue
+
+        live = store.load_task_status(manifest.run_id, task.id) or {}
+        st = str(live.get("status") or "pending")
+        w = str(live.get("worker") or (r.worker if r else "-"))
+        m = str(live.get("model") or (r.model if r else "-"))
+        started_at = live.get("started_at")
+        elapsed = round(max(0.0, now - float(started_at)), 1) if started_at else None
+        latest = store.read_latest_event_snippet(manifest.run_id, task.id) if st == "running" else None
+        rows.append(
+            {
+                "task_id": task.id,
+                "status": st,
+                "worker": w,
+                "model": m,
+                "elapsed_seconds": elapsed,
+                "latest_event": latest,
+            }
+        )
+    return rows
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    store = RunStore(origin=origin)
+    manifest = store.load_manifest(args.run_id)
+    pid = store.load_runner_pid(args.run_id)
+    pid_alive = _is_pid_alive(pid) if pid is not None else None
+    live_tasks = _collect_live_tasks(store, manifest)
+    notif = store.load_notifications(args.run_id)
+
+    if args.json:
+        payload = manifest.to_dict()
+        payload["runner_pid"] = pid
+        payload["runner_alive"] = pid_alive
+        payload["live_tasks"] = live_tasks
+        payload["notifications"] = notif
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    pid_str = f" | pid={pid} ({'alive' if pid_alive else 'dead'})" if pid is not None else ""
+    print(
+        t(
+            "cli.status.header",
+            run_id=manifest.run_id,
+            run_name=manifest.run_name,
+            status=manifest.status,
+            pid_str=pid_str,
+        )
+    )
+
+    if manifest.status not in TERMINAL_RUN_STATUSES and pid is not None and not pid_alive:
+        tail = store.read_runner_log_tail(args.run_id, max_lines=15)
+        print(t("cli.status.runner_exited_non_terminal", pid=pid))
+        if tail:
+            print("  " + tail.replace("\n", "\n  "))
+
+    for row in live_tasks:
+        dur = f"{row['elapsed_seconds']}s" if row["elapsed_seconds"] is not None else "-"
+        ev = f" | {row['latest_event']}" if row.get("latest_event") else ""
+        print(f"  - {row['task_id']}: {row['status']} | {row['worker']} ({row['model']}) | {dur}{ev}")
+
+    if notif and notif.get("auto_conversation_id"):
+        print(t("cli.status.auto_conv_id", conv_id=notif["auto_conversation_id"]))
+    return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    store = RunStore(origin=origin)
+    interval = max(0.5, float(args.interval))
+    last_signature: tuple[Any, ...] | None = None
+    last_print_ts = 0.0
+
+    while True:
+        manifest = store.load_manifest(args.run_id)
+        pid = store.load_runner_pid(args.run_id)
+        pid_alive = _is_pid_alive(pid) if pid is not None else None
+        live_tasks = _collect_live_tasks(store, manifest)
+
+        sig = (
+            manifest.status,
+            tuple(
+                (row["task_id"], row["status"], row["worker"], row["model"], row.get("latest_event"))
+                for row in live_tasks
+            ),
+        )
+        now = time.time()
+        if sig != last_signature or (now - last_print_ts) >= 15.0:
+            ts = datetime.now().strftime("%H:%M:%S")
+            parts = []
+            for row in live_tasks:
+                dur = f"{row['elapsed_seconds']}s" if row["elapsed_seconds"] is not None else "-"
+                ev = f" [{row['latest_event']}]" if row.get("latest_event") else ""
+                parts.append(f"{row['task_id']}={row['status']}({row['worker']}:{row['model']}, {dur}){ev}")
+            print(f"[{ts}] {manifest.run_id} ({manifest.status}) :: " + " ; ".join(parts), flush=True)
+            last_signature = sig
+            last_print_ts = now
+
+        if manifest.status in TERMINAL_RUN_STATUSES:
+            notif = store.load_notifications(args.run_id)
+            print(t("cli.watch.finished", status=manifest.status))
+            print(t("cli.watch.next_inspect", run_id=args.run_id, origin_suffix=_origin_flag(origin)))
+            if notif and notif.get("auto_conversation_id"):
+                print(t("cli.watch.auto_conv_id", conv_id=notif["auto_conversation_id"]))
+            return 0 if manifest.status == "completed" else 1
+
+        if pid is not None and not pid_alive:
+            # Re-read once to guard against race right as runner finishes
+            manifest_recheck = store.load_manifest(args.run_id)
+            if manifest_recheck.status in TERMINAL_RUN_STATUSES:
+                continue
+            tail = store.read_runner_log_tail(args.run_id, max_lines=20)
+            print(t("cli.watch.runner_exited_abnormally", pid=pid, tail=tail), file=sys.stderr)
+            return 1
+
+        time.sleep(interval)
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    engine = DispatcherEngine(origin=origin)
+    payload = engine.inspect_run(args.run_id, task_id=args.task)
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(
+        t(
+            "cli.inspect.title",
+            run_id=payload["run_id"],
+            run_name=payload["run_name"],
+            status=payload["status"],
+        )
+    )
+    for item in payload["tasks"]:
+        res = item["result"]
+        print(f"\n#### Task `{item['task_id']}`")
+        print(
+            t(
+                "cli.inspect.task_meta",
+                status=res["status"],
+                worker=res["worker"],
+                model=res["model"],
+                session_id=res["session_id"],
+            )
+        )
+        if res.get("fallback_from"):
+            print(t("cli.inspect.fallback_from", fallback_from=res["fallback_from"]))
+        print(t("cli.inspect.changed_files", files=res["changed_files"] or t("cli.common.none")))
+        if res["out_of_bounds_files"]:
+            print(t("cli.inspect.out_of_bounds", files=res["out_of_bounds_files"]))
+        if res["read_repo_violations"]:
+            print(t("cli.inspect.read_repo_violations", files=res["read_repo_violations"]))
+        if res.get("read_only_violation"):
+            print(t("cli.inspect.read_only_violation", files=res.get("touched_files")))
+        if res["verify_exit_code"] is not None:
+            warn = ""
+            if res["verify_exit_code"] not in (0, None) and res["status"] == "completed":
+                warn = t("cli.inspect.verify_advisory_warn")
+            print(t("cli.inspect.verify_exit_code", code=res["verify_exit_code"], warn=warn))
+            if res["verify_output"]:
+                print(t("cli.inspect.verify_output", output=res["verify_output"][:400]))
+        if res["error"]:
+            print(t("cli.inspect.error", error=res["error"]))
+        for att in res.get("attempts") or []:
+            flag = "OK" if att.get("ok") else ("STALLED" if att.get("stalled") else "FAIL")
+            print(
+                t(
+                    "cli.inspect.attempt",
+                    worker=att.get("worker"),
+                    model=att.get("model"),
+                    flag=flag,
+                    duration=att.get("duration_seconds"),
+                )
+            )
+        u = res.get("usage") or {}
+        if u and u.get("acp_unavailable") and not _has_token_usage(u):
+            dur_ms = u.get("duration_ms")
+            if dur_ms is None:
+                dur_ms = int(round(float(res.get("duration_seconds") or 0) * 1000))
+            turns = u.get("num_turns")
+            turns_str = "-" if turns is None else str(turns)
+            print(
+                t(
+                    "cli.inspect.usage_acp_unavailable",
+                    duration_ms=int(dur_ms),
+                    turns=turns_str,
+                )
+            )
+        elif u:
+            print(
+                t(
+                    "cli.inspect.usage_tokens",
+                    input_tokens=u.get("input_tokens", 0),
+                    cache_read=u.get("cache_read_input_tokens", 0),
+                    output_tokens=u.get("output_tokens", 0),
+                    cost=u.get("total_cost_usd", 0),
+                    turns=u.get("num_turns", "-"),
+                )
+            )
+        diag = item.get("diagnostics")
+        if diag:
+            print(t("cli.inspect.diagnostics"))
+            for name, txt in (diag.get("stderr_tail") or {}).items():
+                print(f"  [{name}]\n    " + txt.replace("\n", "\n    "))
+            for name, evs in (diag.get("event_tail") or {}).items():
+                print(f"  [{name}] " + " | ".join(evs))
+        print(t("cli.inspect.diff_file", path=item["diff_path"]))
+        if res["response_summary"]:
+            print(t("cli.inspect.response_summary", summary=res["response_summary"][:600]))
+    return 0
+
+
+def _cmd_resume(args: argparse.Namespace) -> int:
+    _validate_registry_worker(args.worker)
+    origin = _cmd_origin(args)
+    engine = DispatcherEngine(
+        origin=origin,
+        trust_repo_hooks=bool(getattr(args, "trust_repo_hooks", False)),
+    )
+    res = engine.resume_task(
+        run_id=args.run_id,
+        task_id=args.task_id,
+        prompt=args.prompt,
+        escalate=args.escalate,
+        worker=args.worker,
+        model=args.model,
+    )
+    print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+    return 0 if res.status == "completed" else 1
+
+
+def _start_detached_resume_run(
+    engine: DispatcherEngine,
+    run_id: str,
+    origin: str,
+    *,
+    include_verify_failed: bool,
+    refresh_quota: bool,
+    trust_repo_hooks: bool = False,
+) -> int:
+    manifest = engine.store.load_manifest(run_id)
+    log_path = engine.store.run_dir(run_id) / "runner.log"
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    child_env = os.environ.copy()
+    existing_pp = child_env.get("PYTHONPATH", "")
+    child_env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+    cmd = [
+        sys.executable,
+        "-m",
+        "castrun.cli",
+        "resume-run",
+        run_id,
+        "--detached-child",
+        "--origin",
+        origin,
+    ]
+    if not include_verify_failed:
+        cmd.append("--no-verify-failed")
+    if refresh_quota:
+        cmd.append("--refresh-quota")
+    if trust_repo_hooks:
+        cmd.append("--trust-repo-hooks")
+    with log_path.open("a", encoding="utf-8") as log_f:
+        proc = subprocess.Popen(
+            cmd,
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+            **platform_utils.subprocess_group_kwargs(detached=True),
+        )
+    engine.store.save_runner_pid(run_id, proc.pid)
+    time.sleep(0.35)
+    rc = proc.poll()
+    if rc is not None and rc != 0:
+        log_tail = engine.store.read_runner_log_tail(run_id, max_lines=30)
+        print(
+            t(
+                "cli.resume_run.detached_startup_failed",
+                code=rc,
+                log_path=log_path,
+                log_tail=log_tail,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    origin_suffix = _origin_flag(origin)
+    print(
+        json.dumps(
+            {
+                "run_id": manifest.run_id,
+                "status": "queued",
+                "pid": proc.pid,
+                "log_path": str(log_path),
+                "status_cmd": f"castrun status {manifest.run_id}{origin_suffix}",
+                "watch_cmd": f"castrun watch {manifest.run_id}{origin_suffix}",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_resume_run(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    trust_repo_hooks = bool(getattr(args, "trust_repo_hooks", False))
+    engine = DispatcherEngine(origin=origin, trust_repo_hooks=trust_repo_hooks)
+    include_verify_failed = not bool(getattr(args, "no_verify_failed", False))
+    try:
+        if args.detach and not getattr(args, "detached_child", False):
+            return _start_detached_resume_run(
+                engine,
+                args.run_id,
+                origin,
+                include_verify_failed=include_verify_failed,
+                refresh_quota=bool(args.refresh_quota),
+                trust_repo_hooks=trust_repo_hooks,
+            )
+        manifest = engine.resume_run(
+            args.run_id,
+            include_verify_failed=include_verify_failed,
+            refresh_quota=bool(args.refresh_quota),
+        )
+    except FileNotFoundError as exc:
+        print(t("cli.error.prefix", message=exc), file=sys.stderr)
+        hint = _format_run_not_found_hint(args.run_id, "resume-run", origin)
+        if hint:
+            print(hint, file=sys.stderr)
+        return 2
+    print(t("cli.resume_run.resumed", run_id=manifest.run_id, status=manifest.status))
+    for tid, res in manifest.results.items():
+        print(
+            f"  - {tid}: {res.status} (worker={res.worker}, model={res.model}, "
+            f"duration={res.duration_seconds}s)"
+        )
+    return 0 if manifest.status == "completed" else 1
+
+
+def _cmd_merge(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    engine = DispatcherEngine(origin=origin)
+    reports = engine.merge_run(args.run_id, task_ids=args.task)
+    print(json.dumps(reports, ensure_ascii=False, indent=2))
+    return 0 if all(r["merged"] for r in reports) else 1
+
+
+def _cmd_cleanup(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    engine = DispatcherEngine(origin=origin)
+    errors = engine.cleanup_run(args.run_id, keep_branches=args.keep_branches)
+    if errors:
+        print(t("cli.cleanup.warnings", errors=errors))
+        return 1
+    print(t("cli.cleanup.done", run_id=args.run_id))
+    return 0
+
+
+def _cmd_rollback(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    engine = DispatcherEngine(origin=origin)
+    try:
+        report = engine.rollback_run(
+            args.run_id,
+            task_id=args.task,
+            repo=args.repo,
+        )
+    except KeyError as exc:
+        print(t("cli.error.prefix", message=exc), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report.get("ok") else 1
+
+    results = report.get("results") or []
+    errors = report.get("errors") or []
+    if report.get("ok"):
+        print(
+            t(
+                "cli.rollback.ok_header",
+                run_id=args.run_id,
+                count=report.get("rolled_back_count", 0),
+            )
+        )
+    else:
+        print(t("cli.rollback.failed_header", run_id=args.run_id), file=sys.stderr)
+    for item in results:
+        if item.get("restored"):
+            pre_ckpt = item.get("pre_rollback_checkpoint") or "-"
+            print(
+                t(
+                    "cli.rollback.item_restored",
+                    task_id=item["task_id"],
+                    repo=item["repo"],
+                    head_sha=item.get("head_sha") or "-",
+                    pre_ckpt=pre_ckpt,
+                )
+            )
+        else:
+            print(
+                t(
+                    "cli.rollback.item_failed",
+                    task_id=item["task_id"],
+                    repo=item["repo"],
+                    error=item.get("error"),
+                ),
+                file=sys.stderr,
+            )
+    for err in errors:
+        print(t("cli.rollback.error_item", error=err), file=sys.stderr)
+    return 0 if report.get("ok") else 1
+
+
+def _cmd_pause(args: argparse.Namespace) -> int:
+    reason = str(args.reason or "").strip()
+    state = set_writes_paused(True, reason=reason)
+    if args.json:
+        print(json.dumps(state, ensure_ascii=False, indent=2))
+        return 0
+    if reason:
+        print(t("cli.pause.enabled_with_reason", reason=reason))
+    else:
+        print(t("cli.pause.enabled"))
+    return 0
+
+
+def _cmd_unpause(args: argparse.Namespace) -> int:
+    state = set_writes_paused(False, reason="")
+    if args.json:
+        print(json.dumps(state, ensure_ascii=False, indent=2))
+        return 0
+    print(t("cli.pause.disabled"))
+    return 0
+
+
+def _cmd_console(args: argparse.Namespace) -> int:
+    from .admin_server import DEFAULT_HOST, run_admin_server
+
+    origin = _cmd_origin(args)
+    port = int(args.port)
+    if port < 1 or port > 65535:
+        raise ValueError(f"Invalid port: {port}")
+    print(t("cli.console.starting", host=DEFAULT_HOST, port=port))
+    run_admin_server(
+        host=DEFAULT_HOST,
+        port=port,
+        origin=origin,
+        open_browser=bool(args.open),
+    )
+    return 0
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    runs = list_runs(limit=args.limit, origin=origin)
+    if args.json:
+        print(json.dumps(runs, ensure_ascii=False, indent=2))
+        return 0
+    if not runs:
+        print(t("cli.list.empty", origin=origin))
+        return 0
+    print(t("cli.list.title", origin=origin, count=len(runs)))
+    for item in runs:
+        pid = item.get("runner_pid")
+        pid_str = (
+            f" | pid={pid}({'alive' if item.get('runner_alive') else 'dead'})"
+            if pid is not None
+            else ""
+        )
+        workers = ",".join(item.get("workers") or []) or "-"
+        print(
+            t(
+                "cli.list.item",
+                run_id=item["run_id"],
+                run_name=item.get("run_name") or "-",
+                status=item.get("status"),
+                completed=item.get("completed_count", 0),
+                total=item.get("task_count", 0),
+                workers=workers,
+                pid_str=pid_str,
+                updated_at=item.get("updated_at") or "-",
+            )
+        )
+    return 0
+
+
+def _cmd_migrate_origins(args: argparse.Namespace) -> int:
+    report = migrate_origins(
+        dry_run=bool(args.dry_run),
+        default_origin=args.default_origin,
+        create_backup=not args.no_backup,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(format_migration_report(report))
+        backup_path = report.get("backup_path")
+        restore_hint = report.get("restore_hint")
+        if backup_path:
+            print(t("cli.migrate.backup_path", path=backup_path))
+        if restore_hint:
+            print(t("cli.migrate.restore_hint", cmd=restore_hint))
+    return 1 if report.get("errors") else 0
+
+
+def _cmd_restore_backup(args: argparse.Namespace) -> int:
+    result = restore_home_backup(args.backup_dir)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    files = result.get("restored_files") or []
+    print(
+        t(
+            "cli.restore_backup.done",
+            backup_dir=result.get("backup_dir"),
+            count=len(files),
+            home_dir=result.get("home_dir"),
+        )
+    )
+    for rel in files:
+        print(f"- {rel}")
+    return 0
+
+
+def _is_interactive_tty() -> bool:
+    return bool(getattr(sys.stdin, "isatty", lambda: False)()) and bool(
+        getattr(sys.stdout, "isatty", lambda: False)()
+    )
+
+
+def _cmd_self_update(args: argparse.Namespace) -> int:
+    result = install_release(
+        archive_path=args.archive,
+        version=args.version,
+        repo=args.repo,
+        release_base_url=args.release_base_url,
+        core_only=bool(args.core_only),
+        pip_index=args.pip_index,
+        modify_path=not bool(args.no_modify_path),
+        non_interactive=True,
+        yes=True,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        t(
+            "cli.self.update.done",
+            release_id=result["release_id"],
+            version=result["version"],
+        )
+    )
+    print(t("cli.self.update.entrypoint", entrypoint=result["entrypoint"]))
+    if result.get("backup_dir"):
+        print(t("cli.self.update.backup", backup_dir=result["backup_dir"]))
+    if result.get("pruned_releases"):
+        print(t("cli.self.update.pruned", releases=", ".join(result["pruned_releases"])))
+    for warn in result.get("warnings") or []:
+        print(t("cli.self.update.warning", warning=warn), file=sys.stderr)
+    return 0
+
+
+def _cmd_self_list(args: argparse.Namespace) -> int:
+    result = list_releases()
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    releases = result.get("releases") or []
+    if not releases:
+        print(t("cli.self.list.empty", home_dir=result.get("home_dir")))
+        return 0
+    print(t("cli.self.list.header", home_dir=result.get("home_dir")))
+    for row in releases:
+        mark = "*" if row.get("is_current") else " "
+        ver = row.get("version") or "-"
+        created = row.get("created_at") or "-"
+        print(f"{mark} {row['release_id']}  (version={ver}, created={created})")
+    return 0
+
+
+def _cmd_self_rollback(args: argparse.Namespace) -> int:
+    result = rollback_release(target_id=args.release_id)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if result.get("changed"):
+        print(
+            t(
+                "cli.self.rollback.changed",
+                previous=result["previous"],
+                current=result["current"],
+            )
+        )
+    else:
+        print(t("cli.self.rollback.unchanged", current=result["current"]))
+    return 0
+
+
+def _cmd_self_sync_skills(args: argparse.Namespace) -> int:
+    result = sync_skills(
+        target_home=args.home,
+        clients=args.clients,
+        explicit_clients=args.clients is not None,
+        dry_run=bool(args.dry_run),
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    prefix = "[dry-run] " if result.get("dry_run") else ""
+    print(
+        t(
+            "cli.self.sync_skills.canonical",
+            prefix=prefix,
+            path=result.get("canonical_dir"),
+        )
+    )
+    for row in result.get("clients") or []:
+        print(f"{prefix}[{row['action']}] {row['client']}: {row['target']} ({row['message']})")
+    return 0
+
+
+def _cmd_self_install_ide(args: argparse.Namespace) -> int:
+    result = install_ide_extension(
+        target=args.target,
+        vsix_path=args.vsix,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    for row in result.get("installed") or []:
+        print(
+            t(
+                "cli.self.install_ide.installed",
+                ide=row["ide"],
+                vsix=row["vsix"],
+                cli=row["cli"],
+            )
+        )
+    for row in result.get("skipped") or []:
+        print(t("cli.self.install_ide.skipped", ide=row["ide"], reason=row["reason"]))
+    return 0
+
+
+def _cmd_overlay_start(args: argparse.Namespace) -> int:
+    result = start_overlay_daemon(
+        standalone=bool(args.standalone),
+        admin_port=args.port,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
+    if not result.get("ok"):
+        print(
+            t("cli.overlay.start_failed", error=result.get("error") or "unknown error"),
+            file=sys.stderr,
+        )
+        return 1
+    if result.get("already_running"):
+        print(
+            t(
+                "cli.overlay.already_running",
+                pid=result.get("pid"),
+                port=result.get("admin_port"),
+                standalone=result.get("standalone"),
+            )
+        )
+    else:
+        print(
+            t(
+                "cli.overlay.started",
+                pid=result.get("pid"),
+                port=result.get("admin_port"),
+                standalone=result.get("standalone"),
+            )
+        )
+    return 0
+
+
+def _cmd_overlay_stop(args: argparse.Namespace) -> int:
+    result = stop_overlay_daemon()
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print(result.get("message") or t("cli.overlay.stopped_fallback"))
+    return 0
+
+
+def _cmd_overlay_status(args: argparse.Namespace) -> int:
+    diag = get_overlay_diagnostics()
+    if args.json:
+        print(json.dumps(diag, ensure_ascii=False, indent=2))
+        return 0
+    daemon = diag.get("daemon") or {}
+    state_str = f"running (pid={daemon.get('pid')})" if daemon.get("running") else "stopped"
+    mounted = ", ".join(daemon.get("mounted_hosts") or []) or "-"
+    print(
+        t(
+            "cli.overlay.status_line",
+            state=state_str,
+            admin_port=diag.get("admin_port"),
+            capsule_enabled=diag.get("capsule_enabled"),
+            mounted=mounted,
+        )
+    )
+    for host in diag.get("hosts") or []:
+        port_str = str(host["port"]) if host.get("port") is not None else "-"
+        print(
+            f"- {host['host']} ({host['label']}): status={host['status']}, port={port_str}, "
+            f"mounted={host['mounted']}, authorized={host['authorized']} — {host['hint']}"
+        )
+    return 0
+
+
+def _cmd_overlay_authorize_host(args: argparse.Namespace) -> int:
+    result = authorize_overlay_host(args.host)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print(result.get("message") or t("cli.overlay.authorized_fallback", host=result.get("host")))
+    return 0
+
+
+def _cmd_self_uninstall(args: argparse.Namespace) -> int:
+    purge = bool(args.purge)
+    dry_run = bool(args.dry_run)
+    yes = bool(args.yes)
+
+    if not dry_run and not yes:
+        if not _is_interactive_tty():
+            raise InstallerError(t("cli.self.uninstall.non_interactive"))
+        preview = uninstall_runtime(purge=purge, dry_run=True)
+        planned = preview.get("planned_removals") or []
+        if planned:
+            print(t("cli.self.uninstall.planned_header"))
+            for p in planned:
+                print(f"  - {p}")
+        else:
+            print(t("cli.self.uninstall.nothing_detected"))
+        if purge:
+            print(t("cli.self.uninstall.purge_warning"))
+        try:
+            answer = input(t("cli.self.uninstall.confirm_prompt")).strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in {"y", "yes"}:
+            print(t("cli.self.uninstall.cancelled"))
+            return 1
+
+    result = uninstall_runtime(purge=purge, dry_run=dry_run)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    prefix = "[dry-run] " if result.get("dry_run") else ""
+    planned = result.get("planned_removals") or []
+    if not planned:
+        print(t("cli.self.uninstall.nothing_to_remove", prefix=prefix))
+    else:
+        for path in planned:
+            print(t("cli.self.uninstall.removed_item", prefix=prefix, path=path))
+    preserved = result.get("preserved") or []
+    if preserved:
+        print(t("cli.self.uninstall.preserved", paths=", ".join(preserved)))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    from . import __version__
+
+    parser = argparse.ArgumentParser(
+        prog="castrun",
+        description=t("cli.argparse.description"),
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"castrun {__version__}",
+    )
+    _add_lang_arg(parser)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser(
+        "init",
+        help=t("cli.argparse.init.help"),
+        description=t("cli.argparse.init.help"),
+    )
+    p_init.add_argument("--force", action="store_true", help=t("cli.argparse.init.force"))
+    _add_origin_arg(p_init)
+    _add_lang_arg(p_init, suppress_default=True)
+    p_init.set_defaults(func=_cmd_init)
+
+    p_ws = sub.add_parser(
+        "workspaces",
+        help=t("cli.argparse.workspaces.help"),
+        description=t("cli.argparse.workspaces.help"),
+    )
+    p_ws.add_argument("--json", action="store_true")
+    _add_origin_arg(p_ws)
+    _add_lang_arg(p_ws, suppress_default=True)
+    p_ws.set_defaults(func=_cmd_workspaces)
+
+    p_disc = sub.add_parser(
+        "discover",
+        aliases=["workers"],
+        help=t("cli.argparse.discover.help"),
+        description=t("cli.argparse.discover.help"),
+    )
+    p_disc.add_argument("--all", action="store_true", help=t("cli.argparse.discover.all"))
+    p_disc.add_argument("--json", action="store_true", help=t("cli.argparse.discover.json"))
+    _add_origin_arg(p_disc)
+    _add_lang_arg(p_disc, suppress_default=True)
+    p_disc.set_defaults(func=_cmd_discover)
+
+    p_models = sub.add_parser(
+        "models",
+        help=t("cli.argparse.models.help"),
+        description=t("cli.argparse.models.help"),
+    )
+    p_models.add_argument("--worker")
+    p_models.add_argument("--live", action="store_true")
+    _add_origin_arg(p_models)
+    _add_lang_arg(p_models, suppress_default=True)
+    p_models.set_defaults(func=_cmd_models)
+
+    p_quota = sub.add_parser(
+        "quota",
+        help=t("cli.argparse.quota.help"),
+        description=t("cli.argparse.quota.help"),
+    )
+    _add_origin_arg(p_quota)
+    _add_lang_arg(p_quota, suppress_default=True)
+    q_sub = p_quota.add_subparsers(dest="quota_action", required=True)
+    q_show = q_sub.add_parser(
+        "show",
+        help=t("cli.argparse.quota.show.help"),
+        description=t("cli.argparse.quota.show.help"),
+    )
+    q_show.add_argument("--refresh", action="store_true")
+    q_show.add_argument("--json", action="store_true")
+    _add_origin_arg(q_show, suppress_default=True)
+    _add_lang_arg(q_show, suppress_default=True)
+    q_show.set_defaults(func=_cmd_quota)
+
+    q_set = q_sub.add_parser(
+        "set",
+        help=t("cli.argparse.quota.set.help"),
+        description=t("cli.argparse.quota.set.help"),
+    )
+    q_set.add_argument("worker", choices=["cursor"])
+    q_set.add_argument("level", choices=["normal", "low", "exhausted"])
+    _add_origin_arg(q_set, suppress_default=True)
+    _add_lang_arg(q_set, suppress_default=True)
+    q_set.set_defaults(func=_cmd_quota)
+
+    q_clear = q_sub.add_parser(
+        "clear",
+        help=t("cli.argparse.quota.clear.help"),
+        description=t("cli.argparse.quota.clear.help"),
+    )
+    _add_origin_arg(q_clear, suppress_default=True)
+    _add_lang_arg(q_clear, suppress_default=True)
+    q_clear.set_defaults(func=_cmd_quota)
+
+    q_login = q_sub.add_parser(
+        "login",
+        help=t("cli.argparse.quota.login.help"),
+        description=t("cli.argparse.quota.login.help"),
+    )
+    q_login.add_argument("--code", help=t("cli.argparse.quota.login.code"))
+    _add_origin_arg(q_login, suppress_default=True)
+    _add_lang_arg(q_login, suppress_default=True)
+    q_login.set_defaults(func=_cmd_quota)
+
+    p_plan = sub.add_parser(
+        "plan",
+        help=t("cli.argparse.plan.help"),
+        description=t("cli.argparse.plan.help"),
+    )
+    p_plan.add_argument("workspace", help=t("cli.argparse.plan.workspace"))
+    p_plan.add_argument("requirement", nargs="?", help=t("cli.argparse.plan.requirement"))
+    p_plan.add_argument("--req-file", help=t("cli.argparse.plan.req_file"))
+    p_plan.add_argument("--name", help=t("cli.argparse.plan.name"))
+    p_plan.add_argument(
+        "--profile",
+        choices=["fast", "balanced", "strong"],
+        default="balanced",
+        help=t("cli.argparse.plan.profile"),
+    )
+    p_plan.add_argument("--model", help=t("cli.argparse.plan.model"))
+    p_plan.add_argument(
+        "--exec-worker",
+        choices=["codebuddy", "cursor", "antigravity"],
+        help=t("cli.argparse.plan.exec_worker"),
+    )
+    p_plan.add_argument(
+        "--exec-profile",
+        choices=["fast", "balanced", "strong"],
+        default="fast",
+        help=t("cli.argparse.plan.exec_profile"),
+    )
+    p_plan.add_argument("--write-repo", action="append", help=t("cli.argparse.plan.write_repo"))
+    p_plan.add_argument("--read-repo", action="append", help=t("cli.argparse.plan.read_repo"))
+    p_plan.add_argument("--context", action="append", help=t("cli.argparse.plan.context"))
+    p_plan.add_argument(
+        "--out-dir",
+        help=t("cli.argparse.plan.out_dir"),
+    )
+    p_plan.add_argument("--timeout", type=int, help=t("cli.argparse.plan.timeout"))
+    p_plan.add_argument("--dry-run", action="store_true", help=t("cli.argparse.plan.dry_run"))
+    p_plan.add_argument("--detach", action="store_true", help=t("cli.argparse.plan.detach"))
+    p_plan.add_argument("--refresh-quota", action="store_true")
+    p_plan.add_argument(
+        "--with-qa",
+        action="store_true",
+        help=t("cli.argparse.plan.with_qa"),
+    )
+    p_plan.add_argument("--qa-url", help=t("cli.argparse.plan.qa_url"))
+    p_plan.add_argument(
+        "--qa-entry",
+        choices=["url", "borrow"],
+        default="url",
+        help=t("cli.argparse.plan.qa_entry"),
+    )
+    p_plan.add_argument(
+        "--qa-level",
+        choices=["L0", "L0+L1"],
+        default="L0+L1",
+        help=t("cli.argparse.plan.qa_level"),
+    )
+    p_plan.add_argument("--qa-start-cmd", help=t("cli.argparse.plan.qa_start_cmd"))
+    p_plan.add_argument("--qa-ready-url", help=t("cli.argparse.plan.qa_ready_url"))
+    p_plan.add_argument("--qa-ready-timeout", type=int, help=t("cli.argparse.plan.qa_ready_timeout"))
+    _add_origin_arg(p_plan)
+    _add_lang_arg(p_plan, suppress_default=True)
+    p_plan.set_defaults(func=_cmd_plan)
+
+    p_prev = sub.add_parser(
+        "preview",
+        help=t("cli.argparse.preview.help"),
+        description=t("cli.argparse.preview.help"),
+    )
+    p_prev.add_argument("plan", help=t("cli.argparse.common.plan_path"))
+    p_prev.add_argument("--refresh-quota", action="store_true")
+    p_prev.add_argument("--json", action="store_true")
+    p_prev.add_argument("--strict", action="store_true", help=t("cli.argparse.preview.strict"))
+    p_prev.add_argument("--caller-conv", help=t("cli.argparse.preview.caller_conv"))
+    _add_origin_arg(p_prev)
+    _add_lang_arg(p_prev, suppress_default=True)
+    p_prev.set_defaults(func=_cmd_preview)
+
+    p_run = sub.add_parser(
+        "run",
+        help=t("cli.argparse.run.help"),
+        description=t("cli.argparse.run.help"),
+    )
+    p_run.add_argument("plan", help=t("cli.argparse.common.plan_path"))
+    p_run.add_argument("--run-id", help=t("cli.argparse.run.run_id"))
+    p_run.add_argument("--detach", action="store_true", help=t("cli.argparse.run.detach"))
+    p_run.add_argument("--refresh-quota", action="store_true")
+    p_run.add_argument("--no-notify", action="store_true", help=t("cli.argparse.run.no_notify"))
+    p_run.add_argument(
+        "--trust-repo-hooks",
+        action="store_true",
+        help=t("cli.argparse.run.trust_repo_hooks"),
+    )
+    p_run.add_argument("--detached-child", action="store_true", help=argparse.SUPPRESS)
+    _add_origin_arg(p_run)
+    _add_lang_arg(p_run, suppress_default=True)
+    p_run.set_defaults(func=_cmd_run)
+
+    p_list = sub.add_parser(
+        "list",
+        help=t("cli.argparse.list.help"),
+        description=t("cli.argparse.list.help"),
+    )
+    p_list.add_argument("--limit", type=int, default=20, help=t("cli.argparse.list.limit"))
+    p_list.add_argument("--json", action="store_true")
+    _add_origin_arg(p_list)
+    _add_lang_arg(p_list, suppress_default=True)
+    p_list.set_defaults(func=_cmd_list)
+
+    p_watch = sub.add_parser(
+        "watch",
+        help=t("cli.argparse.watch.help"),
+        description=t("cli.argparse.watch.help"),
+    )
+    p_watch.add_argument("run_id")
+    p_watch.add_argument("--interval", type=float, default=2.0, help=t("cli.argparse.watch.interval"))
+    _add_origin_arg(p_watch)
+    _add_lang_arg(p_watch, suppress_default=True)
+    p_watch.set_defaults(func=_cmd_watch)
+
+    p_hand = sub.add_parser(
+        "handoff",
+        help=t("cli.argparse.handoff.help"),
+        description=t("cli.argparse.handoff.help"),
+    )
+    p_hand.add_argument("run_id")
+    _add_origin_arg(p_hand)
+    _add_lang_arg(p_hand, suppress_default=True)
+    p_hand.set_defaults(func=_cmd_handoff)
+
+    p_aud = sub.add_parser(
+        "audit",
+        help=t("cli.argparse.audit.help"),
+        description=t("cli.argparse.audit.help"),
+    )
+    p_aud.add_argument("conversation_id", nargs="?", help=t("cli.argparse.audit.conversation_id"))
+    p_aud.add_argument("--threshold", type=int, default=100_000, help=t("cli.argparse.audit.threshold"))
+    p_aud.add_argument("--json", action="store_true")
+    _add_origin_arg(p_aud)
+    _add_lang_arg(p_aud, suppress_default=True)
+    p_aud.set_defaults(func=_cmd_audit)
+
+    p_scout = sub.add_parser(
+        "scout",
+        help=t("cli.argparse.scout.help"),
+        description=t("cli.argparse.scout.help"),
+    )
+    p_scout.add_argument("workspace", help=t("cli.argparse.scout.workspace"))
+    p_scout.add_argument("question", help=t("cli.argparse.scout.question"))
+    p_scout.add_argument("--context", action="append", help=t("cli.argparse.scout.context"))
+    p_scout.add_argument("--timeout", type=int, default=600)
+    _add_origin_arg(p_scout)
+    _add_lang_arg(p_scout, suppress_default=True)
+    p_scout.set_defaults(func=_cmd_scout)
+
+    p_cast = sub.add_parser(
+        "cast",
+        help=t("cli.argparse.cast.help"),
+        add_help=False,
+    )
+    p_cast.add_argument("cast_args", nargs=argparse.REMAINDER)
+    p_cast.set_defaults(func=_cmd_cast)
+
+    p_stat = sub.add_parser(
+        "status",
+        help=t("cli.argparse.status.help"),
+        description=t("cli.argparse.status.help"),
+    )
+    p_stat.add_argument("run_id")
+    p_stat.add_argument("--json", action="store_true")
+    _add_origin_arg(p_stat)
+    _add_lang_arg(p_stat, suppress_default=True)
+    p_stat.set_defaults(func=_cmd_status)
+
+    p_insp = sub.add_parser(
+        "inspect",
+        help=t("cli.argparse.inspect.help"),
+        description=t("cli.argparse.inspect.help"),
+    )
+    p_insp.add_argument("run_id")
+    p_insp.add_argument("--task", help=t("cli.argparse.inspect.task"))
+    p_insp.add_argument("--json", action="store_true")
+    _add_origin_arg(p_insp)
+    _add_lang_arg(p_insp, suppress_default=True)
+    p_insp.set_defaults(func=_cmd_inspect)
+
+    p_res = sub.add_parser(
+        "resume",
+        help=t("cli.argparse.resume.help"),
+        description=t("cli.argparse.resume.help"),
+    )
+    p_res.add_argument("run_id")
+    p_res.add_argument("task_id")
+    p_res.add_argument("--prompt", required=True)
+    p_res.add_argument("--escalate", action="store_true")
+    p_res.add_argument("--worker")
+    p_res.add_argument("--model")
+    p_res.add_argument(
+        "--trust-repo-hooks",
+        action="store_true",
+        help=t("cli.argparse.run.trust_repo_hooks"),
+    )
+    _add_origin_arg(p_res)
+    _add_lang_arg(p_res, suppress_default=True)
+    p_res.set_defaults(func=_cmd_resume)
+
+    p_resume_run = sub.add_parser(
+        "resume-run",
+        help=t("cli.argparse.resume_run.help"),
+        description=t("cli.argparse.resume_run.help"),
+    )
+    p_resume_run.add_argument("run_id")
+    p_resume_run.add_argument(
+        "--no-verify-failed",
+        action="store_true",
+        help=t("cli.argparse.resume_run.no_verify_failed"),
+    )
+    p_resume_run.add_argument("--refresh-quota", action="store_true")
+    p_resume_run.add_argument("--detach", action="store_true", help=t("cli.argparse.resume_run.detach"))
+    p_resume_run.add_argument(
+        "--trust-repo-hooks",
+        action="store_true",
+        help=t("cli.argparse.run.trust_repo_hooks"),
+    )
+    p_resume_run.add_argument("--detached-child", action="store_true", help=argparse.SUPPRESS)
+    _add_origin_arg(p_resume_run)
+    _add_lang_arg(p_resume_run, suppress_default=True)
+    p_resume_run.set_defaults(func=_cmd_resume_run)
+
+    p_merge = sub.add_parser(
+        "merge",
+        help=t("cli.argparse.merge.help"),
+        description=t("cli.argparse.merge.help"),
+    )
+    p_merge.add_argument("run_id")
+    p_merge.add_argument("--task", action="append", help=t("cli.argparse.merge.task"))
+    _add_origin_arg(p_merge)
+    _add_lang_arg(p_merge, suppress_default=True)
+    p_merge.set_defaults(func=_cmd_merge)
+
+    p_clean = sub.add_parser(
+        "cleanup",
+        help=t("cli.argparse.cleanup.help"),
+        description=t("cli.argparse.cleanup.help"),
+    )
+    p_clean.add_argument("run_id")
+    p_clean.add_argument("--keep-branches", action="store_true")
+    _add_origin_arg(p_clean)
+    _add_lang_arg(p_clean, suppress_default=True)
+    p_clean.set_defaults(func=_cmd_cleanup)
+
+    p_rb = sub.add_parser(
+        "rollback",
+        help=t("cli.argparse.rollback.help"),
+        description=t("cli.argparse.rollback.help"),
+    )
+    p_rb.add_argument("run_id")
+    p_rb.add_argument("--task", help=t("cli.argparse.rollback.task"))
+    p_rb.add_argument("--repo", help=t("cli.argparse.rollback.repo"))
+    p_rb.add_argument("--json", action="store_true")
+    _add_origin_arg(p_rb)
+    _add_lang_arg(p_rb, suppress_default=True)
+    p_rb.set_defaults(func=_cmd_rollback)
+
+    p_pause = sub.add_parser(
+        "pause",
+        help=t("cli.argparse.pause.help"),
+        description=t("cli.argparse.pause.help"),
+    )
+    p_pause.add_argument("--reason", default="", help=t("cli.argparse.pause.reason"))
+    p_pause.add_argument("--json", action="store_true")
+    _add_origin_arg(p_pause)
+    _add_lang_arg(p_pause, suppress_default=True)
+    p_pause.set_defaults(func=_cmd_pause)
+
+    p_unpause = sub.add_parser(
+        "unpause",
+        help=t("cli.argparse.unpause.help"),
+        description=t("cli.argparse.unpause.help"),
+    )
+    p_unpause.add_argument("--json", action="store_true")
+    _add_origin_arg(p_unpause)
+    _add_lang_arg(p_unpause, suppress_default=True)
+    p_unpause.set_defaults(func=_cmd_unpause)
+
+    p_console = sub.add_parser(
+        "console",
+        help=t("cli.argparse.console.help"),
+        description=t("cli.argparse.console.help"),
+    )
+    p_console.add_argument("--port", type=int, default=28891, help=t("cli.argparse.console.port"))
+    p_console.add_argument("--open", action="store_true", help=t("cli.argparse.console.open"))
+    _add_origin_arg(p_console)
+    _add_lang_arg(p_console, suppress_default=True)
+    p_console.set_defaults(func=_cmd_console)
+
+    p_lang = sub.add_parser(
+        "lang",
+        help=t("cli.argparse.lang.help"),
+        description=t("cli.argparse.lang.help"),
+    )
+    p_lang.add_argument(
+        "language",
+        nargs="?",
+        default=None,
+        help=t("cli.argparse.lang.language"),
+    )
+    p_lang.add_argument("--json", action="store_true")
+    _add_lang_arg(p_lang, suppress_default=True)
+    p_lang.set_defaults(func=_cmd_lang)
+
+    p_overlay = sub.add_parser(
+        "overlay",
+        help=t("cli.argparse.overlay.help"),
+        description=t("cli.argparse.overlay.help"),
+    )
+    _add_lang_arg(p_overlay, suppress_default=True)
+    ov_sub = p_overlay.add_subparsers(dest="overlay_action", required=True)
+
+    p_ov_start = ov_sub.add_parser(
+        "start",
+        help=t("cli.argparse.overlay.start.help"),
+        description=t("cli.argparse.overlay.start.help"),
+    )
+    p_ov_start.add_argument("--standalone", action="store_true", help=t("cli.argparse.overlay.start.standalone"))
+    p_ov_start.add_argument("--port", type=int, default=None, help=t("cli.argparse.overlay.start.port"))
+    p_ov_start.add_argument("--json", action="store_true")
+    _add_lang_arg(p_ov_start, suppress_default=True)
+    p_ov_start.set_defaults(func=_cmd_overlay_start)
+
+    p_ov_stop = ov_sub.add_parser(
+        "stop",
+        help=t("cli.argparse.overlay.stop.help"),
+        description=t("cli.argparse.overlay.stop.help"),
+    )
+    p_ov_stop.add_argument("--json", action="store_true")
+    _add_lang_arg(p_ov_stop, suppress_default=True)
+    p_ov_stop.set_defaults(func=_cmd_overlay_stop)
+
+    p_ov_status = ov_sub.add_parser(
+        "status",
+        help=t("cli.argparse.overlay.status.help"),
+        description=t("cli.argparse.overlay.status.help"),
+    )
+    p_ov_status.add_argument("--json", action="store_true")
+    _add_lang_arg(p_ov_status, suppress_default=True)
+    p_ov_status.set_defaults(func=_cmd_overlay_status)
+
+    p_ov_auth = ov_sub.add_parser(
+        "authorize-host",
+        help=t("cli.argparse.overlay.authorize_host.help"),
+        description=t("cli.argparse.overlay.authorize_host.help"),
+    )
+    p_ov_auth.add_argument("host", help=t("cli.argparse.overlay.authorize_host.host"))
+    p_ov_auth.add_argument("--json", action="store_true")
+    _add_lang_arg(p_ov_auth, suppress_default=True)
+    p_ov_auth.set_defaults(func=_cmd_overlay_authorize_host)
+
+    p_mig = sub.add_parser(
+        "migrate-origins",
+        help=t("cli.argparse.migrate_origins.help"),
+        description=t("cli.argparse.migrate_origins.help"),
+    )
+    p_mig.add_argument("--dry-run", action="store_true", help=t("cli.argparse.migrate_origins.dry_run"))
+    p_mig.add_argument(
+        "--default-origin",
+        default="unknown",
+        help=t("cli.argparse.migrate_origins.default_origin"),
+    )
+    p_mig.add_argument(
+        "--no-backup",
+        action="store_true",
+        help=t("cli.argparse.migrate_origins.no_backup"),
+    )
+    p_mig.add_argument("--json", action="store_true")
+    _add_lang_arg(p_mig, suppress_default=True)
+    p_mig.set_defaults(func=_cmd_migrate_origins)
+
+    p_restore = sub.add_parser(
+        "restore-backup",
+        help=t("cli.argparse.restore_backup.help"),
+        description=t("cli.argparse.restore_backup.help"),
+    )
+    p_restore.add_argument("backup_dir", help=t("cli.argparse.restore_backup.backup_dir"))
+    p_restore.add_argument("--json", action="store_true")
+    _add_lang_arg(p_restore, suppress_default=True)
+    p_restore.set_defaults(func=_cmd_restore_backup)
+
+    p_self = sub.add_parser(
+        "self",
+        help=t("cli.argparse.self.help"),
+        description=t("cli.argparse.self.help"),
+    )
+    _add_lang_arg(p_self, suppress_default=True)
+    self_sub = p_self.add_subparsers(dest="self_action", required=True)
+
+    p_self_update = self_sub.add_parser(
+        "update",
+        help=t("cli.argparse.self.update.help"),
+        description=t("cli.argparse.self.update.help"),
+    )
+    p_self_update.add_argument("--version", help=t("cli.argparse.self.update.version"))
+    p_self_update.add_argument("--archive", help=t("cli.argparse.self.update.archive"))
+    p_self_update.add_argument("--core-only", action="store_true", help=t("cli.argparse.self.update.core_only"))
+    p_self_update.add_argument("--pip-index", help=t("cli.argparse.self.update.pip_index"))
+    p_self_update.add_argument("--release-base-url", help=t("cli.argparse.self.update.release_base_url"))
+    p_self_update.add_argument("--repo", default=DEFAULT_REPO, help=t("cli.argparse.self.update.repo"))
+    p_self_update.add_argument("--no-modify-path", action="store_true", help=t("cli.argparse.self.update.no_modify_path"))
+    p_self_update.add_argument("--json", action="store_true")
+    _add_lang_arg(p_self_update, suppress_default=True)
+    p_self_update.set_defaults(func=_cmd_self_update)
+
+    p_self_list = self_sub.add_parser(
+        "list",
+        help=t("cli.argparse.self.list.help"),
+        description=t("cli.argparse.self.list.help"),
+    )
+    p_self_list.add_argument("--json", action="store_true")
+    _add_lang_arg(p_self_list, suppress_default=True)
+    p_self_list.set_defaults(func=_cmd_self_list)
+
+    p_self_rollback = self_sub.add_parser(
+        "rollback",
+        help=t("cli.argparse.self.rollback.help"),
+        description=t("cli.argparse.self.rollback.help"),
+    )
+    p_self_rollback.add_argument("release_id", nargs="?", default=None, help=t("cli.argparse.self.rollback.release_id"))
+    p_self_rollback.add_argument("--json", action="store_true")
+    _add_lang_arg(p_self_rollback, suppress_default=True)
+    p_self_rollback.set_defaults(func=_cmd_self_rollback)
+
+    p_self_sync = self_sub.add_parser(
+        "sync-skills",
+        help=t("cli.argparse.self.sync_skills.help"),
+        description=t("cli.argparse.self.sync_skills.help"),
+    )
+    p_self_sync.add_argument("--clients", help=t("cli.argparse.self.sync_skills.clients"))
+    p_self_sync.add_argument("--home", help=t("cli.argparse.self.sync_skills.home"))
+    p_self_sync.add_argument("--dry-run", action="store_true", help=t("cli.argparse.self.sync_skills.dry_run"))
+    p_self_sync.add_argument("--json", action="store_true")
+    _add_lang_arg(p_self_sync, suppress_default=True)
+    p_self_sync.set_defaults(func=_cmd_self_sync_skills)
+
+    p_self_ide = self_sub.add_parser(
+        "install-ide",
+        help=t("cli.argparse.self.install_ide.help"),
+        description=t("cli.argparse.self.install_ide.help"),
+    )
+    p_self_ide.add_argument(
+        "--target",
+        default="antigravity",
+        help=t(
+            "cli.argparse.self.install_ide.target",
+            targets="|".join((*SUPPORTED_IDE_TARGETS, "all")),
+        ),
+    )
+    p_self_ide.add_argument("--vsix", help=t("cli.argparse.self.install_ide.vsix"))
+    p_self_ide.add_argument("--json", action="store_true")
+    _add_lang_arg(p_self_ide, suppress_default=True)
+    p_self_ide.set_defaults(func=_cmd_self_install_ide)
+
+    p_self_uninstall = self_sub.add_parser(
+        "uninstall",
+        help=t("cli.argparse.self.uninstall.help"),
+        description=t("cli.argparse.self.uninstall.help"),
+    )
+    p_self_uninstall.add_argument("--purge", action="store_true", help=t("cli.argparse.self.uninstall.purge"))
+    p_self_uninstall.add_argument("--dry-run", action="store_true", help=t("cli.argparse.self.uninstall.dry_run"))
+    p_self_uninstall.add_argument("-y", "--yes", action="store_true", help=t("cli.argparse.self.uninstall.yes"))
+    p_self_uninstall.add_argument("--json", action="store_true")
+    _add_lang_arg(p_self_uninstall, suppress_default=True)
+    p_self_uninstall.set_defaults(func=_cmd_self_uninstall)
+
+    return parser
+
+
+SUBAGENT_BLOCK_EXIT_CODE = 5
+_RECURSION_BLOCKED_COMMANDS = frozenset({"run", "cast", "scout", "plan", "resume", "resume-run"})
+_SELF_BLOCKED_COMMANDS = _RECURSION_BLOCKED_COMMANDS | frozenset({"self"})
+
+
+def main(argv: list[str] | None = None) -> int:
+    platform_utils.configure_stdio_utf8()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    cli_lang_applied = False
+    try:
+        cli_lang = _extract_cli_lang(raw_argv)
+        if cli_lang is not None:
+            set_runtime_lang(cli_lang)
+            cli_lang_applied = True
+    except ValueError as exc:
+        print(t("cli.error.prefix", message=exc), file=sys.stderr)
+        return 2
+    try:
+        parser = build_parser()
+        args = parser.parse_args(raw_argv)
+        if (
+            os.environ.get("CASTRUN_SUBAGENT") == "1"
+            or os.environ.get("CASTRUN_WORKER") == "1"
+        ) and args.command in _SELF_BLOCKED_COMMANDS:
+            task_id = os.environ.get("CASTRUN_WORKER_TASK_ID", "").strip()
+            details = [t("cli.guard.detail_command", command=args.command)]
+            if task_id:
+                details.append(t("cli.guard.detail_task", task_id=task_id))
+            print(
+                t(
+                    "cli.guard.recursion_blocked",
+                    details=t("cli.guard.detail_sep").join(details),
+                ),
+                file=sys.stderr,
+            )
+            return SUBAGENT_BLOCK_EXIT_CODE
+        maybe_warn_source_prod_home()
+        try:
+            return int(args.func(args))
+        except InstallerError as exc:
+            print(t("cli.error.prefix", message=exc), file=sys.stderr)
+            return 1
+        except CastError as exc:
+            print(t("cli.error.prefix", message=exc), file=sys.stderr)
+            return exc.exit_code or 1
+        except ValueError as exc:
+            print(t("cli.error.prefix", message=exc), file=sys.stderr)
+            return 2
+        except FileNotFoundError as exc:
+            print(t("cli.error.prefix", message=exc), file=sys.stderr)
+            run_id = getattr(args, "run_id", None)
+            if run_id:
+                hint = _format_run_not_found_hint(str(run_id), str(args.command), _cmd_origin(args))
+                if hint:
+                    print(hint, file=sys.stderr)
+            return 1
+    finally:
+        if cli_lang_applied:
+            set_runtime_lang(None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

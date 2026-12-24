@@ -1,0 +1,30 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Node / IDE packaging & generated bundles
+node_modules/
+*.vsix
+castrun/ui/monitor.html
+castrun/ui/katex.js
+castrun/ui/mermaid.js
+ide-extension/media/monitor.js
+ide-extension/media/monitor.css
+ide-extension/media/katex.js
+ide-extension/media/mermaid.js
+ide-extension/dist/
+
+# OS / Local scratch & private docs
+.DS_Store
+.tmp-pixel-agents/
+.gemini-task/
+.local-docs/
+docs/superpowers/

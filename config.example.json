@@ -1,0 +1,185 @@
+{
+  "default_track": "default",
+  "default_single_isolation": "direct",
+  "tracks": {
+    "default": {
+      "description": "默认通用调度赛道（Antigravity + Cursor 池）",
+      "preferred_workers": ["antigravity", "cursor"],
+      "routing_strategy": "quota_first",
+      "default_profile": "fast"
+    },
+    "hard": {
+      "description": "攻坚赛道（高难任务或返工失败升级）",
+      "preferred_workers": ["antigravity", "cursor"],
+      "routing_strategy": "quota_first",
+      "default_profile": "strong"
+    },
+    "planner": {
+      "description": "需求分析与任务拆解赛道（固定 Antigravity，默认 balanced）",
+      "preferred_workers": ["antigravity"],
+      "allow_auto_escalate": false,
+      "default_profile": "balanced"
+    },
+    "restricted": {
+      "description": "受控隔离赛道示例（仅使用指定 Worker，不自动外泄升级）",
+      "isolated": true,
+      "preferred_workers": ["claude"],
+      "allow_auto_escalate": false,
+      "default_profile": "fast"
+    }
+  },
+  "roles": {
+    "scout": {
+      "label": "代码摸底员",
+      "description": "只读翻源码、理调用链、输出 ≤3KB 调研摘要",
+      "profile": "fast",
+      "read_only": true,
+      "isolation": "direct"
+    },
+    "planner": {
+      "label": "技术架构师",
+      "description": "需求分析与任务拆解（固定 Antigravity）",
+      "worker": "antigravity",
+      "track": "planner",
+      "profile": "balanced",
+      "isolation": "direct"
+    },
+    "builder": {
+      "label": "一线搬砖侠",
+      "description": "常规模块开发、页面样式、单测落地",
+      "profile": "fast",
+      "isolation": "direct"
+    },
+    "qa": {
+      "label": "找茬测开",
+      "description": "浏览器 E2E 与回归测试，报告写 .qa-artifacts/",
+      "profile": "fast",
+      "isolation": "direct",
+      "resource_locks": ["browser"]
+    },
+    "chief": {
+      "label": "救火大队长",
+      "description": "高难攻关、复杂重构、疑难 Bug 排障（可写强力池）",
+      "track": "hard",
+      "profile": "strong",
+      "isolation": "direct",
+      "read_only": false
+    },
+    "reviewer": {
+      "label": "终审主程",
+      "description": "只读 Code Review、口径复核、改动风险排查",
+      "profile": "balanced",
+      "read_only": true,
+      "isolation": "direct"
+    }
+  },
+  "workspaces": {
+    "example-ws": {
+      "path": "/path/to/your/project.code-workspace",
+      "track": "default"
+    }
+  },
+  "path_rules": [
+    {
+      "match": "~/Work/restricted/**",
+      "track": "restricted"
+    },
+    {
+      "match": "~/Projects/**",
+      "track": "default"
+    }
+  ],
+  "quota_policy": {
+    "agy_cache_ttl_seconds": 180,
+    "agy_low_threshold": 0.15,
+    "agy_exhausted_threshold": 0.05,
+    "agy_prefer_alt_pool_before_fallback": true,
+    "cursor_fallback_on_rate_limit": true,
+    "cooldown_minutes": 30
+  },
+  "network_retry": {
+    "max_retries": 2,
+    "base_delay_seconds": 3,
+    "max_delay_seconds": 20
+  },
+  "models": {
+    "antigravity": {
+      "fast": ["gemini-flash", "claude-sonnet"],
+      "balanced": ["gemini-pro", "claude-sonnet"],
+      "strong": ["gemini-pro", "claude-opus"]
+    },
+    "gemini-cli": {
+      "fast": "auto",
+      "balanced": "auto",
+      "strong": "auto"
+    },
+    "cursor": {
+      "fast": "auto",
+      "balanced": "auto",
+      "strong": "auto"
+    },
+    "codebuddy": {
+      "fast": "auto",
+      "balanced": "auto",
+      "strong": "auto"
+    },
+    "claude": {
+      "fast": "haiku",
+      "balanced": "sonnet",
+      "strong": "opus"
+    },
+    "codex": {
+      "fast": "auto",
+      "balanced": "auto",
+      "strong": "auto"
+    }
+  },
+  "worker_options": {
+    "codebuddy": {
+      "context_window": {
+        "fast": "600k",
+        "balanced": "600k",
+        "strong": "1m"
+      },
+      "effort": {
+        "fast": null,
+        "balanced": "high",
+        "strong": "max"
+      }
+    },
+    "cursor": {
+      "context_window": null,
+      "effort": null
+    }
+  },
+  "watchdog": {
+    "codebuddy": {"first_activity_seconds": 60, "idle_seconds": 120},
+    "cursor": {"first_activity_seconds": 180, "idle_seconds": 300},
+    "antigravity": {"first_activity_seconds": 180, "idle_seconds": 300},
+    "gemini-cli": {"first_activity_seconds": 120, "idle_seconds": 240},
+    "claude": {"first_activity_seconds": 180, "idle_seconds": 300},
+    "codex": {"first_activity_seconds": 180, "idle_seconds": 300},
+    "_default": {"first_activity_seconds": 120, "idle_seconds": 240}
+  },
+  "bootstrap": {
+    "default_strategy": "auto",
+    "copy_env_files": true,
+    "npm_registry": ""
+  },
+  "handoff": {
+    "context_warn_tokens": 100000
+  },
+  "monitor": {
+    "scan_external_sessions": false
+  },
+  "notifications": {
+    "macos": true,
+    "sound": "Glass",
+    "auto_conversation": {
+      "enabled": true,
+      "model": "flash",
+      "tags": ["castrun", "acceptance"],
+      "only_on_detach": true
+    }
+  }
+}

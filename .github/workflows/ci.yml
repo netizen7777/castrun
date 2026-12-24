@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  version-check:
+    name: Version Sync Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify cross-ecosystem version consistency
+        run: python scripts/bump-version.py --check
+
+  python-test:
+    name: Python Tests (${{ matrix.os }} / py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.11"
+          - os: windows-latest
+            python-version: "3.11"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set up pnpm (Unix)
+        if: runner.os != 'Windows'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js 22 (Unix)
+        if: runner.os != 'Windows'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build UI bundle for Python integration tests (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          pnpm --dir ui install --frozen-lockfile
+          pnpm --dir ui run build
+
+      - name: Install Python test dependencies (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[all]" pytest
+
+      - name: Install Python test dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+
+      - name: Run full pytest suite (Unix)
+        if: runner.os != 'Windows'
+        run: python -m pytest -q
+
+      - name: Run cross-platform and Windows test suite (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pytest -q `
+            tests/test_platform_utils.py `
+            tests/test_win_process_compat.py `
+            tests/test_installer.py `
+            tests/test_self_cli_and_install_scripts.py `
+            tests/test_packaging_and_release.py `
+            tests/test_origin_and_config.py `
+            tests/test_workspace.py `
+            tests/test_subagent_guard.py `
+            tests/test_scenes_and_diff.py `
+            tests/test_security_guard.py
+
+  ui-and-ide:
+    name: UI & IDE Extension Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Check UI (typecheck, test, build)
+        run: |
+          pnpm --dir ui install --frozen-lockfile
+          pnpm --dir ui run typecheck
+          pnpm --dir ui run test
+          pnpm --dir ui run build
+
+      - name: Check IDE Extension (typecheck, test, build)
+        run: |
+          pnpm --dir ide-extension install --frozen-lockfile
+          pnpm --dir ide-extension run typecheck
+          pnpm --dir ide-extension run test
+          pnpm --dir ide-extension run build

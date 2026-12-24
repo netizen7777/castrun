@@ -1,0 +1,456 @@
+"""Pure stdlib cross-platform primitives for process groups, dir links, and venv paths."""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import os
+import signal
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+_ERROR_ACCESS_DENIED = 5
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_DETACHED_PROCESS = 0x00000008
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def is_windows() -> bool:
+    """Return True when running on Windows."""
+    return os.name == "nt" or sys.platform == "win32"
+
+
+def subprocess_group_kwargs(*, detached: bool = False) -> dict[str, Any]:
+    """Return platform-specific kwargs for spawning a subprocess in its own process group."""
+    if is_windows():
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", _CREATE_NEW_PROCESS_GROUP)
+        if detached:
+            flags |= getattr(subprocess, "DETACHED_PROCESS", _DETACHED_PROCESS)
+            flags |= getattr(subprocess, "CREATE_NO_WINDOW", _CREATE_NO_WINDOW)
+        return {"creationflags": flags}
+    return {"start_new_session": True}
+
+
+def pid_alive(
+    pid: int,
+    *,
+    kill_fn: Callable[[int, int], None] | None = None,
+) -> bool:
+    """Return True if a process with the given PID is currently alive."""
+    if pid <= 0:
+        return False
+
+    if is_windows():
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return int(kernel32.GetLastError()) == _ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            if not ok:
+                return False
+            return int(exit_code.value) == _STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+
+    killer = os.kill if kill_fn is None else kill_fn
+    try:
+        killer(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def terminate_pid_tree(pid: int, *, force: bool = False) -> bool:
+    """Terminate a process (and its process group/tree when possible)."""
+    if pid <= 0:
+        return False
+
+    if is_windows():
+        cmd = ["taskkill", "/T"]
+        if force:
+            cmd.append("/F")
+        cmd.extend(["/PID", str(pid)])
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=10,
+            )
+            if res.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+            return True
+        except OSError:
+            return False
+
+    sig = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
+    try:
+        pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pgid = None
+
+    try:
+        if pgid == pid:
+            os.killpg(pgid, sig)
+        else:
+            os.kill(pid, sig)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def terminate_popen_group(
+    proc: subprocess.Popen[Any],
+    *,
+    grace_seconds: float = 3.0,
+) -> None:
+    """Cleanly terminate a synchronous Popen subprocess and its process group/tree."""
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+
+    grace = max(0.0, float(grace_seconds))
+    if is_windows():
+        pid = proc.pid
+        if proc.poll() is None:
+            if pid:
+                terminate_pid_tree(pid, force=False)
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                if pid:
+                    terminate_pid_tree(pid, force=True)
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+        return
+
+    pgid = proc.pid
+    if proc.poll() is None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+
+    # Reap any remaining descendant processes in the process group if still alive.
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+
+    deadline = time.monotonic() + min(1.0, grace)
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+        time.sleep(0.05)
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+async def terminate_async_process_group(
+    proc: asyncio.subprocess.Process,
+    *,
+    grace_seconds: float = 3.0,
+) -> None:
+    """Terminate an asyncio subprocess and its entire process group/tree."""
+    pid = proc.pid
+    if not pid:
+        return
+
+    grace = max(0.0, float(grace_seconds))
+    if is_windows():
+        deadline = time.monotonic() + grace
+        try:
+            await asyncio.to_thread(terminate_pid_tree, pid, force=False)
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except (ProcessLookupError, OSError):
+                    pass
+            if proc.returncode is None:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            try:
+                terminate_pid_tree(pid, force=True)
+            except Exception:
+                pass
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except (ProcessLookupError, OSError):
+                    pass
+            raise
+
+        if proc.returncode is None:
+            await asyncio.to_thread(terminate_pid_tree, pid, force=True)
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except (ProcessLookupError, OSError):
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except (asyncio.TimeoutError, OSError):
+                    pass
+        return
+
+    try:
+        pgid = os.getpgid(pid)
+    except (ProcessLookupError, OSError):
+        pgid = pid
+
+    def _pg_alive() -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    def _signal_pg(sig: int) -> None:
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    _signal_pg(signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    try:
+        if proc.returncode is None:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                pass
+        while _pg_alive() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+    except asyncio.CancelledError:
+        _signal_pg(signal.SIGKILL)
+        raise
+
+    if proc.returncode is None or _pg_alive():
+        _signal_pg(signal.SIGKILL)
+        if proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except (asyncio.TimeoutError, OSError):
+                pass
+
+
+def is_dir_link(path: Path | str) -> bool:
+    """Return True if *path* is a symlink or (on Windows) a directory junction/reparse point."""
+    p = Path(path)
+    try:
+        if p.is_symlink():
+            return True
+    except OSError:
+        return False
+
+    if not is_windows():
+        return False
+
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", _FILE_ATTRIBUTE_REPARSE_POINT)
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    return bool(file_attrs & reparse_flag)
+
+
+_CMD_METACHARS = frozenset('&|<>^%!"\r\n\x00')
+
+
+def _assert_safe_cmd_path(path_str: str, label: str) -> str:
+    if any(ch in _CMD_METACHARS for ch in path_str):
+        raise ValueError(f"Unsafe character in {label} for Windows cmd execution: {path_str!r}")
+    return path_str
+
+
+def create_dir_link(src: Path | str, dst: Path | str) -> str:
+    """Create a directory link at *dst* pointing to *src*. Returns 'symlink' or 'junction'."""
+    src_path = Path(src)
+    dst_path = Path(dst)
+    if not is_windows():
+        os.symlink(src_path, dst_path)
+        return "symlink"
+
+    try:
+        os.symlink(src_path, dst_path, target_is_directory=True)
+        return "symlink"
+    except OSError as sym_err:
+        safe_dst = _assert_safe_cmd_path(str(dst_path), "dst")
+        safe_src = _assert_safe_cmd_path(str(src_path), "src")
+        res = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", safe_dst, safe_src],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise OSError(
+                f"Failed to create directory link {dst_path} -> {src_path}: "
+                f"symlink error={sym_err}; mklink /J failed ({res.returncode}): {detail}"
+            ) from sym_err
+        return "junction"
+
+
+def remove_dir_link(dst: Path | str) -> None:
+    """Remove only the directory link itself, never recursing into target contents."""
+    dst_path = Path(dst)
+    try:
+        is_sym = dst_path.is_symlink()
+    except OSError:
+        is_sym = False
+
+    if is_sym:
+        if is_windows():
+            try:
+                dst_path.unlink()
+                return
+            except OSError:
+                os.rmdir(dst_path)
+                return
+        dst_path.unlink()
+        return
+
+    if is_windows() and is_dir_link(dst_path):
+        os.rmdir(dst_path)
+        return
+
+    if not os.path.lexists(dst_path):
+        return
+    raise OSError(f"Refusing to remove non-link path: {dst_path}")
+
+
+def atomic_switch_dir_link(target: Path | str, link_path: Path | str) -> str:
+    """Atomically (or safely with rollback on Windows) switch *link_path* to point to *target*."""
+    target_path = Path(target)
+    dst_path = Path(link_path)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if not is_windows():
+        tmp_link = dst_path.parent / f".{dst_path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+        if os.path.lexists(tmp_link):
+            tmp_link.unlink()
+        try:
+            os.symlink(target_path, tmp_link)
+            os.replace(tmp_link, dst_path)
+        except Exception:
+            if os.path.lexists(tmp_link):
+                try:
+                    tmp_link.unlink()
+                except OSError:
+                    pass
+            raise
+        return "symlink"
+
+    backup_path: Path | None = None
+    if os.path.lexists(dst_path):
+        if not is_dir_link(dst_path):
+            raise OSError(f"Existing path is not a directory link: {dst_path}")
+        backup_path = dst_path.parent / f".{dst_path.name}.old.{os.getpid()}"
+        if os.path.lexists(backup_path):
+            remove_dir_link(backup_path)
+        os.rename(dst_path, backup_path)
+
+    try:
+        kind = create_dir_link(target_path, dst_path)
+    except Exception:
+        if backup_path is not None and os.path.lexists(backup_path):
+            try:
+                os.rename(backup_path, dst_path)
+            except OSError:
+                pass
+        raise
+
+    if backup_path is not None and os.path.lexists(backup_path):
+        remove_dir_link(backup_path)
+    return kind
+
+
+def venv_bin_dir(venv_dir: Path | str) -> Path:
+    """Return the platform-specific scripts/bin directory of a virtual environment."""
+    return Path(venv_dir) / ("Scripts" if is_windows() else "bin")
+
+
+def venv_python_path(venv_dir: Path | str) -> Path:
+    """Return the platform-specific python executable path inside a virtual environment."""
+    return venv_bin_dir(venv_dir) / ("python.exe" if is_windows() else "python")
+
+
+def configure_stdio_utf8() -> None:
+    """Ensure stdout/stderr use UTF-8 with replacement fallback to avoid Windows cp1252 crashes."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass

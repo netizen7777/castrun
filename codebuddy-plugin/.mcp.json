@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "castrun": {
+      "command": "${CODEBUDDY_PLUGIN_ROOT}/bin/mcp-server",
+      "args": []
+    }
+  }
+}

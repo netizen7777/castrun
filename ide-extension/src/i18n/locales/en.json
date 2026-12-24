@@ -1,0 +1,19 @@
+{
+  "statusBar.origin.unknown": "[Unknown Client]",
+  "statusBar.error.checkSettings": "{error}\nPlease check castrun.repoPath / pythonPath settings",
+  "statusBar.active.clickToView": "Click to view",
+  "statusBar.active.runLine": "{runName} ({status}, {completedCount}/{taskCount})",
+  "statusBar.idle.latest": "{runName} ({status})",
+  "statusBar.idle.empty": "No dispatch runs yet, click to open Monitor",
+  "panel.copyHandoff.copied": "Handoff prompt copied; paste it into the Agent chat on the right",
+  "panel.openFile.notAFile": "Path is not an openable file: {path}",
+  "panel.openFile.notFound": "File does not exist (it may have been in a cleaned-up worktree): {path}",
+  "panel.openExternal.unsupportedProtocol": "Only http/https external links are supported: {url}",
+  "panel.openExternal.failed": "Unable to open external link: {url}",
+  "bridgeClient.error.disposed": "Bridge disposed",
+  "bridgeClient.error.stdioNotPiped": "Bridge stdio is not piped",
+  "bridgeClient.error.notRunning": "Bridge is not running",
+  "bridgeClient.error.timeout": "Request timed out",
+  "bridgeClient.error.exited": "Bridge exited ({reason})",
+  "bridgeClient.error.generic": "Bridge error"
+}

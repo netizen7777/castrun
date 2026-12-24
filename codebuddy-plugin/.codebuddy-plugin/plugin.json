@@ -1,0 +1,23 @@
+{
+  "name": "castrun",
+  "version": "1.0.0",
+  "description": "CodeBuddy 自主多任务调度插件：拆解需求、预览路由、串行/隔离派发并隔离追踪 CodeBuddy 自身调度记录。",
+  "description_en": "Autonomous multi-task dispatching plugin for CodeBuddy with origin-isolated runs, plans, and MCP monitor integration.",
+  "author": {
+    "name": "netizen7777",
+    "email": "373111373+netizen7777@users.noreply.github.com"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "castrun",
+    "multi-agent",
+    "orchestration",
+    "codebuddy",
+    "mcp",
+    "workflow"
+  ],
+  "skills": [
+    "./skills/castrun"
+  ],
+  "mcpServers": "./.mcp.json"
+}

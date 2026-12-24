@@ -1,0 +1,12 @@
+{
+  "ext.description": "在编辑器页签中查看 CastRun 监控面板，并用底部状态栏静默显示运行中的调度。",
+  "cmd.openMonitor.title": "CastRun: 打开监控面板",
+  "cmd.openMonitorBeside.title": "CastRun: 在侧边打开监控面板",
+  "cmd.openSettings.title": "CastRun: 打开设置",
+  "cfg.repoPath.description": "castrun 运行时或源码路径。默认指向稳定运行时快照 ~/.castrun/runtime/current，开发调试时可在工作区设置中覆盖为源码仓库路径。子进程会把该目录注入 PYTHONPATH。",
+  "cfg.pythonPath.description": "Python 解释器路径。为空时依次探测 ${repoPath}/.venv/bin/python、${repoPath}/../.venv/bin/python 与系统 python3。",
+  "cfg.homeDir.description": "可选覆盖 ~/.castrun 目录（对应 CASTRUN_HOME）。",
+  "cfg.openFileColumn.description": "点击 Diff 中的文件时，在旁边分屏（beside）或当前编辑器组（active）打开。",
+  "cfg.autoOpenOnNewRun.description": "检测到新的运行中任务时是否自动弹开监控页签。默认 false：只点亮底部状态栏，不打断当前焦点。",
+  "cfg.origin.description": "当前 IDE 主脑标识（留空时按宿主名称自动识别，用于严格隔离不同主脑的调度记录）。"
+}

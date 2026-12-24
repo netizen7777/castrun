@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CANDIDATE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+HOME_RUNTIME="${CASTRUN_HOME:-${HOME}/.castrun}/runtime/current"
+
+if [[ -n "${CASTRUN_RUNTIME:-}" ]]; then
+  ROOT="${CASTRUN_RUNTIME}"
+elif [[ -n "${CASTRUN_REPO:-}" ]]; then
+  ROOT="${CASTRUN_REPO}"
+elif [[ -d "${HOME_RUNTIME}/castrun" ]]; then
+  ROOT="${HOME_RUNTIME}"
+elif [[ -d "${CANDIDATE_ROOT}/castrun" ]]; then
+  ROOT="${CANDIDATE_ROOT}"
+else
+  echo "Error: could not locate castrun source root. Set CASTRUN_RUNTIME or CASTRUN_REPO." >&2
+  exit 1
+fi
+
+ROOT_PARENT="$(dirname "${ROOT}")"
+if [[ -x "${ROOT_PARENT}/.venv/bin/python" ]]; then
+  PYTHON_BIN="${ROOT_PARENT}/.venv/bin/python"
+elif [[ -x "${ROOT}/.venv/bin/python" ]]; then
+  PYTHON_BIN="${ROOT}/.venv/bin/python"
+else
+  PYTHON_BIN="$(command -v python3 || true)"
+fi
+
+if [[ -z "${PYTHON_BIN}" ]]; then
+  echo "Error: python3 executable not found (checked ${ROOT_PARENT}/.venv/bin/python, ${ROOT}/.venv/bin/python, and PATH)" >&2
+  exit 1
+fi
+
+export PYTHONSAFEPATH=1
+export PYTHONPATH="${ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+
+exec "${PYTHON_BIN}" -m castrun.mcp_server --origin codebuddy "$@"

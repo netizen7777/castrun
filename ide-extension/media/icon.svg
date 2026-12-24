@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges" role="img" aria-label="CastRun">
+  <!-- Metallic pixel badge frame (1px chamfered corners) -->
+  <rect x="1" y="0" width="14" height="16" fill="#1B263B"/>
+  <rect x="0" y="1" width="16" height="14" fill="#1B263B"/>
+  <rect x="1" y="0" width="14" height="1" fill="#364B6E"/>
+  <rect x="0" y="1" width="1" height="14" fill="#364B6E"/>
+  <rect x="1" y="0" width="3" height="1" fill="#4F6991"/>
+  <rect x="0" y="1" width="2" height="1" fill="#4F6991"/>
+  <rect x="0" y="2" width="1" height="2" fill="#4F6991"/>
+  <!-- Deep terminal slate interior -->
+  <rect x="1" y="1" width="14" height="14" fill="#101726"/>
+  <rect x="1" y="1" width="1" height="1" fill="#4F6991"/>
+  <rect x="14" y="14" width="1" height="1" fill="#1B263B"/>
+  <!-- Subtle HUD dots -->
+  <rect x="2" y="3" width="1" height="1" fill="#23324D"/>
+  <rect x="13" y="3" width="1" height="1" fill="#23324D"/>
+  <!-- Master orchestrator core -->
+  <rect x="6" y="3" width="4" height="3" fill="#F59E0B"/>
+  <rect x="7" y="5" width="3" height="1" fill="#D97706"/>
+  <rect x="9" y="4" width="1" height="1" fill="#D97706"/>
+  <rect x="9" y="5" width="1" height="1" fill="#9A3412"/>
+  <rect x="6" y="3" width="3" height="1" fill="#FDE047"/>
+  <rect x="6" y="4" width="2" height="1" fill="#FDE047"/>
+  <rect x="7" y="3" width="1" height="2" fill="#FFFBEB"/>
+  <!-- Orthogonal 1-to-3 dispatch bus -->
+  <rect x="3" y="7" width="10" height="1" fill="#64748B"/>
+  <rect x="8" y="6" width="1" height="1" fill="#475569"/>
+  <rect x="4" y="8" width="1" height="2" fill="#475569"/>
+  <rect x="8" y="8" width="1" height="2" fill="#475569"/>
+  <rect x="12" y="8" width="1" height="2" fill="#475569"/>
+  <rect x="3" y="9" width="1" height="1" fill="#64748B"/>
+  <rect x="7" y="9" width="1" height="1" fill="#64748B"/>
+  <rect x="11" y="9" width="1" height="1" fill="#64748B"/>
+  <rect x="3" y="7" width="1" height="2" fill="#CBD5E1"/>
+  <rect x="7" y="8" width="1" height="1" fill="#CBD5E1"/>
+  <rect x="11" y="7" width="1" height="2" fill="#CBD5E1"/>
+  <rect x="7" y="6" width="1" height="2" fill="#F8FAFC"/>
+  <!-- 3 parallel worker blocks (Cyan / Emerald / Violet) -->
+  <rect x="3" y="10" width="2" height="2" fill="#38BDF8"/>
+  <rect x="3" y="10" width="1" height="1" fill="#BAE6FD"/>
+  <rect x="4" y="11" width="1" height="1" fill="#0284C7"/>
+  <rect x="7" y="10" width="2" height="2" fill="#34D399"/>
+  <rect x="7" y="10" width="1" height="1" fill="#A7F3D0"/>
+  <rect x="8" y="11" width="1" height="1" fill="#059669"/>
+  <rect x="11" y="10" width="2" height="2" fill="#A78BFA"/>
+  <rect x="11" y="10" width="1" height="1" fill="#DDD6FE"/>
+  <rect x="12" y="11" width="1" height="1" fill="#7C3AED"/>
+</svg>

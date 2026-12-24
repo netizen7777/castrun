@@ -1,0 +1,19 @@
+{
+  "statusBar.origin.unknown": "[未识别客户端]",
+  "statusBar.error.checkSettings": "{error}\n请检查 castrun.repoPath / pythonPath 设置",
+  "statusBar.active.clickToView": "点击查看",
+  "statusBar.active.runLine": "{runName} ({status}, {completedCount}/{taskCount})",
+  "statusBar.idle.latest": "{runName} ({status})",
+  "statusBar.idle.empty": "暂无调度任务，点击打开监控面板",
+  "panel.copyHandoff.copied": "已复制验收指令，可直接粘贴到右侧 Agent 对话框",
+  "panel.openFile.notAFile": "路径不是可打开的文件: {path}",
+  "panel.openFile.notFound": "文件不存在（可能位于已清理的 worktree 中）: {path}",
+  "panel.openExternal.unsupportedProtocol": "仅支持打开 http/https 外部链接: {url}",
+  "panel.openExternal.failed": "无法打开外部链接: {url}",
+  "bridgeClient.error.disposed": "桥接进程已释放",
+  "bridgeClient.error.stdioNotPiped": "桥接进程 stdio 未建立管道",
+  "bridgeClient.error.notRunning": "桥接进程未运行",
+  "bridgeClient.error.timeout": "请求超时",
+  "bridgeClient.error.exited": "桥接进程已退出 ({reason})",
+  "bridgeClient.error.generic": "桥接调用出错"
+}

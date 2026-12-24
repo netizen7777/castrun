@@ -1,0 +1,12 @@
+{
+  "ext.description": "View the CastRun Monitor in an editor tab and quietly show running dispatches in the status bar.",
+  "cmd.openMonitor.title": "CastRun: Open Monitor",
+  "cmd.openMonitorBeside.title": "CastRun: Open Monitor to the Side",
+  "cmd.openSettings.title": "CastRun: Open Settings",
+  "cfg.repoPath.description": "Path to the CastRun runtime or source repository. Defaults to the stable runtime snapshot ~/.castrun/runtime/current; override it in workspace settings when developing from source. This directory is prepended to PYTHONPATH for child processes.",
+  "cfg.pythonPath.description": "Path to the Python interpreter. When empty, probes ${repoPath}/.venv/bin/python, ${repoPath}/../.venv/bin/python, and system python3 in order.",
+  "cfg.homeDir.description": "Optional override for the ~/.castrun directory (maps to CASTRUN_HOME).",
+  "cfg.openFileColumn.description": "Open files clicked in diffs in the side editor group (beside) or the active editor group (active).",
+  "cfg.autoOpenOnNewRun.description": "Automatically open the Monitor tab when a new running dispatch is detected. Defaults to false: only illuminates the status bar without stealing focus.",
+  "cfg.origin.description": "Identifier for the current IDE host agent (leave empty to auto-detect from host name, used to strictly isolate dispatch records across hosts)."
+}
