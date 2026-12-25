@@ -222,15 +222,80 @@ function isInternalWebviewOrDevtoolsUrl(url) {
   return false;
 }
 
+const LOOPBACK_HOSTNAMES = new Set([
+  '127.0.0.1',
+  'localhost',
+  '::1',
+  '[::1]',
+]);
+
+const IDE_WORKBENCH_PROTOCOLS = new Set([
+  'vscode-file:',
+  'vscode-app:',
+  'file:',
+]);
+
+const ANTIGRAVITY_DESKTOP_LOCAL_PROTOCOLS = new Set([
+  'file:',
+  'app:',
+  'antigravity:',
+]);
+
+function isLoopbackHostname(hostname) {
+  return LOOPBACK_HOSTNAMES.has(String(hostname || '').trim().toLowerCase());
+}
+
+function isAntigravityDesktopTitle(title) {
+  const clean = String(title || '').trim();
+  if (!clean) return false;
+  return /(?:^|[\s\-—–·|])antigravity$/i.test(clean);
+}
+
+function isMountableHostPageUrl(spec, url, title, options = {}) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (_err) {
+    return false;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+
+  if (spec.id === 'antigravity_desktop') {
+    if (ANTIGRAVITY_DESKTOP_LOCAL_PROTOCOLS.has(protocol)) {
+      return true;
+    }
+    if (protocol === 'http:' || protocol === 'https:') {
+      if (!isLoopbackHostname(parsed.hostname)) {
+        return false;
+      }
+      const adminPort = Number(options.adminPort);
+      if (
+        Number.isInteger(adminPort) &&
+        adminPort > 0 &&
+        parsed.port &&
+        Number(parsed.port) === adminPort
+      ) {
+        return false;
+      }
+      return isAntigravityDesktopTitle(title);
+    }
+    return false;
+  }
+
+  return IDE_WORKBENCH_PROTOCOLS.has(protocol);
+}
+
 /**
  * Classify a CDP `/json/list` target entry and return normalized metadata if it
  * represents a mountable main host window page, otherwise null.
  *
  * @param {string} hostId
  * @param {Record<string, any>} target
+ * @param {{ adminPort?: number }} [options]
  * @returns {{ hostId: string, origin: string, title: string, url: string, wsUrl: string, targetId: string } | null}
  */
-export function classifyHostTarget(hostId, target) {
+export function classifyHostTarget(hostId, target, options = {}) {
   const spec = HOST_SPECS[hostId];
   if (!spec || !target || typeof target !== 'object') {
     return null;
@@ -256,6 +321,10 @@ export function classifyHostTarget(hostId, target) {
 
   // Exclude embedded iframe/webview pages that expose parentId pointing to another page
   if (typeof target.parentId === 'string' && target.parentId.trim()) {
+    return null;
+  }
+
+  if (!isMountableHostPageUrl(spec, url, title, options)) {
     return null;
   }
 

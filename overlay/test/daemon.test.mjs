@@ -388,6 +388,110 @@ test('classifyHostTarget accepts main workbench pages and filters out devtools/w
   }
 });
 
+test('classifyHostTarget excludes embedded browser tabs in Antigravity Desktop and IDE hosts', () => {
+  // Real Antigravity Desktop main window over loopback HTTP
+  const agLoopbackMain = classifyHostTarget(
+    'antigravity_desktop',
+    {
+      id: 'ag-loopback-1',
+      type: 'page',
+      title: 'Feature Debug - sample-app - Antigravity',
+      url: 'http://127.0.0.1:54496/onboarding?login=true&project=demo-proj',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:54491/devtools/page/ag-loopback-1',
+    },
+    { adminPort: 28891 },
+  );
+  assert.equal(agLoopbackMain?.hostId, 'antigravity_desktop');
+  assert.equal(agLoopbackMain?.targetId, 'ag-loopback-1');
+
+  const agBareTitle = classifyHostTarget(
+    'antigravity_desktop',
+    {
+      id: 'ag-loopback-2',
+      type: 'page',
+      title: 'Antigravity',
+      url: 'http://localhost:54496/',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:54491/devtools/page/ag-loopback-2',
+    },
+    { adminPort: 28891 },
+  );
+  assert.equal(agBareTitle?.targetId, 'ag-loopback-2');
+
+  // Embedded browser tabs inside Antigravity Desktop must be rejected
+  const agRejectedBrowserTabs = [
+    {
+      id: 'ag-ext-web',
+      type: 'page',
+      title: 'Sample Dashboard',
+      url: 'https://app.example.com/dashboard',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:54491/devtools/page/ag-ext-web',
+    },
+    {
+      id: 'ag-ext-with-brand',
+      type: 'page',
+      title: 'Docs - Antigravity',
+      url: 'https://docs.example.com/antigravity',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:54491/devtools/page/ag-ext-with-brand',
+    },
+    {
+      id: 'ag-local-dev',
+      type: 'page',
+      title: 'Local Dev App',
+      url: 'http://localhost:5173/dashboard',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:54491/devtools/page/ag-local-dev',
+    },
+    {
+      id: 'ag-castrun-tab',
+      type: 'page',
+      title: 'CastRun',
+      url: 'http://127.0.0.1:28891/',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:54491/devtools/page/ag-castrun-tab',
+    },
+    {
+      id: 'ag-castrun-tab-brand-title',
+      type: 'page',
+      title: 'CastRun - Antigravity',
+      url: 'http://127.0.0.1:28891/?origin=antigravity',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:54491/devtools/page/ag-castrun-tab-brand-title',
+    },
+  ];
+  for (const t of agRejectedBrowserTabs) {
+    assert.equal(classifyHostTarget('antigravity_desktop', t, { adminPort: 28891 }), null);
+  }
+
+  // VS Code-family hosts must reject http(s) embedded browser pages and only accept workbench URLs
+  for (const ideHost of ['antigravity_ide', 'cursor', 'codebuddy', 'vscode']) {
+    assert.equal(
+      classifyHostTarget(ideHost, {
+        id: 'ide-web-1',
+        type: 'page',
+        title: 'Example Web',
+        url: 'https://app.example.com/dashboard',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/ide-web-1',
+      }),
+      null,
+    );
+    assert.equal(
+      classifyHostTarget(ideHost, {
+        id: 'ide-local-1',
+        type: 'page',
+        title: 'Localhost Preview',
+        url: 'http://127.0.0.1:3000/',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/ide-local-1',
+      }),
+      null,
+    );
+    const ok = classifyHostTarget(ideHost, {
+      id: 'ide-wb-1',
+      type: 'page',
+      title: 'sample-app',
+      url: 'vscode-file://vscode-app/Applications/IDE.app/out/vs/code/electron-browser/workbench/workbench.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/ide-wb-1',
+    });
+    assert.equal(ok?.targetId, 'ide-wb-1');
+  }
+});
+
 test('buildPanelOpenPlan routes browser vs auto across all 5 hosts', () => {
   const browserPlan = buildPanelOpenPlan({
     hostId: 'cursor',

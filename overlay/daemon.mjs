@@ -883,8 +883,17 @@ export class OverlayDaemon {
       }
 
       const targets = [];
+      const seenRawTargetIds = new Set();
       for (const rawTarget of probeRes.value) {
-        const classified = classifyHostTarget(hostId, rawTarget);
+        if (rawTarget && typeof rawTarget === 'object') {
+          const rawId = String(rawTarget.id || rawTarget.targetId || rawTarget.webSocketDebuggerUrl || '');
+          if (rawId) {
+            seenRawTargetIds.add(rawId);
+          }
+        }
+        const classified = classifyHostTarget(hostId, rawTarget, {
+          adminPort: this.adminPort,
+        });
         if (classified) {
           targets.push(classified);
         }
@@ -908,10 +917,11 @@ export class OverlayDaemon {
         }
       }
 
-      // Close sessions belonging to this host that disappeared from /json/list
+      // Close sessions belonging to this host that disappeared or are no longer mountable
       for (const [key, session] of [...this.sessions.entries()]) {
         if (session.hostId === hostId && !activeKeys.has(key)) {
-          await this._detachSession(key, false);
+          const stillOpen = seenRawTargetIds.has(session.targetId);
+          await this._detachSession(key, stillOpen);
         }
       }
 
