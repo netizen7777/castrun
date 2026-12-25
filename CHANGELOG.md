@@ -1,5 +1,61 @@
 # Changelog
 
+## [1.0.1] - 2026-12-25
+
+> **CastRun (`castrun`) v1.0.1 — patch release fixing Topbar Capsule Overlay target filtering and stale session cleanup across Antigravity Desktop and IDE hosts.**
+>
+> **CastRun（`castrun`）v1.0.1 补丁版 —— 修复顶栏胶囊悬浮监控在 Antigravity Desktop 与 IDE 宿主内误挂内嵌浏览器标签页及失效会话残留问题。**
+
+### Highlights / 核心亮点
+
+- **Stricter Overlay Host Page Filtering / 更精准的顶栏胶囊宿主页面过滤**
+  Topbar Capsule Overlay now validates mountable page protocols and origins in `classifyHostTarget`: Antigravity Desktop only accepts local desktop protocols or loopback main windows matching the Antigravity title (excluding the CastRun admin port, local dev previews, and external websites), while VS Code-family IDE hosts (`antigravity_ide`, `cursor`, `codebuddy`, `vscode`) only mount on workbench protocols (`vscode-file:`, `vscode-app:`, `file:`).
+  顶栏胶囊悬浮监控现在会在 `classifyHostTarget` 中严格校验可挂载页面协议与来源：Antigravity Desktop 仅放行本地协议或标题匹配的非管理端回环主窗口（排除内嵌外部网页、本地开发页与 CastRun 管理端页面），其余 VS Code 系 IDE 宿主仅放行 workbench 协议页面，避免胶囊误入内嵌浏览器标签页。
+- **Clean Detach for Unmountable Still-Open Pages / 仍打开但已不可挂载页面的自动卸载清理**
+  During CDP target polling, `OverlayDaemon` now forwards `adminPort` and tracks currently open raw target IDs so pages that remain open after becoming unmountable are actively unmounted and cleaned up rather than leaving stale overlay sessions behind.
+  `OverlayDaemon` 在 CDP 目标轮询中透传 `adminPort` 并记录当前存活的原始目标 ID；当页面保持打开但变为不可挂载状态时，自动执行卸载与会话清理，消除界面残留。
+- **Expanded Overlay Regression Tests / 补充顶栏胶囊过滤单元测试**
+  Added unit tests covering Antigravity Desktop loopback windows, rejected external/local/admin embedded tabs, and VS Code-family IDE workbench filtering.
+  新增针对 Antigravity Desktop 回环主窗、内嵌外部/本地/管理端标签页拦截及 VS Code 系 IDE 过滤逻辑的回归单元测试。
+
+### Quick Install / 快速安装
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://github.com/netizen7777/castrun/releases/download/v1.0.1/install.sh | bash
+```
+
+**Windows (PowerShell 5.1+ / 7+):**
+
+```powershell
+irm https://github.com/netizen7777/castrun/releases/download/v1.0.1/install.ps1 | iex
+```
+
+**Direct Python Wheel / 直接安装 `.whl`（已内含预构建监控 UI）：**
+
+```bash
+pip install "https://github.com/netizen7777/castrun/releases/download/v1.0.1/castrun-1.0.1-py3-none-any.whl[all]"
+```
+
+### Release Assets / 发布产物说明
+
+| Artifact / 产物 | Purpose / 用途 |
+| :--- | :--- |
+| `install.sh` | One-line installer for macOS & Linux / macOS 与 Linux 一键安装脚本 |
+| `install.ps1` | One-line installer for Windows PowerShell / Windows 一键安装脚本 |
+| `castrun-v1.0.1.tar.gz` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for macOS & Linux / 完整离线包（Unix） |
+| `castrun-v1.0.1.zip` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for Windows / 完整离线包（Windows） |
+| `castrun-1.0.1-py3-none-any.whl` | Prebuilt Python wheel with bundled Monitor UI & locales / 含监控 UI 与双语包的 Python Wheel 包 |
+| `castrun-ide-1.0.1.vsix` | IDE extension for VS Code, Cursor, Antigravity & CodeBuddy / 编辑器扩展安装包 |
+| `SHA256SUMS.txt` | SHA-256 checksums for all release artifacts / 全部发行产物 SHA-256 校验清单 |
+
+### Requirements / 运行环境
+
+- **Python**: `3.11+` (core CLI has zero third-party dependencies; `mcp` / `admin` extras are optional)
+- **Platforms**: macOS, Linux, Windows (verified by automated smoke tests on Ubuntu, macOS, and Windows)
+- **Docs / 文档**: [README (English)](https://github.com/netizen7777/castrun/blob/v1.0.1/README.md) · [简体中文文档](https://github.com/netizen7777/castrun/blob/v1.0.1/README.zh-CN.md)
+
 ## [1.0.0] - 2026-12-24
 
 > **CastRun (`castrun`) v1.0.0 — initial public release of the local-first, zero-dependency multi-agent coding orchestrator for CLI & ACP agents.**
