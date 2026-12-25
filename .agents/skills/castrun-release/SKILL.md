@@ -23,7 +23,7 @@ Follow [docs/RELEASING.md](../../../docs/RELEASING.md) as the authoritative SOP 
    - `python scripts/bump-version.py --check vX.Y.Z`
    - `python scripts/extract-release-notes.py --tag vX.Y.Z --changelog CHANGELOG.md`
    - `PYTHONIOENCODING=cp1252 python scripts/extract-release-notes.py --tag vX.Y.Z --changelog CHANGELOG.md >/dev/null`
-   - Validate `.github/workflows/ci.yml`, `.github/workflows/release.yml`, and `.github/release.yml` YAML syntax when modified.
+   - Validate `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/workflows/macos-compat.yml`, and `.github/release.yml` YAML syntax when modified.
    - Run `python -m pytest -q` and `PYTHONIOENCODING=cp1252 python -m pytest -q tests/test_packaging_and_release.py`.
    - When UI or IDE extension files changed, also run `typecheck`, `test`, and `build` in `ui/` and `ide-extension/`.
 5. **Preserve Pipeline Architecture**:

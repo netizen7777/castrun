@@ -26,6 +26,7 @@ BUILD_SCRIPT = REPO_ROOT / "scripts" / "build-release.py"
 EXTRACT_NOTES_SCRIPT = REPO_ROOT / "scripts" / "extract-release-notes.py"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
+MACOS_COMPAT_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "macos-compat.yml"
 RELEASE_NOTES_CONFIG = REPO_ROOT / ".github" / "release.yml"
 
 
@@ -545,8 +546,9 @@ def test_ci_workflow_structure_and_rules() -> None:
     assert "bump-version.py --check" in version_job
 
     py_job = _extract_job_block(text, "python-test")
-    for os_name in ("ubuntu-latest", "macos-latest", "windows-latest"):
+    for os_name in ("ubuntu-latest", "windows-latest"):
         assert os_name in py_job
+    assert "macos-latest" not in py_job, "macOS checks belong in macos-compat.yml to avoid hosted pool queue cancellations"
     assert '"3.11"' in py_job
     assert '"3.12"' in py_job
     for required_win_test in (
@@ -609,8 +611,9 @@ def test_release_workflow_structure_and_rules() -> None:
     # smoke-test job: must NOT checkout source or install Node/pnpm
     smoke_job = _extract_job_block(text, "smoke-test")
     assert "needs: build" in smoke_job
-    for os_name in ("ubuntu-latest", "macos-latest", "windows-latest"):
+    for os_name in ("ubuntu-latest", "windows-latest"):
         assert os_name in smoke_job
+    assert "macos-latest" not in smoke_job, "macOS release smoke belongs in macos-compat.yml to avoid blocking publish on queue timeouts"
     assert "actions/checkout" not in smoke_job, "smoke-test must not checkout source"
     assert "setup-node" not in smoke_job, "smoke-test must not install Node"
     assert "pnpm" not in smoke_job, "smoke-test must not install pnpm"
@@ -639,6 +642,34 @@ def test_release_workflow_structure_and_rules() -> None:
     cleanup_job = _extract_job_block(text, "cleanup-dry-run")
     assert "dry_run == true" in cleanup_job
     assert "DELETE" in cleanup_job
+
+
+def test_macos_compat_workflow_structure_and_rules() -> None:
+    assert MACOS_COMPAT_WORKFLOW.is_file()
+    text = MACOS_COMPAT_WORKFLOW.read_text(encoding="utf-8")
+    assert "\t" not in text, "macos-compat.yml must not contain tab characters"
+
+    # Triggers: async post-release smoke, scheduled off-peak regression, and manual dispatch
+    assert "release:" in text
+    assert "- published" in text
+    assert "schedule:" in text
+    assert "workflow_dispatch:" in text
+
+    py_job = _extract_job_block(text, "python-test")
+    assert "runs-on: macos-15" in py_job
+    assert "python -m pytest -q" in py_job
+
+    smoke_job = _extract_job_block(text, "release-smoke")
+    assert "runs-on: macos-15" in smoke_job
+    assert "actions/checkout" not in smoke_job, "release-smoke must not checkout source"
+    assert "setup-node" not in smoke_job, "release-smoke must not install Node"
+    assert "pnpm" not in smoke_job, "release-smoke must not install pnpm"
+    assert "SHA256SUMS.txt" in smoke_job
+    assert "install.sh --non-interactive --core-only" in smoke_job
+    assert "load_monitor_html" in smoke_job
+    assert "self rollback" in smoke_job
+    assert "self uninstall --yes" in smoke_job
+    assert "--no-deps" in smoke_job
 
 
 # ---------------------------------------------------------------------------

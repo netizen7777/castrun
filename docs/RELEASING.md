@@ -106,7 +106,7 @@ python scripts/extract-release-notes.py --tag vX.Y.Z --changelog CHANGELOG.md
 PYTHONIOENCODING=cp1252 python scripts/extract-release-notes.py --tag vX.Y.Z --changelog CHANGELOG.md >/dev/null
 
 # 3. YAML 语法校验（若修改过 workflow 或 .github/release.yml）
-ruby -ryaml -e 'YAML.load_file(".github/workflows/ci.yml"); YAML.load_file(".github/workflows/release.yml"); YAML.load_file(".github/release.yml"); puts "YAML OK"'
+ruby -ryaml -e 'YAML.load_file(".github/workflows/ci.yml"); YAML.load_file(".github/workflows/release.yml"); YAML.load_file(".github/workflows/macos-compat.yml"); YAML.load_file(".github/release.yml"); puts "YAML OK"'
 
 # 4. Python 全量单测（含打包与流水线结构断言）
 python -m pytest -q
@@ -137,15 +137,15 @@ git push origin vX.Y.Z
 
 推送 `vX.Y.Z` 后会自动触发 `.github/workflows/release.yml`：
 1. `build`：校验版本一致 → 构建 UI & VSIX → 跑全量单测 → 生成 7 项发行产物 → 抽取 `CHANGELOG.md` 对应章节 → 创建 **Draft Release**（标题 `CastRun vX.Y.Z`）并上传资产；
-2. `smoke-test`：在 `ubuntu-latest` / `macos-latest` / `windows-latest` 三端通过 GitHub API 下载 Draft 资产，验证 `SHA256SUMS.txt`、离线包安装/双版本回滚/自卸载以及纯净 venv Wheel 安装；
-3. `publish`：三端冒烟全绿后自动执行 `PATCH draft=false` 正式转正发布。
+2. `smoke-test`：在 `ubuntu-latest` / `windows-latest` 双端通过 GitHub API 下载 Draft 资产，验证 `SHA256SUMS.txt`、离线包安装/双版本回滚/自卸载以及纯净 venv Wheel 安装；
+3. `publish`：双端冒烟全绿后自动执行 `PATCH draft=false` 正式转正发布，并异步触发 `.github/workflows/macos-compat.yml`（`macos-15`）补跑 macOS 发行包冒烟，避免 GitHub 免费 macOS runner 公共池排队超时阻断发版。
 
 > 需要提前演练且不公开发版时，可在 GitHub Actions 手动触发 `Release` workflow 并保留默认 `dry_run: true`，跑完后 `cleanup-dry-run` 会自动删除临时草稿。
 
 ### Step 6：远端验收
 确认以下 3 项全部通过：
-1. `CI` workflow（`main`）：全平台测试、Version Sync、UI & IDE Checks 绿灯；
-2. `Release` workflow（`vX.Y.Z`）：`build`、三端 `smoke-test`、`publish` 全部绿灯；
+1. `CI` workflow（`main`）：Ubuntu/Windows 全量测试、Version Sync、UI & IDE Checks 绿灯；
+2. `Release` workflow（`vX.Y.Z`）：`build`、Ubuntu/Windows `smoke-test`、`publish` 全部绿灯（转正后 `.github/workflows/macos-compat.yml` 异步补跑 macOS 冒烟）；
 3. GitHub Release 页面（`https://github.com/netizen7777/castrun/releases/tag/vX.Y.Z`）：
    - 标题为 `CastRun vX.Y.Z`（正式版带 `Latest`，预发布带 `Pre-release`）；
    - 正文正确渲染中英双语发布说明；
@@ -171,5 +171,5 @@ git push origin vX.Y.Z
 - **Windows `cp1252` 编码**：所有可能向 stdout/stderr 打印中文的 CLI、安装器或发布脚本必须配置 UTF-8（如 `reconfigure(encoding="utf-8", errors="replace")`、`PYTHONUTF8=1`），调用子进程的测试须显式传 `encoding="utf-8"`。
 - **Windows `self uninstall` 自删除**：卸载时由 `castrun.cmd` 切换到基座 Python 并使用延迟自删标记（`CASTRUN_DEFER_UNLINK` / `CASTRUN_DEFER_MARKER`），避免锁死运行中的 `runtime\.venv\Scripts\python.exe` 或报 `The batch file cannot be found.`。
 - **VSIX 打包**：`ide-extension/scripts/install.sh` 须使用支持 `--skip-license` 的 `@vscode/vsce`，切勿回退至已废弃的 `vsce@2.x`。
-- **Workflow 结构断言**：修改 `.github/workflows/ci.yml`、`.github/workflows/release.yml` 或 `.github/release.yml` 后，必须同步核对并运行 `tests/test_packaging_and_release.py`。
+- **Workflow 结构断言**：修改 `.github/workflows/ci.yml`、`.github/workflows/release.yml`、`.github/workflows/macos-compat.yml` 或 `.github/release.yml` 后，必须同步核对并运行 `tests/test_packaging_and_release.py`。
 - **Notes 文件路径**：`extract-release-notes.py` 输出文件应放在 `dist/release-notes.md`，**不得**放入 `dist/release/` 目录，避免混入 `dist/release/*` 资产上传破坏 `SHA256SUMS.txt` 校验。
