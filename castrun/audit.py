@@ -10,19 +10,10 @@ from typing import Any
 from .i18n import t as _t
 from .security import ensure_within_dir, validate_safe_id
 from .store import RunStore
+from .usage import has_token_usage
 
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
-TOKEN_USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "total_tokens")
-
-
-def _has_token_usage(usage: Any) -> bool:
-    """Return True when usage contains at least one numeric token count."""
-    if not isinstance(usage, dict):
-        return False
-    return any(
-        isinstance(usage.get(k), (int, float)) and not isinstance(usage.get(k), bool)
-        for k in TOKEN_USAGE_KEYS
-    )
+_has_token_usage = has_token_usage
 
 
 def _transcript_path(conv_id: str, brain_dir: Path | None = None) -> Path:

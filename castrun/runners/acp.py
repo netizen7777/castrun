@@ -16,6 +16,8 @@ from typing import Any
 from .. import __version__, platform_utils
 from ..executor_rules import load_executor_rule
 from ..registry import AgentEntry
+from ..usage import has_token_usage, merge_usage
+from .acp_session_usage import collect_local_session_usage, snapshot_session_cursor
 from .base import (
     BaseRunner,
     ParsedEvent,
@@ -516,6 +518,7 @@ class AcpRunner(BaseRunner):
         effective_mode: str = "read_only" if ctx.read_only else "default"
         response_chunks: list[str] = []
         usage_info: dict[str, Any] = {}
+        session_usage_cursor: dict[str, Any] = {}
         replaying = False
         prompt_sent = False
         prompt_completed_ok = False
@@ -1049,6 +1052,15 @@ class AcpRunner(BaseRunner):
                 )
 
                 # 4. Compose prompt & run session/prompt
+                if session_id:
+                    try:
+                        session_usage_cursor = snapshot_session_cursor(
+                            self.worker_name,
+                            session_id,
+                            ctx.primary_dir,
+                        )
+                    except Exception:
+                        session_usage_cursor = {}
                 prompt_text = ctx.prompt if resume_session_id else _compose_first_turn_prompt(ctx)
                 prompt_sent = True
                 prompt_result = _rpc_call(
@@ -1199,13 +1211,28 @@ class AcpRunner(BaseRunner):
         )
         rate_limited = detect_rate_limit(combined_err_text)
 
-        if not usage_info:
+        if prompt_sent and session_id and not has_token_usage(usage_info):
+            try:
+                local_usage = collect_local_session_usage(
+                    self.worker_name,
+                    session_id,
+                    ctx.primary_dir,
+                    session_usage_cursor,
+                )
+                if has_token_usage(local_usage):
+                    usage_info = merge_usage(usage_info, local_usage, accumulate=True)
+            except Exception:
+                pass
+
+        if not has_token_usage(usage_info):
             usage_info = {
+                **usage_info,
                 "acp_unavailable": True,
-                "duration_ms": duration_ms,
-                "num_turns": num_turns,
+                "duration_ms": usage_info.get("duration_ms", duration_ms),
+                "num_turns": usage_info.get("num_turns", num_turns),
             }
         else:
+            usage_info.pop("acp_unavailable", None)
             usage_info.setdefault("duration_ms", duration_ms)
             usage_info.setdefault("num_turns", num_turns)
 

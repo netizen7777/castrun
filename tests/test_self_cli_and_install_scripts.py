@@ -123,7 +123,7 @@ class TestSelfCliCommands(unittest.TestCase):
         self.assertEqual(SUBAGENT_BLOCK_EXIT_CODE, 5)
         self.assertEqual(
             _RECURSION_BLOCKED_COMMANDS,
-            frozenset({"run", "cast", "scout", "plan", "resume", "resume-run"}),
+            frozenset({"run", "cast", "scout", "plan", "resume", "resume-run", "verify"}),
         )
         self.assertIn("self", _SELF_BLOCKED_COMMANDS)
 

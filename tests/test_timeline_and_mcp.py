@@ -686,6 +686,7 @@ class TestTimelineAndMcp(unittest.TestCase):
             self.assertIs(active[0]["read_only"], True)
             self.assertEqual(active[0]["status"], "running")
             self.assertEqual(active[0]["fallback_from"], "antigravity:gemini")
+            self.assertIs(active[0]["elapsed_frozen"], False)
             self.assertEqual(active[0]["latest_kind"], "thinking")
             self.assertEqual(active[0]["latest_title"], "思考")
             self.assertEqual(runs["run-done"]["active_tasks"], [])
@@ -1659,6 +1660,190 @@ class TestTimelineAndMcp(unittest.TestCase):
 
                 # Cache hit returns identical text
                 self.assertEqual(mcp_server.load_katex_bundle(), res_ok.structured_content["js"])
+
+    def test_usage_summary_in_timeline_cli_and_audit(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        from castrun.audit import _has_token_usage
+        from castrun.cli import main as cli_main
+        from castrun.usage import has_token_usage
+
+        self.assertIs(_has_token_usage, has_token_usage)
+        self.assertTrue(_has_token_usage({"reasoning_tokens": 12}))
+        self.assertFalse(_has_token_usage({"thinking_tokens": True}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / ".castrun"
+            store = RunStore(home_override=home, origin="cursor")
+            plan = PlanSpec(
+                run_name="usage-summary-demo",
+                tasks=[
+                    TaskSpec(id="t1", prompt="a", workspace=str(root)),
+                    TaskSpec(id="t2", prompt="b", workspace=str(root)),
+                ],
+            )
+            routes = [
+                RouteDecision(
+                    task_id="t1",
+                    track="default",
+                    worker="codebuddy",
+                    model="fast-model",
+                    agy_pool=None,
+                    isolation="direct",
+                    reason="test",
+                    workspace_path=str(root),
+                    primary_repo=str(root),
+                ),
+                RouteDecision(
+                    task_id="t2",
+                    track="default",
+                    worker="cursor",
+                    model="model-high",
+                    agy_pool=None,
+                    isolation="direct",
+                    reason="test",
+                    workspace_path=str(root),
+                    primary_repo=str(root),
+                ),
+            ]
+            manifest = store.init_run("run-usage-1", plan, routes, status="completed", origin="cursor")
+            manifest.results["t1"] = TaskResult(
+                task_id="t1",
+                status="completed",
+                worker="codebuddy",
+                model="fast-model",
+                duration_seconds=5.0,
+                attempts=[
+                    {
+                        "worker": "codebuddy",
+                        "model": "fast-model",
+                        "ok": False,
+                        "duration_seconds": 1.5,
+                        "usage": {"input_tokens": 100, "output_tokens": 20},
+                    },
+                    {
+                        "worker": "codebuddy",
+                        "model": "fast-model",
+                        "ok": True,
+                        "duration_seconds": 3.5,
+                        "usage": {
+                            "input_tokens": 400,
+                            "cache_read_input_tokens": 50,
+                            "output_tokens": 80,
+                            "reasoning_tokens": 30,
+                            "total_cost_usd": 0.05,
+                            "usage_source": "codebuddy_session_jsonl",
+                        },
+                    },
+                ],
+                usage={
+                    "input_tokens": 500,
+                    "cache_read_input_tokens": 50,
+                    "output_tokens": 100,
+                    "thinking_tokens": 40,
+                    "reasoning_tokens": 30,
+                    "total_cost_usd": 0.05,
+                    "num_turns": 2,
+                    "usage_source": "codebuddy_session_jsonl",
+                },
+            )
+            manifest.results["t2"] = TaskResult(
+                task_id="t2",
+                status="completed",
+                worker="cursor",
+                model="model-high",
+                duration_seconds=2.0,
+                usage={"acp_unavailable": True, "duration_ms": 2000, "num_turns": 1},
+            )
+            store.save_manifest(manifest)
+
+            # 1. list_runs carries lightweight usage_summary
+            runs = list_runs(limit=10, home_override=home, origin="cursor")
+            self.assertEqual(len(runs), 1)
+            ls_summary = runs[0]["usage_summary"]
+            self.assertEqual(
+                set(ls_summary.keys()),
+                {"has_usage", "tasks_with_usage", "tasks_total", "totals"},
+            )
+            self.assertTrue(ls_summary["has_usage"])
+            self.assertEqual(ls_summary["tasks_with_usage"], 1)
+            self.assertEqual(ls_summary["tasks_total"], 2)
+            self.assertEqual(ls_summary["totals"]["input_tokens"], 500)
+            self.assertEqual(ls_summary["totals"]["output_tokens"], 100)
+            self.assertEqual(ls_summary["totals"]["thinking_tokens"], 40)
+            self.assertEqual(ls_summary["totals"]["reasoning_tokens"], 30)
+            self.assertEqual(ls_summary["totals"]["total_tokens"], 720)
+
+            # 2. get_run_live_detail carries full usage_summary including by_worker
+            detail = get_run_live_detail("run-usage-1", home_override=home, origin="cursor")
+            det_summary = detail["usage_summary"]
+            self.assertTrue(det_summary["has_usage"])
+            self.assertEqual(det_summary["tasks_with_usage"], 1)
+            self.assertEqual(det_summary["tasks_total"], 2)
+            self.assertEqual(det_summary["tasks_unavailable"], 1)
+            self.assertEqual(len(det_summary["by_worker"]), 2)
+            self.assertEqual(det_summary["by_worker"][0]["worker"], "codebuddy")
+            self.assertEqual(det_summary["by_worker"][0]["total_tokens"], 720)
+
+            # 3. CLI inspect & status render run summary, extras, and per-attempt tokens
+            with patch.dict(os.environ, {"CASTRUN_HOME": str(home)}, clear=False):
+                out_zh = io.StringIO()
+                with redirect_stdout(out_zh):
+                    rc_zh = cli_main(["inspect", "run-usage-1", "--origin", "cursor", "--lang", "zh-CN"])
+                self.assertEqual(rc_zh, 0)
+                txt_zh = out_zh.getvalue()
+                self.assertIn("Run Token 汇总：total=720", txt_zh)
+                self.assertIn("覆盖=1/2", txt_zh)
+                self.assertIn("thinking=40", txt_zh)
+                self.assertIn("reasoning=30", txt_zh)
+                self.assertIn("source=codebuddy_session_jsonl", txt_zh)
+                self.assertIn("FAIL 1.5s | in=100 out=20", txt_zh)
+                self.assertIn("OK 3.5s | in=400 cache_read=50 out=80 reasoning=30 cost=$0.05 source=codebuddy_session_jsonl", txt_zh)
+
+                out_en = io.StringIO()
+                with redirect_stdout(out_en):
+                    rc_en = cli_main(["inspect", "run-usage-1", "--origin", "cursor", "--lang", "en"])
+                self.assertEqual(rc_en, 0)
+                txt_en = out_en.getvalue()
+                self.assertIn("Run token summary: total=720", txt_en)
+                self.assertIn("coverage=1/2", txt_en)
+
+                out_json = io.StringIO()
+                with redirect_stdout(out_json):
+                    rc_json = cli_main(["inspect", "run-usage-1", "--origin", "cursor", "--json"])
+                self.assertEqual(rc_json, 0)
+                parsed_inspect = json.loads(out_json.getvalue())
+                self.assertEqual(parsed_inspect["usage_summary"]["totals"]["total_tokens"], 720)
+
+                out_st = io.StringIO()
+                with redirect_stdout(out_st):
+                    rc_st = cli_main(["status", "run-usage-1", "--origin", "cursor", "--lang", "en"])
+                self.assertEqual(rc_st, 0)
+                self.assertIn("Token summary: total=720", out_st.getvalue())
+                self.assertIn("coverage=1/2", out_st.getvalue())
+
+                # Run without usage omits the status summary line
+                empty_plan = PlanSpec(run_name="no-usage", tasks=[TaskSpec(id="t1", prompt="x", workspace=str(root))])
+                empty_route = RouteDecision(
+                    task_id="t1",
+                    track="default",
+                    worker="cursor",
+                    model="model-high",
+                    agy_pool=None,
+                    isolation="direct",
+                    reason="test",
+                    workspace_path=str(root),
+                    primary_repo=str(root),
+                )
+                store.init_run("run-no-usage", empty_plan, [empty_route], status="queued", origin="cursor")
+                out_st_empty = io.StringIO()
+                with redirect_stdout(out_st_empty):
+                    rc_empty = cli_main(["status", "run-no-usage", "--origin", "cursor", "--lang", "en"])
+                self.assertEqual(rc_empty, 0)
+                self.assertNotIn("Token summary:", out_st_empty.getvalue())
 
 
 if __name__ == "__main__":

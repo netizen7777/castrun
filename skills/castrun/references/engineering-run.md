@@ -24,16 +24,18 @@
 
 ## 2. 标准执行闭环
 
-1. **对齐工作区与额度**：
+1. **对齐工作区、工具链与额度**：
    ```bash
    castrun workspaces
+   castrun probe <workspace>
    castrun quota show --refresh
    ```
+   调用 `castrun probe <workspace>` 获取真实 Python 解释器、Node `package.json` scripts 与工具链事实，**禁止凭记忆猜 `.venv/bin/python` 或脚本名**。
 2. **编写 `plan.json` 并预演（硬门禁）**：
    ```bash
-   castrun preview <plan.json> --refresh-quota
+   castrun preview <plan.json> --refresh-quota [--probe]
    ```
-   完整展示分配表（任务 ID、工作区与可写仓库、赛道、隔离模式、Worker/模型、额度状态、验收命令）。若提示粒度过大或上下文超限，先拆细再重跑 `preview`。**必须等用户明确回复「开跑」后再执行 `run`**。
+   完整展示分配表（任务 ID、工作区与可写仓库、赛道、隔离模式、Worker/模型、额度状态、验收命令）。`preview`（可选 `--probe`）与 `run`/`resume-run` 会自动硬拦截缺失命令、缺失路径可执行文件、不存在的 `cd` 目录与无效 `package.json` script（返回退出码 **`2`**）；仅在任务自身会创建环境/安装工具时才使用 `--ignore-preflight`。若提示粒度过大或上下文超限，先拆细再重跑 `preview`。**必须等用户明确回复「开跑」后再执行 `run`**。
 3. **派发执行（强制 `--detach` 规则）**：
    - `preview` 提示上下文偏大或预计耗时 > 2 分钟时，**必须** `--detach` 后台执行，避免主会话前台阻塞导致缓存失效：
      ```bash
@@ -49,7 +51,12 @@
    2. `out_of_bounds_files`（是否越界修改 `owned_paths` 之外的文件）；
    3. `read_repo_violations`（只读参考库是否被误改）；
    4. 阅读 `diff_path` 指向的 `diff.patch` 做 Code Review。
-5. **返工 / 升档 / 合并清理**：
+5. **返工 / 恢复 / 升档 / 合并清理**：
+   - **命令/环境缺失（`exit=126/127`）零成本恢复**：验收命令拼错或解释器路径缺失时，不必重跑 Worker，直接复验并写回 `plan.json` 后恢复下游：
+     ```bash
+     castrun verify <run_id> <task_id> --cmd "<修正后的验收命令>" --update-plan
+     castrun resume-run <run_id>
+     ```
    - **返工**：`castrun resume <run_id> <task_id> --prompt "具体修改意见..."`（前 3 轮原地续聊）。
    - **升档**：多次失败或疑难问题用 `castrun resume <run_id> <task_id> --prompt "..." --escalate` 切入 `hard` 强力池。
    - **收尾**：`worktree` 任务经用户确认后执行 `castrun merge <run_id>`，全量验证后再 `castrun cleanup <run_id>`。

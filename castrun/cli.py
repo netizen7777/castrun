@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from . import platform_utils
-from .audit import _has_token_usage, audit_conversation, current_context_tokens, format_audit
+from .audit import audit_conversation, current_context_tokens, format_audit
 from .cast import CastError, format_cast_show, run_cast
 from .config import (
     atomic_write_json,
@@ -25,8 +28,8 @@ from .config import (
     parse_jsonc,
     resolve_role_label,
 )
-from .context_adapters import analyze_plan_risks
-from .engine import DispatcherEngine, adapt_npx_command, validate_dev_server_url
+from .context_adapters import analyze_plan_risks, split_plan_risks
+from .engine import DispatcherEngine, _tasks_to_rerun, adapt_npx_command, validate_dev_server_url
 from .i18n import get_runtime_lang, normalize_lang, set_runtime_lang, t
 from .installer import (
     DEFAULT_REPO,
@@ -59,11 +62,19 @@ from .quota import (
     set_manual_quota,
 )
 from .registry import discover_agents, load_agents_registry
+from .run_guard import (
+    WorkspaceConflict,
+    WorkspaceConflictError,
+    collect_direct_write_repos,
+    find_active_workspace_conflicts,
+)
 from .runtime_env import maybe_warn_source_prod_home, restore_home_backup
 from .scenes import get_scene, reset_scene_prefs, set_scene_pref
 from .security import set_writes_paused
 from .store import RunStore, make_run_id
-from .timeline import list_runs
+from .timeline import _compute_live_elapsed, list_runs
+from .toolchain_probe import format_toolchain_facts_markdown, probe_repo_toolchains
+from .usage import has_token_usage, summarize_run_usage
 from .workspace import resolve_target
 
 TERMINAL_RUN_STATUSES = ("completed", "completed_with_errors", "failed")
@@ -804,6 +815,42 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_probe(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    config = load_config(origin=origin)
+    ws_info = resolve_target(args.workspace, config)
+    probes: list[dict[str, Any]] = []
+    for repo in ws_info.repos:
+        repo_path = Path(repo.path)
+        if not repo_path.is_dir():
+            continue
+        try:
+            probed = probe_repo_toolchains(repo_path)
+            if repo.name:
+                probed["repo_name"] = repo.name
+            probes.append(probed)
+        except OSError:
+            continue
+
+    payload = {
+        "workspace": args.workspace,
+        "alias": ws_info.alias,
+        "workspace_file": ws_info.workspace_file,
+        "repos": probes,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(t("cli.probe.title", workspace=ws_info.alias))
+    md = format_toolchain_facts_markdown(probes, max_chars=8000)
+    if md:
+        print(md)
+    else:
+        print(t("cli.probe.empty", workspace=ws_info.alias))
+    return 0
+
+
 def _cmd_workspaces(args: argparse.Namespace) -> int:
     origin = _cmd_origin(args)
     config = load_config(origin=origin)
@@ -985,6 +1032,15 @@ def _cmd_quota(args: argparse.Namespace) -> int:
     return 1
 
 
+def _format_plan_errors(errors: list[dict[str, str]]) -> str | None:
+    if not errors:
+        return None
+    lines = [t("cli.preview.errors_title")]
+    for item in errors:
+        lines.append(t("cli.preview.error_item", task_id=item["task_id"], message=item["message"]))
+    return "\n".join(lines)
+
+
 def _format_plan_warnings(warnings: list[dict[str, str]]) -> str | None:
     if not warnings:
         return None
@@ -994,13 +1050,116 @@ def _format_plan_warnings(warnings: list[dict[str, str]]) -> str | None:
     return "\n".join(lines)
 
 
+def _format_plan_risks(risks: list[dict[str, str]]) -> str | None:
+    errors, warnings = split_plan_risks(risks)
+    blocks: list[str] = []
+    err_block = _format_plan_errors(errors)
+    if err_block:
+        blocks.append(err_block)
+    warn_block = _format_plan_warnings(warnings)
+    if warn_block:
+        blocks.append(warn_block)
+    return "\n\n".join(blocks) if blocks else None
+
+
+def _check_preflight_gate(
+    plan: PlanSpec,
+    config: dict[str, Any],
+    *,
+    ignore_preflight: bool = False,
+) -> bool:
+    """Run plan preflight checks, print findings to stderr, and return True if execution may proceed."""
+    risks = analyze_plan_risks(plan, config=config)
+    errors, warnings = split_plan_risks(risks)
+    warn_block = _format_plan_warnings(warnings)
+    if warn_block:
+        print(warn_block, file=sys.stderr)
+    if errors:
+        err_block = _format_plan_errors(errors)
+        if err_block:
+            print(err_block, file=sys.stderr)
+        if not ignore_preflight:
+            print(t("cli.run.preflight_blocked_hint"), file=sys.stderr)
+            return False
+        print(t("cli.run.preflight_ignored_notice"), file=sys.stderr)
+    return True
+
+
+def _format_conflict_fields(conflict: WorkspaceConflict) -> dict[str, str]:
+    return {
+        "repo_path": conflict.repo_path,
+        "run_id": conflict.run_id,
+        "run_name": conflict.run_name or "-",
+        "origin": conflict.origin or "-",
+        "pid": str(conflict.pid) if conflict.pid is not None else "-",
+        "source": conflict.source or "lock",
+    }
+
+
+def _format_workspace_conflicts_warning(conflicts: list[WorkspaceConflict]) -> str | None:
+    if not conflicts:
+        return None
+    lines = [t("cli.preview.concurrency_conflicts_title")]
+    for conflict in conflicts:
+        lines.append(t("cli.preview.concurrency_conflict_item", **_format_conflict_fields(conflict)))
+    return "\n".join(lines)
+
+
+def _format_workspace_conflicts_error(conflicts: list[WorkspaceConflict]) -> str:
+    lines = [t("cli.run.concurrency_conflicts_title")]
+    for conflict in conflicts:
+        lines.append(t("cli.run.concurrency_conflict_item", **_format_conflict_fields(conflict)))
+    lines.append(t("cli.run.concurrency_conflict_blocked_hint"))
+    return "\n".join(lines)
+
+
+@contextlib.contextmanager
+def _install_detached_sigterm_handler(enabled: bool):
+    """Register a cross-platform SIGTERM handler that triggers graceful KeyboardInterrupt unwind."""
+    if not enabled or not hasattr(signal, "SIGTERM"):
+        yield
+        return
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    signum = signal.SIGTERM
+    state = {"triggered": False}
+    try:
+        prev_handler = signal.getsignal(signum)
+    except (OSError, ValueError):
+        yield
+        return
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        if state["triggered"]:
+            return
+        state["triggered"] = True
+        raise KeyboardInterrupt("Terminated by SIGTERM")
+
+    try:
+        signal.signal(signum, _handle_sigterm)
+    except (OSError, ValueError):
+        yield
+        return
+    try:
+        yield state
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signum, prev_handler)
+
+
 def _cmd_preview(args: argparse.Namespace) -> int:
     origin = _cmd_origin(args)
     plan = _load_plan(args.plan)
     engine = DispatcherEngine(origin=origin)
     quota, routes = engine.resolve_plan(plan, refresh_quota=args.refresh_quota)
     cfg = load_config(origin=origin)
-    warnings = analyze_plan_risks(plan, config=cfg)
+    risks = analyze_plan_risks(plan, config=cfg, probe=bool(getattr(args, "probe", False)))
+    errors, warnings = split_plan_risks(risks)
+    direct_repos = collect_direct_write_repos(plan, routes, cfg)
+    conflicts = find_active_workspace_conflicts(direct_repos, home_override=engine.home_override)
+    blocked = bool(errors) or (bool(getattr(args, "strict", False)) and bool(warnings))
     if args.json:
         print(
             json.dumps(
@@ -1008,21 +1167,26 @@ def _cmd_preview(args: argparse.Namespace) -> int:
                     "run_name": plan.run_name,
                     "quota": quota.to_dict(),
                     "routes": [r.to_dict() for r in routes],
+                    "errors": errors,
                     "warnings": warnings,
+                    "concurrency_conflicts": [c.to_dict() for c in conflicts],
                 },
                 ensure_ascii=False,
                 indent=2,
             )
         )
-        return 2 if (getattr(args, "strict", False) and warnings) else 0
+        return 2 if blocked else 0
     print(_format_preview_markdown(plan, quota, routes, config=cfg))
-    warn_block = _format_plan_warnings(warnings)
-    if warn_block:
-        print("\n" + warn_block)
+    conflict_block = _format_workspace_conflicts_warning(conflicts)
+    if conflict_block:
+        print("\n" + conflict_block)
+    risk_block = _format_plan_risks(risks)
+    if risk_block:
+        print("\n" + risk_block)
     warn = _context_warning(cfg, getattr(args, "caller_conv", None))
     if warn:
         print("\n" + warn)
-    return 2 if (getattr(args, "strict", False) and warnings) else 0
+    return 2 if blocked else 0
 
 
 def _start_detached_run(
@@ -1035,6 +1199,7 @@ def _start_detached_run(
     refresh_quota: bool = False,
     no_notify: bool = False,
     trust_repo_hooks: bool = False,
+    allow_concurrent: bool = False,
     extra_payload: dict[str, Any] | None = None,
 ) -> int:
     _, routes = engine.resolve_plan(plan, refresh_quota=refresh_quota)
@@ -1064,6 +1229,8 @@ def _start_detached_run(
         cmd.append("--no-notify")
     if trust_repo_hooks:
         cmd.append("--trust-repo-hooks")
+    if allow_concurrent:
+        cmd.append("--allow-concurrent")
 
     with log_path.open("w", encoding="utf-8") as log_f:
         proc = subprocess.Popen(
@@ -1388,13 +1555,27 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 def _cmd_run(args: argparse.Namespace) -> int:
     origin = _cmd_origin(args)
     plan = _load_plan(args.plan)
-    if not getattr(args, "detached_child", False):
-        cfg = load_config(origin=origin)
-        warn_block = _format_plan_warnings(analyze_plan_risks(plan, config=cfg))
-        if warn_block:
-            print(warn_block, file=sys.stderr)
+    is_detached_child = bool(getattr(args, "detached_child", False))
+    allow_concurrent = bool(getattr(args, "allow_concurrent", False))
     trust_repo_hooks = bool(getattr(args, "trust_repo_hooks", False))
     engine = DispatcherEngine(origin=origin, trust_repo_hooks=trust_repo_hooks)
+    if not is_detached_child:
+        cfg = load_config(home_override=engine.home_override, origin=origin)
+        if not _check_preflight_gate(
+            plan,
+            cfg,
+            ignore_preflight=bool(getattr(args, "ignore_preflight", False)),
+        ):
+            return 2
+        if not allow_concurrent:
+            _, routes = engine.resolve_plan(plan, refresh_quota=False)
+            direct_repos = collect_direct_write_repos(plan, routes, cfg)
+            conflicts = find_active_workspace_conflicts(
+                direct_repos, home_override=engine.home_override
+            )
+            if conflicts:
+                print(_format_workspace_conflicts_error(conflicts), file=sys.stderr)
+                return 2
     actual_run_id = args.run_id or make_run_id(plan.run_name)
 
     if args.detach:
@@ -1407,14 +1588,26 @@ def _cmd_run(args: argparse.Namespace) -> int:
             refresh_quota=args.refresh_quota,
             no_notify=bool(getattr(args, "no_notify", False)),
             trust_repo_hooks=trust_repo_hooks,
+            allow_concurrent=allow_concurrent,
         )
 
-    manifest = engine.run_plan(
-        plan,
-        run_id=actual_run_id,
-        refresh_quota=args.refresh_quota,
-        origin=origin,
-    )
+    try:
+        with _install_detached_sigterm_handler(enabled=is_detached_child):
+            manifest = engine.run_plan(
+                plan,
+                run_id=actual_run_id,
+                refresh_quota=args.refresh_quota,
+                origin=origin,
+                allow_concurrent=allow_concurrent,
+            )
+    except WorkspaceConflictError as exc:
+        print(_format_workspace_conflicts_error(exc.conflicts), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        if is_detached_child:
+            print(t("cli.run.sigterm_received"), file=sys.stderr)
+            return 143
+        raise
     print(t("cli.run.finished", run_id=manifest.run_id, status=manifest.status))
     for tid, res in manifest.results.items():
         print(
@@ -1431,17 +1624,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 origin=origin,
             ),
             config=load_config(home_override=engine.home_override, origin=origin),
-            is_detached=bool(getattr(args, "detached_child", False)),
+            is_detached=is_detached_child,
             store=engine.store,
         )
         if notif.get("auto_conversation_id"):
             print(t("cli.run.auto_conv_created", conv_id=notif["auto_conversation_id"]))
-        elif notif.get("auto_conversation_error") and getattr(args, "detached_child", False):
+        elif notif.get("auto_conversation_error") and is_detached_child:
             print(t("cli.run.auto_conv_failed", error=notif["auto_conversation_error"]))
     return 0 if manifest.status == "completed" else 1
 
 
-def _collect_live_tasks(store: RunStore, manifest: Any) -> list[dict[str, Any]]:
+def _collect_live_tasks(
+    store: RunStore,
+    manifest: Any,
+    *,
+    runner_dead: bool = False,
+) -> list[dict[str, Any]]:
     route_map = {r.task_id: r for r in manifest.routes}
     now = time.time()
     rows: list[dict[str, Any]] = []
@@ -1456,6 +1654,7 @@ def _collect_live_tasks(store: RunStore, manifest: Any) -> list[dict[str, Any]]:
                     "worker": res.worker,
                     "model": res.model,
                     "elapsed_seconds": res.duration_seconds,
+                    "elapsed_frozen": False,
                     "latest_event": None,
                 }
             )
@@ -1465,8 +1664,15 @@ def _collect_live_tasks(store: RunStore, manifest: Any) -> list[dict[str, Any]]:
         st = str(live.get("status") or "pending")
         w = str(live.get("worker") or (r.worker if r else "-"))
         m = str(live.get("model") or (r.model if r else "-"))
-        started_at = live.get("started_at")
-        elapsed = round(max(0.0, now - float(started_at)), 1) if started_at else None
+        tdir = store.task_dir(manifest.run_id, task.id)
+        elapsed = _compute_live_elapsed(
+            live.get("started_at"),
+            live,
+            tdir,
+            now=now,
+            runner_dead=runner_dead,
+        )
+        elapsed_frozen = bool(runner_dead and st in ("queued", "running", "pending"))
         latest = store.read_latest_event_snippet(manifest.run_id, task.id) if st == "running" else None
         rows.append(
             {
@@ -1475,10 +1681,72 @@ def _collect_live_tasks(store: RunStore, manifest: Any) -> list[dict[str, Any]]:
                 "worker": w,
                 "model": m,
                 "elapsed_seconds": elapsed,
+                "elapsed_frozen": elapsed_frozen,
                 "latest_event": latest,
             }
         )
     return rows
+
+
+def _is_positive_usage_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _format_usage_extras(usage: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if _is_positive_usage_number(usage.get("thinking_tokens")):
+        parts.append(f"thinking={usage['thinking_tokens']:,}")
+    if _is_positive_usage_number(usage.get("reasoning_tokens")):
+        parts.append(f"reasoning={usage['reasoning_tokens']:,}")
+    source = usage.get("usage_source")
+    if isinstance(source, str) and source.strip():
+        parts.append(f"source={source.strip()}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def _format_compact_attempt_usage(usage: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if isinstance(usage.get("input_tokens"), (int, float)) and not isinstance(usage.get("input_tokens"), bool):
+        parts.append(f"in={usage['input_tokens']:,}")
+    if _is_positive_usage_number(usage.get("cache_read_input_tokens")):
+        parts.append(f"cache_read={usage['cache_read_input_tokens']:,}")
+    if isinstance(usage.get("output_tokens"), (int, float)) and not isinstance(usage.get("output_tokens"), bool):
+        parts.append(f"out={usage['output_tokens']:,}")
+    if _is_positive_usage_number(usage.get("thinking_tokens")):
+        parts.append(f"thinking={usage['thinking_tokens']:,}")
+    if _is_positive_usage_number(usage.get("reasoning_tokens")):
+        parts.append(f"reasoning={usage['reasoning_tokens']:,}")
+    if _is_positive_usage_number(usage.get("total_tokens")):
+        parts.append(f"total={usage['total_tokens']:,}")
+    if _is_positive_usage_number(usage.get("total_cost_usd")):
+        parts.append(f"cost=${usage['total_cost_usd']}")
+    source = usage.get("usage_source")
+    if isinstance(source, str) and source.strip():
+        parts.append(f"source={source.strip()}")
+    return " ".join(parts)
+
+
+def _format_run_usage_summary_line(usage_summary: dict[str, Any], locale_key: str) -> str | None:
+    if not usage_summary.get("has_usage"):
+        return None
+    totals = usage_summary.get("totals") or {}
+    extra_parts: list[str] = []
+    if _is_positive_usage_number(totals.get("thinking_tokens")):
+        extra_parts.append(f"thinking={totals['thinking_tokens']:,}")
+    if _is_positive_usage_number(totals.get("reasoning_tokens")):
+        extra_parts.append(f"reasoning={totals['reasoning_tokens']:,}")
+    extras = (" " + " ".join(extra_parts)) if extra_parts else ""
+    return t(
+        locale_key,
+        total_tokens=totals.get("total_tokens", 0),
+        input_tokens=totals.get("input_tokens", 0),
+        cache_read=totals.get("cache_read_input_tokens", 0),
+        output_tokens=totals.get("output_tokens", 0),
+        extras=extras,
+        cost=totals.get("total_cost_usd", 0),
+        with_usage=usage_summary.get("tasks_with_usage", 0),
+        total=usage_summary.get("tasks_total", 0),
+    )
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -1487,8 +1755,13 @@ def _cmd_status(args: argparse.Namespace) -> int:
     manifest = store.load_manifest(args.run_id)
     pid = store.load_runner_pid(args.run_id)
     pid_alive = _is_pid_alive(pid) if pid is not None else None
-    live_tasks = _collect_live_tasks(store, manifest)
+    runner_dead = pid is not None and not pid_alive
+    live_tasks = _collect_live_tasks(store, manifest, runner_dead=runner_dead)
     notif = store.load_notifications(args.run_id)
+    usage_summary = summarize_run_usage(
+        manifest.results.get(task.id) or {}
+        for task in manifest.plan.tasks
+    )
 
     if args.json:
         payload = manifest.to_dict()
@@ -1496,6 +1769,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         payload["runner_alive"] = pid_alive
         payload["live_tasks"] = live_tasks
         payload["notifications"] = notif
+        payload["usage_summary"] = usage_summary
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
@@ -1509,6 +1783,9 @@ def _cmd_status(args: argparse.Namespace) -> int:
             pid_str=pid_str,
         )
     )
+    summary_line = _format_run_usage_summary_line(usage_summary, "cli.status.usage_summary")
+    if summary_line:
+        print(summary_line)
 
     if manifest.status not in TERMINAL_RUN_STATUSES and pid is not None and not pid_alive:
         tail = store.read_runner_log_tail(args.run_id, max_lines=15)
@@ -1518,6 +1795,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
     for row in live_tasks:
         dur = f"{row['elapsed_seconds']}s" if row["elapsed_seconds"] is not None else "-"
+        if row.get("elapsed_frozen") and row["elapsed_seconds"] is not None:
+            dur = f"{dur} ({t('cli.status.elapsed_frozen')})"
         ev = f" | {row['latest_event']}" if row.get("latest_event") else ""
         print(f"  - {row['task_id']}: {row['status']} | {row['worker']} ({row['model']}) | {dur}{ev}")
 
@@ -1537,7 +1816,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         manifest = store.load_manifest(args.run_id)
         pid = store.load_runner_pid(args.run_id)
         pid_alive = _is_pid_alive(pid) if pid is not None else None
-        live_tasks = _collect_live_tasks(store, manifest)
+        runner_dead = pid is not None and not pid_alive
+        live_tasks = _collect_live_tasks(store, manifest, runner_dead=runner_dead)
 
         sig = (
             manifest.status,
@@ -1552,6 +1832,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
             parts = []
             for row in live_tasks:
                 dur = f"{row['elapsed_seconds']}s" if row["elapsed_seconds"] is not None else "-"
+                if row.get("elapsed_frozen") and row["elapsed_seconds"] is not None:
+                    dur = f"{dur} ({t('cli.status.elapsed_frozen')})"
                 ev = f" [{row['latest_event']}]" if row.get("latest_event") else ""
                 parts.append(f"{row['task_id']}={row['status']}({row['worker']}:{row['model']}, {dur}){ev}")
             print(f"[{ts}] {manifest.run_id} ({manifest.status}) :: " + " ; ".join(parts), flush=True)
@@ -1582,6 +1864,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     origin = _cmd_origin(args)
     engine = DispatcherEngine(origin=origin)
     payload = engine.inspect_run(args.run_id, task_id=args.task)
+    usage_summary = summarize_run_usage(item["result"] for item in payload["tasks"])
+    payload["usage_summary"] = usage_summary
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
@@ -1594,6 +1878,9 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             status=payload["status"],
         )
     )
+    summary_line = _format_run_usage_summary_line(usage_summary, "cli.inspect.usage_summary")
+    if summary_line:
+        print(summary_line)
     for item in payload["tasks"]:
         res = item["result"]
         print(f"\n#### Task `{item['task_id']}`")
@@ -1622,21 +1909,44 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             print(t("cli.inspect.verify_exit_code", code=res["verify_exit_code"], warn=warn))
             if res["verify_output"]:
                 print(t("cli.inspect.verify_output", output=res["verify_output"][:400]))
+            err_kind = res.get("verify_error_kind")
+            exit_code = res.get("verify_exit_code")
+            if err_kind in ("command_not_found", "permission_denied") or (
+                err_kind is None and exit_code in (126, 127)
+            ):
+                effective_kind = err_kind or (
+                    "permission_denied" if exit_code == 126 else "command_not_found"
+                )
+                reason = t(f"cli.inspect.verify_env_hint_reason_{effective_kind}")
+                origin_suffix = _origin_flag(origin)
+                print(t("cli.inspect.verify_env_hint", reason=reason))
+                print(
+                    t(
+                        "cli.inspect.verify_env_hint_cmd",
+                        run_id=payload["run_id"],
+                        task_id=item["task_id"],
+                        origin_suffix=origin_suffix,
+                    )
+                )
         if res["error"]:
             print(t("cli.inspect.error", error=res["error"]))
         for att in res.get("attempts") or []:
             flag = "OK" if att.get("ok") else ("STALLED" if att.get("stalled") else "FAIL")
-            print(
-                t(
-                    "cli.inspect.attempt",
-                    worker=att.get("worker"),
-                    model=att.get("model"),
-                    flag=flag,
-                    duration=att.get("duration_seconds"),
-                )
+            att_line = t(
+                "cli.inspect.attempt",
+                worker=att.get("worker"),
+                model=att.get("model"),
+                flag=flag,
+                duration=att.get("duration_seconds"),
             )
+            att_usage = att.get("usage")
+            if isinstance(att_usage, dict) and has_token_usage(att_usage):
+                compact = _format_compact_attempt_usage(att_usage)
+                if compact:
+                    att_line += f" | {compact}"
+            print(att_line)
         u = res.get("usage") or {}
-        if u and u.get("acp_unavailable") and not _has_token_usage(u):
+        if u and u.get("acp_unavailable") and not has_token_usage(u):
             dur_ms = u.get("duration_ms")
             if dur_ms is None:
                 dur_ms = int(round(float(res.get("duration_seconds") or 0) * 1000))
@@ -1650,16 +1960,15 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
                 )
             )
         elif u:
-            print(
-                t(
-                    "cli.inspect.usage_tokens",
-                    input_tokens=u.get("input_tokens", 0),
-                    cache_read=u.get("cache_read_input_tokens", 0),
-                    output_tokens=u.get("output_tokens", 0),
-                    cost=u.get("total_cost_usd", 0),
-                    turns=u.get("num_turns", "-"),
-                )
+            usage_line = t(
+                "cli.inspect.usage_tokens",
+                input_tokens=u.get("input_tokens", 0),
+                cache_read=u.get("cache_read_input_tokens", 0),
+                output_tokens=u.get("output_tokens", 0),
+                cost=u.get("total_cost_usd", 0),
+                turns=u.get("num_turns", "-"),
             )
+            print(usage_line + _format_usage_extras(u))
         diag = item.get("diagnostics")
         if diag:
             print(t("cli.inspect.diagnostics"))
@@ -1692,6 +2001,64 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     return 0 if res.status == "completed" else 1
 
 
+def _cmd_verify(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    engine = DispatcherEngine(
+        origin=origin,
+        trust_repo_hooks=bool(getattr(args, "trust_repo_hooks", False)),
+    )
+    try:
+        res = engine.reverify_task(
+            args.run_id,
+            args.task_id,
+            cmd=args.cmd,
+            update_plan=bool(args.update_plan),
+        )
+    except (FileNotFoundError, KeyError, ValueError) as exc:
+        msg = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+        print(t("cli.error.prefix", message=msg), file=sys.stderr)
+        if isinstance(exc, FileNotFoundError):
+            hint = _format_run_not_found_hint(args.run_id, "verify", origin)
+            if hint:
+                print(hint, file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(
+            t(
+                "cli.verify.summary",
+                run_id=args.run_id,
+                task_id=args.task_id,
+                status=res.status,
+                exit_code=res.verify_exit_code,
+            )
+        )
+        if res.verify_error_kind:
+            print(t("cli.verify.error_kind", kind=res.verify_error_kind))
+        if res.verify_output:
+            print(t("cli.verify.output", output=res.verify_output[:400]))
+        if res.status == "completed":
+            manifest = engine.store.load_manifest(args.run_id)
+            remaining = [
+                tid
+                for tid, r in manifest.results.items()
+                if r.status in ("skipped", "failed", "verify_failed")
+            ]
+            if remaining:
+                origin_suffix = _origin_flag(origin)
+                print(
+                    t(
+                        "cli.verify.next_resume_run",
+                        run_id=args.run_id,
+                        origin_suffix=origin_suffix,
+                        tasks=", ".join(remaining),
+                    )
+                )
+    return 0 if res.status == "completed" else 1
+
+
 def _start_detached_resume_run(
     engine: DispatcherEngine,
     run_id: str,
@@ -1700,6 +2067,7 @@ def _start_detached_resume_run(
     include_verify_failed: bool,
     refresh_quota: bool,
     trust_repo_hooks: bool = False,
+    allow_concurrent: bool = False,
 ) -> int:
     manifest = engine.store.load_manifest(run_id)
     log_path = engine.store.run_dir(run_id) / "runner.log"
@@ -1723,6 +2091,8 @@ def _start_detached_resume_run(
         cmd.append("--refresh-quota")
     if trust_repo_hooks:
         cmd.append("--trust-repo-hooks")
+    if allow_concurrent:
+        cmd.append("--allow-concurrent")
     with log_path.open("a", encoding="utf-8") as log_f:
         proc = subprocess.Popen(
             cmd,
@@ -1767,11 +2137,59 @@ def _start_detached_resume_run(
 
 def _cmd_resume_run(args: argparse.Namespace) -> int:
     origin = _cmd_origin(args)
+    is_detached_child = bool(getattr(args, "detached_child", False))
+    allow_concurrent = bool(getattr(args, "allow_concurrent", False))
     trust_repo_hooks = bool(getattr(args, "trust_repo_hooks", False))
     engine = DispatcherEngine(origin=origin, trust_repo_hooks=trust_repo_hooks)
     include_verify_failed = not bool(getattr(args, "no_verify_failed", False))
     try:
-        if args.detach and not getattr(args, "detached_child", False):
+        if not is_detached_child:
+            manifest = engine.store.load_manifest(args.run_id)
+            plan_path = engine.store.run_dir(args.run_id) / "plan.json"
+            if plan_path.is_file():
+                raw_plan = parse_jsonc(plan_path.read_text(encoding="utf-8"))
+                if not isinstance(raw_plan, dict):
+                    raise ValueError(f"Plan file {plan_path} must contain a JSON object")
+                effective_plan = PlanSpec.from_dict(raw_plan)
+            else:
+                effective_plan = manifest.plan
+            rerun_ids = _tasks_to_rerun(
+                effective_plan.tasks, manifest.results, include_verify_failed
+            )
+            if rerun_ids:
+                sub_plan = PlanSpec(
+                    run_name=effective_plan.run_name,
+                    tasks=[task for task in effective_plan.tasks if task.id in rerun_ids],
+                    notes=effective_plan.notes,
+                )
+                cfg = load_config(home_override=engine.home_override, origin=origin)
+                if not _check_preflight_gate(
+                    sub_plan,
+                    cfg,
+                    ignore_preflight=bool(getattr(args, "ignore_preflight", False)),
+                ):
+                    return 2
+                if not allow_concurrent:
+                    route_by_id = {r.task_id: r for r in manifest.routes}
+                    if any(tid not in route_by_id for tid in rerun_ids):
+                        _, fresh_routes = engine.resolve_plan(effective_plan, refresh_quota=False)
+                        for fr in fresh_routes:
+                            route_by_id.setdefault(fr.task_id, fr)
+                    direct_repos = collect_direct_write_repos(
+                        effective_plan,
+                        list(route_by_id.values()),
+                        cfg,
+                        task_ids=rerun_ids,
+                    )
+                    conflicts = find_active_workspace_conflicts(
+                        direct_repos,
+                        home_override=engine.home_override,
+                        exclude_run_id=args.run_id,
+                    )
+                    if conflicts:
+                        print(_format_workspace_conflicts_error(conflicts), file=sys.stderr)
+                        return 2
+        if args.detach and not is_detached_child:
             return _start_detached_resume_run(
                 engine,
                 args.run_id,
@@ -1779,12 +2197,23 @@ def _cmd_resume_run(args: argparse.Namespace) -> int:
                 include_verify_failed=include_verify_failed,
                 refresh_quota=bool(args.refresh_quota),
                 trust_repo_hooks=trust_repo_hooks,
+                allow_concurrent=allow_concurrent,
             )
-        manifest = engine.resume_run(
-            args.run_id,
-            include_verify_failed=include_verify_failed,
-            refresh_quota=bool(args.refresh_quota),
-        )
+        with _install_detached_sigterm_handler(enabled=is_detached_child):
+            manifest = engine.resume_run(
+                args.run_id,
+                include_verify_failed=include_verify_failed,
+                refresh_quota=bool(args.refresh_quota),
+                allow_concurrent=allow_concurrent,
+            )
+    except WorkspaceConflictError as exc:
+        print(_format_workspace_conflicts_error(exc.conflicts), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        if is_detached_child:
+            print(t("cli.run.sigterm_received"), file=sys.stderr)
+            return 143
+        raise
     except FileNotFoundError as exc:
         print(t("cli.error.prefix", message=exc), file=sys.stderr)
         hint = _format_run_not_found_hint(args.run_id, "resume-run", origin)
@@ -2262,6 +2691,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_lang_arg(p_ws, suppress_default=True)
     p_ws.set_defaults(func=_cmd_workspaces)
 
+    p_probe = sub.add_parser(
+        "probe",
+        help=t("cli.argparse.probe.help"),
+        description=t("cli.argparse.probe.help"),
+    )
+    p_probe.add_argument("workspace", help=t("cli.argparse.probe.workspace"))
+    p_probe.add_argument("--json", action="store_true", help=t("cli.argparse.probe.json"))
+    _add_origin_arg(p_probe)
+    _add_lang_arg(p_probe, suppress_default=True)
+    p_probe.set_defaults(func=_cmd_probe)
+
     p_disc = sub.add_parser(
         "discover",
         aliases=["workers"],
@@ -2406,6 +2846,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prev.add_argument("--refresh-quota", action="store_true")
     p_prev.add_argument("--json", action="store_true")
     p_prev.add_argument("--strict", action="store_true", help=t("cli.argparse.preview.strict"))
+    p_prev.add_argument("--probe", action="store_true", help=t("cli.argparse.preview.probe"))
     p_prev.add_argument("--caller-conv", help=t("cli.argparse.preview.caller_conv"))
     _add_origin_arg(p_prev)
     _add_lang_arg(p_prev, suppress_default=True)
@@ -2425,6 +2866,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--trust-repo-hooks",
         action="store_true",
         help=t("cli.argparse.run.trust_repo_hooks"),
+    )
+    p_run.add_argument(
+        "--ignore-preflight",
+        action="store_true",
+        help=t("cli.argparse.run.ignore_preflight"),
+    )
+    p_run.add_argument(
+        "--allow-concurrent",
+        action="store_true",
+        help=t("cli.argparse.run.allow_concurrent"),
     )
     p_run.add_argument("--detached-child", action="store_true", help=argparse.SUPPRESS)
     _add_origin_arg(p_run)
@@ -2539,6 +2990,25 @@ def build_parser() -> argparse.ArgumentParser:
     _add_lang_arg(p_res, suppress_default=True)
     p_res.set_defaults(func=_cmd_resume)
 
+    p_verify = sub.add_parser(
+        "verify",
+        help=t("cli.argparse.verify.help"),
+        description=t("cli.argparse.verify.help"),
+    )
+    p_verify.add_argument("run_id", help=t("cli.argparse.verify.run_id"))
+    p_verify.add_argument("task_id", help=t("cli.argparse.verify.task_id"))
+    p_verify.add_argument("--cmd", help=t("cli.argparse.verify.cmd"))
+    p_verify.add_argument("--update-plan", action="store_true", help=t("cli.argparse.verify.update_plan"))
+    p_verify.add_argument(
+        "--trust-repo-hooks",
+        action="store_true",
+        help=t("cli.argparse.run.trust_repo_hooks"),
+    )
+    p_verify.add_argument("--json", action="store_true", help=t("cli.argparse.verify.json"))
+    _add_origin_arg(p_verify)
+    _add_lang_arg(p_verify, suppress_default=True)
+    p_verify.set_defaults(func=_cmd_verify)
+
     p_resume_run = sub.add_parser(
         "resume-run",
         help=t("cli.argparse.resume_run.help"),
@@ -2556,6 +3026,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--trust-repo-hooks",
         action="store_true",
         help=t("cli.argparse.run.trust_repo_hooks"),
+    )
+    p_resume_run.add_argument(
+        "--ignore-preflight",
+        action="store_true",
+        help=t("cli.argparse.run.ignore_preflight"),
+    )
+    p_resume_run.add_argument(
+        "--allow-concurrent",
+        action="store_true",
+        help=t("cli.argparse.resume_run.allow_concurrent"),
     )
     p_resume_run.add_argument("--detached-child", action="store_true", help=argparse.SUPPRESS)
     _add_origin_arg(p_resume_run)
@@ -2810,7 +3290,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 SUBAGENT_BLOCK_EXIT_CODE = 5
-_RECURSION_BLOCKED_COMMANDS = frozenset({"run", "cast", "scout", "plan", "resume", "resume-run"})
+_RECURSION_BLOCKED_COMMANDS = frozenset(
+    {"run", "cast", "scout", "plan", "resume", "resume-run", "verify"}
+)
 _SELF_BLOCKED_COMMANDS = _RECURSION_BLOCKED_COMMANDS | frozenset({"self"})
 
 

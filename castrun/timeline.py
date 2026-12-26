@@ -15,6 +15,7 @@ from .i18n import get_runtime_lang, normalize_lang, t, use_lang
 from .models import RunManifest, TaskResult
 from .origin import resolve_origin
 from .store import RunStore
+from .usage import summarize_run_usage
 
 _ACTIVE_RUN_STATUSES = frozenset({"queued", "running", "pending"})
 
@@ -331,6 +332,66 @@ def _is_pid_alive(pid: int | None) -> bool:
     return platform_utils.pid_alive(pid)
 
 
+def _parse_timestamp(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return None
+    return ts if ts > 0 else None
+
+
+def _compute_live_elapsed(
+    started_at: Any,
+    live: dict[str, Any] | None,
+    task_dir: Path | str | None,
+    *,
+    now: float,
+    runner_dead: bool = False,
+) -> float | None:
+    """Compute live elapsed seconds for an active task.
+
+    When ``runner_dead`` is True (runner.pid exists and the process is no longer
+    alive), freeze the end timestamp at the latest known activity timestamp
+    (``started_at``, ``live.updated_at``, or task log mtimes) capped at ``now``.
+    When ``runner_dead`` is False, preserve the standard ``now - started_at``
+    calculation for compatibility with live runners and fixtures without a PID.
+    """
+    start_ts = _parse_timestamp(started_at)
+    if start_ts is None:
+        return None
+
+    now_ts = float(now)
+    if not runner_dead:
+        return round(max(0.0, now_ts - start_ts), 1)
+
+    candidates: list[float] = [start_ts]
+    if isinstance(live, dict):
+        updated_ts = _parse_timestamp(live.get("updated_at"))
+        if updated_ts is not None:
+            candidates.append(updated_ts)
+
+    tdir = Path(task_dir) if task_dir is not None else None
+    if tdir is not None and tdir.is_dir():
+        activity_files: list[Path] = []
+        status_file = tdir / "status.json"
+        if status_file.is_file():
+            activity_files.append(status_file)
+        activity_files.extend(tdir.glob("events*.jsonl"))
+        activity_files.extend(tdir.glob("stderr*.log"))
+        for fpath in activity_files:
+            try:
+                mtime = fpath.stat().st_mtime
+            except OSError:
+                continue
+            if mtime > 0:
+                candidates.append(mtime)
+
+    frozen_end = min(now_ts, max(candidates))
+    return round(max(0.0, frozen_end - start_ts), 1)
+
+
 def _resolve_task_role(route: Any, task: Any, roles_cfg: dict[str, Any] | None) -> tuple[Any, Any]:
     """Match get_run_live_detail: route role, else task role; label falls back to roles config."""
     role = (route.role if route else None) or task.role or None
@@ -430,6 +491,8 @@ def _summarize_active_tasks(
     store: RunStore,
     now: float,
     roles_cfg: dict[str, Any] | None = None,
+    *,
+    runner_dead: bool = False,
 ) -> list[dict[str, Any]]:
     """Lightweight per-task summary for active runs. Inactive runs skip all task IO."""
     if manifest.status not in _ACTIVE_RUN_STATUSES:
@@ -446,6 +509,7 @@ def _summarize_active_tasks(
         route = route_map.get(task.id)
         res = manifest.results.get(task.id)
         live = live_by_id[task.id]
+        tdir = store.task_dir(manifest.run_id, task.id)
         is_stale_skipped = task.id in stale_skipped
         use_live = _live_overrides_result(manifest.status, res, live) or is_stale_skipped
         if not use_live and res is not None:
@@ -459,14 +523,21 @@ def _summarize_active_tasks(
             worker = live.get("worker") or (route.worker if route else "-")
             model = live.get("model") or (route.model if route else "-")
             started_at = None if is_stale_skipped else live.get("started_at")
-            elapsed = round(max(0.0, now - float(started_at)), 1) if started_at else None
+            elapsed = _compute_live_elapsed(
+                started_at,
+                None if is_stale_skipped else live,
+                tdir,
+                now=now,
+                runner_dead=runner_dead,
+            )
             fallback_from = None if is_stale_skipped else live.get("fallback_from")
 
+        elapsed_frozen = bool(runner_dead and status in _ACTIVE_RUN_STATUSES)
         role, role_label = _resolve_task_role(route, task, roles_cfg)
         latest_kind = None
         latest_title = None
         if use_live and not is_stale_skipped and status in _ACTIVE_RUN_STATUSES:
-            latest_kind, latest_title = _latest_active_event(store.task_dir(manifest.run_id, task.id))
+            latest_kind, latest_title = _latest_active_event(tdir)
 
         summaries.append(
             {
@@ -481,6 +552,7 @@ def _summarize_active_tasks(
                 "resource_locks": list(task.resource_locks or []),
                 "fallback_from": fallback_from,
                 "elapsed_seconds": elapsed,
+                "elapsed_frozen": elapsed_frozen,
                 "latest_kind": latest_kind,
                 "latest_title": latest_title,
             }
@@ -529,6 +601,7 @@ def _list_runs_impl(
 
         pid = store.load_runner_pid(manifest.run_id)
         pid_alive = _is_pid_alive(pid) if pid is not None else False
+        runner_dead = pid is not None and not pid_alive
         notif = store.load_notifications(manifest.run_id) or {}
         project_meta = _resolve_run_project(
             manifest, alias_to_path, ws_path_to_alias, folder_to_alias
@@ -537,7 +610,13 @@ def _list_runs_impl(
         task_count = len(manifest.plan.tasks)
         workers = sorted({r.worker for r in manifest.routes if r.worker})
         active_tasks = (
-            _summarize_active_tasks(manifest, store, time.time(), roles_cfg=roles_cfg)
+            _summarize_active_tasks(
+                manifest,
+                store,
+                time.time(),
+                roles_cfg=roles_cfg,
+                runner_dead=runner_dead,
+            )
             if manifest.status in _ACTIVE_RUN_STATUSES
             else []
         )
@@ -551,6 +630,17 @@ def _list_runs_impl(
             failed_count = sum(
                 1 for r in manifest.results.values() if r.status in ("failed", "verify_failed", "skipped")
             )
+
+        full_usage = summarize_run_usage(
+            manifest.results.get(task.id) or {}
+            for task in manifest.plan.tasks
+        )
+        usage_summary = {
+            "has_usage": full_usage["has_usage"],
+            "tasks_with_usage": full_usage["tasks_with_usage"],
+            "tasks_total": full_usage["tasks_total"],
+            "totals": full_usage["totals"],
+        }
 
         entries.append(
             (
@@ -570,6 +660,7 @@ def _list_runs_impl(
                     "failed_count": failed_count,
                     "workers": workers,
                     "active_tasks": active_tasks,
+                    "usage_summary": usage_summary,
                     "auto_conversation_id": notif.get("auto_conversation_id"),
                     "origin": notif.get("origin") or manifest.origin or None,
                     "auto_conversation_error": notif.get("auto_conversation_error"),
@@ -1178,6 +1269,7 @@ def _get_run_live_detail_impl(
     )
     pid = store.load_runner_pid(run_id)
     pid_alive = _is_pid_alive(pid) if pid is not None else False
+    runner_dead = pid is not None and not pid_alive
     notif = store.load_notifications(run_id)
     runner_log_tail = store.read_runner_log_tail(run_id, max_lines=30)
 
@@ -1222,7 +1314,13 @@ def _get_run_live_detail_impl(
             worker = str(live.get("worker") or (route.worker if route else "-"))
             model = str(live.get("model") or (route.model if route else "-"))
             started_at = None if is_stale_skipped else live.get("started_at")
-            elapsed = round(max(0.0, now - float(started_at)), 1) if started_at else None
+            elapsed = _compute_live_elapsed(
+                started_at,
+                None if is_stale_skipped else live,
+                tdir,
+                now=now,
+                runner_dead=runner_dead,
+            )
             changed_files = {}
             out_of_bounds = {}
             read_violations = {}
@@ -1250,6 +1348,7 @@ def _get_run_live_detail_impl(
         rolled_back = bool(res.rolled_back) if res is not None else False
 
         role, role_label = _resolve_task_role(route, task, roles_cfg)
+        elapsed_frozen = bool(runner_dead and status in _ACTIVE_RUN_STATUSES)
 
         tasks_out.append(
             {
@@ -1265,6 +1364,7 @@ def _get_run_live_detail_impl(
                 "read_only": bool(task.read_only),
                 "isolation": route.isolation if route else "-",
                 "elapsed_seconds": elapsed,
+                "elapsed_frozen": elapsed_frozen,
                 "session_id": session_id,
                 "fallback_from": fallback_from,
                 "changed_files": changed_files,
@@ -1294,6 +1394,7 @@ def _get_run_live_detail_impl(
             if str(lk).strip()
         }
     )
+    usage_summary = summarize_run_usage(tasks_out)
 
     return {
         "run_id": manifest.run_id,
@@ -1311,6 +1412,7 @@ def _get_run_live_detail_impl(
         "notifications": notif,
         "runner_log_tail": runner_log_tail,
         "active_resource_locks": active_resource_locks,
+        "usage_summary": usage_summary,
         "tasks": tasks_out,
         **project_meta,
     }

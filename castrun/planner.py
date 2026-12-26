@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import Any
 
 from .config import DEFAULT_CONFIG, get_plans_dir, load_config
-from .context_adapters import analyze_plan_risks
+from .context_adapters import analyze_plan_risks, split_plan_risks
 from .engine import validate_dev_server_url
 from .i18n import get_runtime_lang, t
 from .models import PlanSpec, TaskSpec, WorkspaceInfo
 from .origin import resolve_origin
+from .toolchain_probe import format_toolchain_facts_markdown, probe_repo_toolchains
 from .workspace import resolve_target, select_task_repos
 
 _WS_SUFFIX = ".code-workspace"
@@ -140,6 +141,29 @@ def build_planner_prompt(
     ]
     if not repo_lines:
         repo_lines = [f"- `{workspace}`（只读）"]
+
+    probed_repos: list[dict[str, Any]] = []
+    for repo in ws_info.repos:
+        try:
+            repo_path = Path(repo.path)
+            if not repo_path.is_dir():
+                continue
+            probed = probe_repo_toolchains(repo_path)
+            if repo.name:
+                probed["repo_name"] = repo.name
+            if probed.get("packages"):
+                probed_repos.append(probed)
+        except Exception:
+            continue
+
+    toolchain_md = format_toolchain_facts_markdown(probed_repos)
+    toolchain_section = ""
+    if toolchain_md:
+        toolchain_section = (
+            "\n## 已探测到的真实工具链事实（编写 verify_cmd 必须以此为准）\n"
+            + toolchain_md
+            + "\n"
+        )
 
     role_lines: list[str] = []
     for role_id, cfg in roles_map.items():
@@ -290,6 +314,7 @@ def build_planner_prompt(
         f"## 目标业务仓库（严格只读，禁止修改任何文件）\n"
         + "\n".join(repo_lines)
         + "\n"
+        + toolchain_section
         + ctx_section
         + f"\n## 唯一可写产物目录\n`{out_path}`\n\n"
         f"请在 `{out_path}` 中产出以下文件（不得在业务仓库中创建或修改任何文件）：\n"
@@ -1059,7 +1084,9 @@ def validate_serial_exec_plan(
         for t in plan.tasks
     ]
     effective_plan = PlanSpec(run_name=plan.run_name, tasks=effective_tasks, notes=plan.notes)
-    warnings.extend(analyze_plan_risks(effective_plan, config=cfg))
+    risk_errors, risk_warnings = split_plan_risks(analyze_plan_risks(effective_plan, config=cfg))
+    errors.extend(risk_errors)
+    warnings.extend(risk_warnings)
 
     return {
         "ok": len(errors) == 0,

@@ -20,7 +20,8 @@ export type IconName =
   | 'columns'
   | 'rows'
   | 'external'
-  | 'settings';
+  | 'settings'
+  | 'usage';
 
 const ICON_PATHS: Record<IconName, string> = {
   refresh:
@@ -44,6 +45,8 @@ const ICON_PATHS: Record<IconName, string> = {
     '<path d="M9.5 2.8h3.7v3.7"/><path d="M13.2 2.8 7.6 8.4"/><path d="M12.2 9.2v3a1.3 1.3 0 0 1-1.3 1.3H3.8a1.3 1.3 0 0 1-1.3-1.3V5.1a1.3 1.3 0 0 1 1.3-1.3h3"/>',
   settings:
     '<circle cx="8" cy="8" r="2.1"/><path d="M6.8 2.2h2.4l.4 1.4a4.6 4.6 0 0 1 1.2.7l1.4-.4 1.2 2.1-1 1a4.7 4.7 0 0 1 0 2l1 1-1.2 2.1-1.4-.4a4.6 4.6 0 0 1-1.2.7l-.4 1.4H6.8l-.4-1.4a4.6 4.6 0 0 1-1.2-.7l-1.4.4-1.2-2.1 1-1a4.7 4.7 0 0 1 0-2l-1-1 1.2-2.1 1.4.4a4.6 4.6 0 0 1 1.2-.7z"/>',
+  usage:
+    '<path d="M3 12.5V8.5"/><path d="M8 12.5V3.5"/><path d="M13 12.5V6.5"/><path d="M1.8 12.5h12.4"/>',
 };
 
 export function detectHost(userAgent: string | undefined | null): HostKind {
@@ -108,15 +111,104 @@ export function isLogSectionExpanded(
   return sectionKey.startsWith('stderr:');
 }
 
+const TOKEN_COUNTER_KEYS = [
+  'input_tokens',
+  'output_tokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens',
+  'thinking_tokens',
+  'reasoning_tokens',
+  'total_tokens',
+] as const;
+
+export function isValidUsageNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+export function formatTokenCount(n: number | null | undefined): string {
+  if (!isValidUsageNumber(n)) return '';
+  const sign = n < 0 ? '-' : '';
+  const abs = Math.abs(n);
+  if (abs < 1000) return `${sign}${Math.round(abs)}`;
+  if (abs < 999_950) {
+    const val = (abs / 1000).toFixed(1).replace(/\.0$/, '');
+    return `${sign}${val}k`;
+  }
+  if (abs < 999_995_000) {
+    const val = (abs / 1_000_000).toFixed(2).replace(/\.?0+$/, '');
+    return `${sign}${val}M`;
+  }
+  const val = (abs / 1_000_000_000).toFixed(2).replace(/\.?0+$/, '');
+  return `${sign}${val}B`;
+}
+
+export function formatCostUsd(n: number | null | undefined): string {
+  if (!isValidUsageNumber(n) || n < 0) return '';
+  if (n === 0) return '$0.00';
+  if (n < 0.0001) return '<$0.0001';
+  if (n < 0.01) {
+    return `$${n.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`;
+  }
+  return `$${n.toFixed(2)}`;
+}
+
+export function hasTaskTokenUsage(usage: Record<string, unknown> | null | undefined): boolean {
+  if (!usage || typeof usage !== 'object') return false;
+  return TOKEN_COUNTER_KEYS.some((key) => isValidUsageNumber(usage[key]));
+}
+
+export function computeEffectiveTotalTokens(
+  usage: Record<string, unknown> | null | undefined,
+  worker?: string | null,
+): number | null {
+  if (!usage || typeof usage !== 'object' || !hasTaskTokenUsage(usage)) return null;
+  if (isValidUsageNumber(usage.total_tokens)) return usage.total_tokens;
+
+  const inp = isValidUsageNumber(usage.input_tokens) ? usage.input_tokens : 0;
+  const out = isValidUsageNumber(usage.output_tokens) ? usage.output_tokens : 0;
+  const cacheRead = isValidUsageNumber(usage.cache_read_input_tokens)
+    ? usage.cache_read_input_tokens
+    : 0;
+  const cacheWrite = isValidUsageNumber(usage.cache_creation_input_tokens)
+    ? usage.cache_creation_input_tokens
+    : 0;
+  const thinking = isValidUsageNumber(usage.thinking_tokens) ? usage.thinking_tokens : 0;
+  const reasoning = isValidUsageNumber(usage.reasoning_tokens) ? usage.reasoning_tokens : 0;
+
+  if ((worker || '').trim().toLowerCase() === 'codex' && cacheRead <= inp) {
+    return inp + out;
+  }
+  return inp + cacheRead + cacheWrite + out + thinking + reasoning;
+}
+
+export function formatUsageCompactLabel(
+  usage: Record<string, unknown> | null | undefined,
+  opts?: {worker?: string | null; includeCost?: boolean; includeUnit?: boolean},
+): string {
+  if (!usage || typeof usage !== 'object' || !hasTaskTokenUsage(usage)) return '';
+  const total = computeEffectiveTotalTokens(usage, opts?.worker);
+  if (total === null) return '';
+  const tokText = formatTokenCount(total);
+  if (!tokText) return '';
+  const includeUnit = opts?.includeUnit ?? true;
+  const base = includeUnit ? `${tokText} tok` : tokText;
+  const includeCost = opts?.includeCost ?? true;
+  if (includeCost && isValidUsageNumber(usage.total_cost_usd) && usage.total_cost_usd > 0) {
+    return `${base} · ${formatCostUsd(usage.total_cost_usd)}`;
+  }
+  return base;
+}
+
 export type TaskMetaItemKey =
   | 'checkpoint'
   | 'verify'
   | 'error'
   | 'read_repo_violations'
   | 'out_of_bounds'
-  | 'fallback';
+  | 'fallback'
+  | 'usage';
 
-export type TaskMetaTone = 'info' | 'ok' | 'warn' | 'err';
+export type TaskMetaTone = 'info' | 'ok' | 'warn' | 'err' | 'muted';
 
 export interface TaskMetaDescriptor {
   key: TaskMetaItemKey;
@@ -135,6 +227,8 @@ export interface TaskMetaCandidate {
   rolled_back?: boolean;
   checkpoints?: readonly TaskCheckpointLike[] | null;
   fallback_from?: string | null;
+  usage?: Record<string, unknown> | null;
+  worker?: string | null;
 }
 
 export function buildTaskMetaDescriptors(
@@ -219,6 +313,27 @@ export function buildTaskMetaDescriptors(
     });
   }
 
+  if (hasTaskTokenUsage(task.usage)) {
+    const compact = formatUsageCompactLabel(task.usage, {worker: task.worker});
+    if (compact) {
+      items.push({
+        key: 'usage',
+        tone: 'info',
+        defaultOpen: false,
+        label: compact,
+        title: t('helpers.meta.usage_title', {summary: compact}),
+      });
+    }
+  } else if (task.usage && Boolean(task.usage.acp_unavailable)) {
+    items.push({
+      key: 'usage',
+      tone: 'muted',
+      defaultOpen: false,
+      label: t('helpers.meta.usage_na'),
+      title: t('helpers.meta.usage_acp_unavailable_title'),
+    });
+  }
+
   return items;
 }
 
@@ -272,6 +387,7 @@ export interface TaskChipSummary {
   elapsed_seconds: number | null;
   role?: string | null;
   role_label?: string | null;
+  usage?: Record<string, unknown> | null;
 }
 
 /** Render a single task chip with separated meta and duration to avoid wrap/truncation. */
@@ -283,9 +399,19 @@ export function renderTaskChipHtml(
   const meta = `${task.worker} · ${task.model}`;
   const roleBadgeHtml = renderRoleBadgeHtml(task.role, task.role_label);
   const roleLabel = formatRoleBadgeLabel(task.role, task.role_label);
-  const fullTitle = roleLabel
-    ? `${task.task_id} (${roleLabel} · ${meta} · ${dur})`
-    : `${task.task_id} (${meta} · ${dur})`;
+  const chipUsage = formatUsageCompactLabel(task.usage, {
+    worker: task.worker,
+    includeCost: false,
+    includeUnit: false,
+  });
+  const fullUsage = formatUsageCompactLabel(task.usage, {worker: task.worker});
+  const usageHtml = chipUsage ? `<span class="task-chip-usage">${esc(chipUsage)}</span>` : '';
+  const titleParts: string[] = [];
+  if (roleLabel) titleParts.push(roleLabel);
+  titleParts.push(meta);
+  if (fullUsage) titleParts.push(fullUsage);
+  titleParts.push(dur);
+  const fullTitle = `${task.task_id} (${titleParts.join(' · ')})`;
   return `
         <div class="task-chip${options.active ? ' active' : ''}" data-task-id="${esc(task.task_id)}" title="${esc(fullTitle)}">
           <div class="task-chip-top">
@@ -294,7 +420,7 @@ export function renderTaskChipHtml(
           </div>
           <div class="task-chip-sub">
             ${roleBadgeHtml}<span class="task-chip-meta">${esc(meta)}</span>
-            <span class="task-chip-dur">${esc(dur)}</span>
+            ${usageHtml}<span class="task-chip-dur">${esc(dur)}</span>
           </div>
         </div>`;
 }

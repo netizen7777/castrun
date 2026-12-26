@@ -27,6 +27,9 @@ def _result(
     stderr: str = "",
     response_text: str = "",
     task_id: str = "t",
+    rate_limited: bool = False,
+    stalled: bool = False,
+    usage: dict | None = None,
 ) -> ProcessResult:
     return ProcessResult(
         exit_code=1 if is_error else 0,
@@ -34,9 +37,11 @@ def _result(
         session_id=None if is_error else f"s-{task_id}",
         response_text=response_text,
         filtered_stderr=stderr,
-        rate_limited=False,
+        rate_limited=rate_limited,
         is_error=is_error,
         error_message=error_message,
+        stalled=stalled,
+        usage=dict(usage or {}),
     )
 
 
@@ -225,6 +230,266 @@ class TestNetworkRetryLoop(unittest.TestCase):
             self.assertEqual(calls["n"], 2)
             self.assertEqual(manifest.results["only"].status, "failed")
             self.assertEqual(len(manifest.results["only"].attempts), 2)
+
+    def test_accumulates_usage_across_network_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine, repo = self._engine(root)
+            plan = PlanSpec(
+                run_name="net-retry-usage",
+                tasks=[
+                    TaskSpec(
+                        id="only",
+                        workspace=str(repo),
+                        worker="cursor",
+                        allow_fallback=False,
+                        prompt="retry with usage",
+                    )
+                ],
+            )
+            script = [
+                _result(
+                    is_error=True,
+                    error_message="503 Service Unavailable",
+                    usage={"input_tokens": 120, "output_tokens": 10, "total_cost_usd": 0.01},
+                ),
+                _result(
+                    is_error=False,
+                    response_text="ok",
+                    task_id="only",
+                    usage={"input_tokens": 300, "output_tokens": 45, "total_cost_usd": 0.02},
+                ),
+            ]
+
+            async def _fast_sleep(delay: float) -> None:
+                return None
+
+            async def _fake_exec(runner, ctx, events_path, stderr_path, resume_session_id=None):
+                events_path.parent.mkdir(parents=True, exist_ok=True)
+                events_path.write_text("", encoding="utf-8")
+                stderr_path.write_text("", encoding="utf-8")
+                return script.pop(0)
+
+            with (
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                patch("castrun.engine.execute_process", side_effect=_fake_exec),
+                patch("castrun.engine.asyncio.sleep", side_effect=_fast_sleep),
+            ):
+                manifest = engine.run_plan(plan, run_id="run-retry-usage")
+
+            res = manifest.results["only"]
+            self.assertEqual(res.status, "completed")
+            self.assertEqual(len(res.attempts), 2)
+            self.assertEqual(
+                res.attempts[0]["usage"],
+                {"input_tokens": 120, "output_tokens": 10, "total_cost_usd": 0.01},
+            )
+            self.assertEqual(
+                res.attempts[1]["usage"],
+                {"input_tokens": 300, "output_tokens": 45, "total_cost_usd": 0.02},
+            )
+            self.assertEqual(
+                res.usage,
+                {"input_tokens": 420, "output_tokens": 55, "total_cost_usd": 0.03},
+            )
+
+    def test_accumulates_usage_across_model_and_rate_limit_fallbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / ".castrun"
+            repo = root / "repo"
+            repo.mkdir(parents=True)
+            (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            cfg = {
+                **DEFAULT_CONFIG,
+                "default_track": "personal",
+                "tracks": {
+                    "personal": {
+                        "preferred_workers": ["codebuddy", "cursor"],
+                        "default_profile": "fast",
+                        "allow_rate_limit_fallback": True,
+                    }
+                },
+                "models": {
+                    "codebuddy": {"fast": ["model-a", "model-b"]},
+                    "cursor": {"fast": ["cursor-fast"]},
+                },
+            }
+            save_config(cfg, home_override=home)
+            engine = DispatcherEngine(home_override=home)
+            plan = PlanSpec(
+                run_name="fallback-usage",
+                tasks=[
+                    TaskSpec(
+                        id="fb",
+                        workspace=str(repo),
+                        track="personal",
+                        profile="fast",
+                        allow_fallback=True,
+                        prompt="fallback usage",
+                    )
+                ],
+            )
+            script = [
+                # Attempt 1: codebuddy:model-a stalls -> triggers same-worker model fallback
+                _result(
+                    is_error=True,
+                    stalled=True,
+                    error_message="Stalled",
+                    usage={"input_tokens": 100, "output_tokens": 0, "duration_ms": 500},
+                ),
+                # Attempt 2: codebuddy:model-b hits rate limit with acp_unavailable -> triggers cross-worker fallback
+                _result(
+                    is_error=True,
+                    rate_limited=True,
+                    error_message="429 Too Many Requests",
+                    usage={"acp_unavailable": True, "duration_ms": 300},
+                ),
+                # Attempt 3: cursor:cursor-fast succeeds with real token counts
+                _result(
+                    is_error=False,
+                    response_text="done via cursor",
+                    task_id="fb",
+                    usage={
+                        "input_tokens": 450,
+                        "output_tokens": 90,
+                        "total_cost_usd": 0.04,
+                        "duration_ms": 700,
+                    },
+                ),
+            ]
+
+            async def _fake_exec(runner, ctx, events_path, stderr_path, resume_session_id=None):
+                events_path.parent.mkdir(parents=True, exist_ok=True)
+                events_path.write_text("", encoding="utf-8")
+                stderr_path.write_text("", encoding="utf-8")
+                return script.pop(0)
+
+            with (
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                patch("castrun.quota.is_worker_binary_available", return_value=True),
+                patch("castrun.engine.execute_process", side_effect=_fake_exec),
+            ):
+                manifest = engine.run_plan(plan, run_id="run-fb-usage")
+
+            res = manifest.results["fb"]
+            self.assertEqual(res.status, "completed")
+            self.assertEqual(len(res.attempts), 3)
+            self.assertEqual(res.attempts[0]["worker"], "codebuddy")
+            self.assertEqual(res.attempts[0]["model"], "model-a")
+            self.assertEqual(res.attempts[0]["usage"]["input_tokens"], 100)
+            self.assertEqual(res.attempts[1]["worker"], "codebuddy")
+            self.assertEqual(res.attempts[1]["model"], "model-b")
+            self.assertEqual(res.attempts[1]["usage"], {"acp_unavailable": True, "duration_ms": 300})
+            self.assertEqual(res.attempts[2]["worker"], "cursor")
+            self.assertEqual(res.attempts[2]["model"], "cursor-fast")
+            self.assertEqual(res.attempts[2]["usage"]["input_tokens"], 450)
+            # Merged task usage sums all attempts and drops acp_unavailable
+            self.assertNotIn("acp_unavailable", res.usage)
+            self.assertEqual(res.usage["input_tokens"], 550)
+            self.assertEqual(res.usage["output_tokens"], 90)
+            self.assertEqual(res.usage["total_cost_usd"], 0.04)
+            self.assertEqual(res.usage["duration_ms"], 1500)
+
+    def test_resume_task_preserves_and_accumulates_attempts_and_usage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine, repo = self._engine(root)
+            plan = PlanSpec(
+                run_name="resume-usage",
+                tasks=[
+                    TaskSpec(
+                        id="t1",
+                        workspace=str(repo),
+                        worker="cursor",
+                        allow_fallback=False,
+                        prompt="initial task",
+                    )
+                ],
+            )
+            first_res = _result(
+                is_error=False,
+                response_text="first pass",
+                task_id="t1",
+                usage={
+                    "input_tokens": 500,
+                    "cache_read_input_tokens": 100,
+                    "output_tokens": 60,
+                    "total_cost_usd": 0.01,
+                    "num_turns": 1,
+                },
+            )
+            resume_1 = _result(
+                is_error=False,
+                response_text="second pass",
+                task_id="t1",
+                usage={
+                    "input_tokens": 250,
+                    "cache_read_input_tokens": 400,
+                    "output_tokens": 40,
+                    "total_cost_usd": 0.02,
+                    "num_turns": 1,
+                },
+            )
+            resume_2 = _result(
+                is_error=False,
+                response_text="third pass",
+                task_id="t1",
+                usage={
+                    "input_tokens": 150,
+                    "output_tokens": 25,
+                    "total_cost_usd": 0.005,
+                    "num_turns": 2,
+                },
+            )
+
+            script = [first_res, resume_1, resume_2]
+
+            async def _fake_exec(runner, ctx, events_path, stderr_path, resume_session_id=None):
+                events_path.parent.mkdir(parents=True, exist_ok=True)
+                events_path.write_text("", encoding="utf-8")
+                stderr_path.write_text("", encoding="utf-8")
+                return script.pop(0)
+
+            with (
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                patch("castrun.engine.execute_process", side_effect=_fake_exec),
+            ):
+                engine.run_plan(plan, run_id="run-resume-usage")
+                after_first_resume = engine.resume_task("run-resume-usage", "t1", "follow-up 1")
+                after_second_resume = engine.resume_task("run-resume-usage", "t1", "follow-up 2")
+
+            self.assertEqual(len(after_first_resume.attempts), 2)
+            self.assertTrue(after_first_resume.attempts[1].get("resumed"))
+            self.assertEqual(after_first_resume.attempts[1]["usage"]["input_tokens"], 250)
+            self.assertEqual(
+                after_first_resume.usage,
+                {
+                    "input_tokens": 750,
+                    "cache_read_input_tokens": 500,
+                    "output_tokens": 100,
+                    "total_cost_usd": 0.03,
+                    "num_turns": 2,
+                },
+            )
+
+            self.assertEqual(len(after_second_resume.attempts), 3)
+            self.assertNotIn("resumed", after_second_resume.attempts[0])
+            self.assertTrue(after_second_resume.attempts[1].get("resumed"))
+            self.assertTrue(after_second_resume.attempts[2].get("resumed"))
+            self.assertEqual(
+                after_second_resume.usage,
+                {
+                    "input_tokens": 900,
+                    "cache_read_input_tokens": 500,
+                    "output_tokens": 125,
+                    "total_cost_usd": 0.035,
+                    "num_turns": 4,
+                },
+            )
+            reloaded = engine.store.load_manifest("run-resume-usage")
+            self.assertEqual(len(reloaded.results["t1"].attempts), 3)
+            self.assertEqual(reloaded.results["t1"].usage, after_second_resume.usage)
 
 
 class TestResumeRun(unittest.TestCase):
@@ -708,6 +973,7 @@ class TestResumeRun(unittest.TestCase):
             detail_by_id = {t["task_id"]: t["status"] for t in detail["tasks"]}
             self.assertEqual(detail_by_id, {"a": "completed", "b": "running", "c": "pending"})
             self.assertEqual(resumed.status, "completed")
+            self.assertEqual(engine.store.load_runner_pid("run-live-reset"), os.getpid())
             self.assertEqual({k: v.status for k, v in resumed.results.items()}, {
                 "a": "completed",
                 "b": "completed",

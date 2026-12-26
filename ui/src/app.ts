@@ -27,13 +27,19 @@ import {clearCopyStore, copyTextToClipboard, getCopyText, registerCopyText} from
 import {parseUnifiedDiff, renderDiffFileCard, type DiffFile} from './diff.ts';
 import {
   buildTaskMetaDescriptors,
+  computeEffectiveTotalTokens,
   countChangedFiles,
   doesRunMatchWorkspace,
   esc,
   filterRunsByScope,
+  formatCostUsd,
   formatStepPreview,
+  formatTokenCount,
+  formatUsageCompactLabel,
+  hasTaskTokenUsage,
   isLogSectionExpanded,
   isTaskMetaItemExpanded,
+  isValidUsageNumber,
   originLabel,
   renderRoleBadgeHtml,
   renderTaskChipHtml,
@@ -138,6 +144,33 @@ interface ActiveTaskSummary {
   elapsed_seconds?: number | null;
 }
 
+export interface UsageTotals {
+  input_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  output_tokens?: number;
+  thinking_tokens?: number;
+  reasoning_tokens?: number;
+  total_tokens?: number;
+  total_cost_usd?: number;
+  num_turns?: number;
+}
+
+export interface RunUsageWorkerBreakdown extends UsageTotals {
+  worker: string;
+  model: string;
+  tasks: number;
+}
+
+export interface RunUsageSummary {
+  has_usage: boolean;
+  tasks_total: number;
+  tasks_with_usage: number;
+  tasks_unavailable?: number;
+  totals: UsageTotals;
+  by_worker?: RunUsageWorkerBreakdown[];
+}
+
 interface RunSummary {
   run_id: string;
   run_name: string;
@@ -156,6 +189,7 @@ interface RunSummary {
   origin?: string;
   repos?: string[];
   active_tasks?: ActiveTaskSummary[];
+  usage_summary?: RunUsageSummary | null;
 }
 
 interface RunDetail {
@@ -172,6 +206,7 @@ interface RunDetail {
   project_path?: string;
   repos?: string[];
   active_resource_locks?: string[];
+  usage_summary?: RunUsageSummary | null;
   tasks: TaskDetail[];
 }
 
@@ -390,6 +425,7 @@ const state = {
   pendingOfficeTaskId: '' as string,
   pollTimer: 0 as number,
   dropdownOpen: false,
+  runUsageOpen: false,
   collapsedProjects: new Set<string>(),
   expandedSteps: new Set<string>(),
   taskMetaExpanded: new Map<string, boolean>(),
@@ -1897,6 +1933,7 @@ function selectRun(runId: string, opts?: {fromFocus?: boolean}): void {
   state.artifacts = null;
   state.artifactsKey = '';
   state.dropdownOpen = false;
+  state.runUsageOpen = false;
   syncPickerMenuVisibility();
   persistViewState();
   if (needsDetailSwitch && dom.mounted) {
@@ -2293,9 +2330,192 @@ function renderControlBar(): void {
 }
 
 function taskMetaIconHtml(item: TaskMetaDescriptor): string {
+  if (item.key === 'usage') return svgIcon('usage');
   if (item.tone === 'err' || item.tone === 'warn') return svgIcon('alert');
   if (item.tone === 'ok') return svgIcon('check');
   return '<span class="status-dot is-info"></span>';
+}
+
+function formatExactTokenNumber(n: number): string {
+  return Math.round(n).toLocaleString('en-US');
+}
+
+function renderUsageAttemptsTableHtml(
+  attempts: readonly Record<string, unknown>[] | null | undefined,
+  fallbackWorker: string,
+): string {
+  if (!Array.isArray(attempts) || attempts.length === 0) return '';
+  const showTable =
+    attempts.length > 1 ||
+    attempts.some((a) => Boolean(a.resumed) || Boolean(a.retry_reason) || a.ok === false);
+  if (!showTable) return '';
+
+  const rowsHtml = attempts
+    .map((attempt, idx) => {
+      const worker = typeof attempt.worker === 'string' && attempt.worker.trim() ? attempt.worker.trim() : '-';
+      const model = typeof attempt.model === 'string' && attempt.model.trim() ? attempt.model.trim() : '';
+      const workerModel = model ? `${worker} · ${model}` : worker;
+      const dur = isValidUsageNumber(attempt.duration_seconds)
+        ? `${Number(attempt.duration_seconds.toFixed(1))}s`
+        : '-';
+      const attemptUsage =
+        attempt.usage && typeof attempt.usage === 'object'
+          ? (attempt.usage as Record<string, unknown>)
+          : null;
+      let tokLabel = '-';
+      if (hasTaskTokenUsage(attemptUsage)) {
+        tokLabel = formatUsageCompactLabel(attemptUsage, {worker: worker !== '-' ? worker : fallbackWorker}) || '-';
+      } else if (attemptUsage && Boolean(attemptUsage.acp_unavailable)) {
+        tokLabel = t('helpers.meta.usage_na');
+      }
+
+      const tags: string[] = [];
+      if (attempt.resumed) {
+        tags.push(`<span class="usage-attempt-tag is-info">${esc(t('app.meta.usage.attempt_resumed'))}</span>`);
+      }
+      if (attempt.retry_reason) {
+        tags.push(`<span class="usage-attempt-tag is-warn">${esc(t('app.meta.usage.attempt_retry'))}</span>`);
+      }
+      if (attempt.ok === false) {
+        tags.push(`<span class="usage-attempt-tag is-err">${esc(t('app.meta.usage.attempt_failed'))}</span>`);
+      }
+      const rowCls = attempt.ok === false ? ' class="is-failed"' : '';
+
+      return `
+        <tr${rowCls}>
+          <td class="usage-attempt-idx">${idx + 1}${tags.length ? ` ${tags.join('')}` : ''}</td>
+          <td class="usage-attempt-worker">${esc(workerModel)}</td>
+          <td class="usage-attempt-dur">${esc(dur)}</td>
+          <td class="usage-attempt-tok">${esc(tokLabel)}</td>
+        </tr>`;
+    })
+    .join('');
+
+  return `
+    <div class="usage-attempts">
+      <div class="usage-attempts-title">${esc(t('app.meta.usage.attempts_title', {count: attempts.length}))}</div>
+      <div class="usage-attempts-table-wrap">
+        <table class="usage-attempts-table">
+          <thead>
+            <tr>
+              <th>${esc(t('app.meta.usage.attempt_col_index'))}</th>
+              <th>${esc(t('app.meta.usage.attempt_col_worker'))}</th>
+              <th>${esc(t('app.meta.usage.attempt_col_duration'))}</th>
+              <th>${esc(t('app.meta.usage.attempt_col_tokens'))}</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+function renderTaskUsageMetaCard(task: TaskDetail): string {
+  const usage = task.usage && typeof task.usage === 'object' ? task.usage : {};
+  const attemptsHtml = renderUsageAttemptsTableHtml(task.attempts, task.worker);
+
+  if (!hasTaskTokenUsage(usage) && Boolean(usage.acp_unavailable)) {
+    return `
+      <div class="task-meta-card is-muted" data-task-meta-card="usage" data-usage-state="acp_unavailable">
+        <div class="task-meta-card-head">
+          <span class="task-meta-card-title">${svgIcon('usage')}<span>${esc(t('app.meta.usage_title'))}</span></span>
+          <span class="usage-na-chip">${esc(t('helpers.meta.usage_na'))}</span>
+        </div>
+        <div class="task-meta-card-body">
+          <div class="usage-unavailable-note">${esc(t('app.meta.usage_acp_unavailable_body'))}</div>
+          ${attemptsHtml}
+        </div>
+      </div>`;
+  }
+
+  interface UsageMetricEntry {
+    key: string;
+    label: string;
+    value: string;
+    title?: string;
+    cls?: string;
+  }
+
+  const metrics: UsageMetricEntry[] = [];
+  const pushTokenMetric = (key: string, labelKey: string, raw: unknown, cls?: string): void => {
+    if (!isValidUsageNumber(raw)) return;
+    metrics.push({
+      key,
+      label: t(labelKey),
+      value: formatTokenCount(raw),
+      title: formatExactTokenNumber(raw),
+      cls,
+    });
+  };
+
+  pushTokenMetric('input', 'app.meta.usage.input', usage.input_tokens);
+  pushTokenMetric('cache_read', 'app.meta.usage.cache_read', usage.cache_read_input_tokens);
+  pushTokenMetric('cache_write', 'app.meta.usage.cache_write', usage.cache_creation_input_tokens);
+  pushTokenMetric('output', 'app.meta.usage.output', usage.output_tokens);
+  pushTokenMetric('thinking', 'app.meta.usage.thinking', usage.thinking_tokens);
+  pushTokenMetric('reasoning', 'app.meta.usage.reasoning', usage.reasoning_tokens);
+
+  const effectiveTotal = computeEffectiveTotalTokens(usage, task.worker);
+  if (effectiveTotal !== null) {
+    metrics.push({
+      key: 'total',
+      label: t('app.meta.usage.total'),
+      value: formatTokenCount(effectiveTotal),
+      title: formatExactTokenNumber(effectiveTotal),
+      cls: 'is-total',
+    });
+  }
+
+  if (isValidUsageNumber(usage.total_cost_usd)) {
+    metrics.push({
+      key: 'cost',
+      label: t('app.meta.usage.cost'),
+      value: formatCostUsd(usage.total_cost_usd),
+      title: `$${usage.total_cost_usd}`,
+    });
+  }
+
+  if (isValidUsageNumber(usage.num_turns)) {
+    metrics.push({
+      key: 'turns',
+      label: t('app.meta.usage.turns'),
+      value: String(Math.round(usage.num_turns)),
+    });
+  }
+
+  if (typeof usage.usage_source === 'string' && usage.usage_source.trim()) {
+    const src = usage.usage_source.trim();
+    metrics.push({
+      key: 'source',
+      label: t('app.meta.usage.source'),
+      value: src,
+      title: src,
+      cls: 'is-source',
+    });
+  }
+
+  const metricsHtml = metrics
+    .map((m) => {
+      const titleAttr = m.title ? ` title="${esc(m.title)}"` : '';
+      const extraCls = m.cls ? ` ${m.cls}` : '';
+      return `
+        <div class="usage-metric-item${extraCls}" data-usage-metric="${esc(m.key)}"${titleAttr}>
+          <span class="usage-metric-label">${esc(m.label)}</span>
+          <span class="usage-metric-value">${esc(m.value)}</span>
+        </div>`;
+    })
+    .join('');
+
+  return `
+    <div class="task-meta-card is-info" data-task-meta-card="usage" data-usage-state="available">
+      <div class="task-meta-card-head">
+        <span class="task-meta-card-title">${svgIcon('usage')}<span>${esc(t('app.meta.usage_title'))}</span></span>
+      </div>
+      <div class="task-meta-card-body">
+        <div class="usage-metrics-grid">${metricsHtml}</div>
+        ${attemptsHtml}
+      </div>
+    </div>`;
 }
 
 function renderTaskMetaCard(
@@ -2398,6 +2618,10 @@ function renderTaskMetaCard(
       </div>`;
   }
 
+  if (item.key === 'usage') {
+    return renderTaskUsageMetaCard(task);
+  }
+
   // fallback
   return `
     <div class="task-meta-card is-warn" data-task-meta-card="fallback">
@@ -2460,6 +2684,8 @@ function renderTaskMeta(det: RunDetail, task: TaskDetail | null): void {
       fb: task.fallback_from ?? '',
       rb: task.rolled_back ?? false,
       ck: task.checkpoints ?? [],
+      us: task.usage ?? {},
+      at: task.attempts ?? [],
       srb: showTaskRollbackBtn,
       ra: rollbackArmed,
       rif: state.rollbackInFlight,
@@ -2679,6 +2905,158 @@ function acceptanceMeta(det: RunDetail): string {
   return parts.length ? ` · ${parts.join(' · ')}` : '';
 }
 
+function renderRunUsageBadgeHtml(det: RunDetail, runSummary?: RunSummary): string {
+  const summary = det.usage_summary ?? runSummary?.usage_summary ?? null;
+  if (!summary) return '';
+
+  const hasUsage = Boolean(summary.has_usage);
+  const tasksTotal = isValidUsageNumber(summary.tasks_total) ? summary.tasks_total : det.tasks.length;
+  const tasksWithUsage = isValidUsageNumber(summary.tasks_with_usage) ? summary.tasks_with_usage : 0;
+  const tasksUnavailable = isValidUsageNumber(summary.tasks_unavailable) ? summary.tasks_unavailable : 0;
+  if (!hasUsage && tasksUnavailable <= 0) return '';
+
+  const totals = summary.totals || {};
+  let badgeText = '';
+  if (hasUsage) {
+    const parts: string[] = [];
+    if (isValidUsageNumber(totals.total_tokens)) {
+      parts.push(`${formatTokenCount(totals.total_tokens)} tok`);
+    }
+    if (isValidUsageNumber(totals.total_cost_usd) && totals.total_cost_usd > 0) {
+      parts.push(formatCostUsd(totals.total_cost_usd));
+    }
+    if (tasksTotal > 0) {
+      parts.push(`${tasksWithUsage}/${tasksTotal}`);
+    }
+    badgeText = parts.join(' · ');
+  } else {
+    badgeText = t('app.header.usage_na_badge', {withUsage: tasksWithUsage, total: tasksTotal});
+  }
+  if (!badgeText) return '';
+
+  const byWorker = Array.isArray(summary.by_worker) ? summary.by_worker : [];
+  const tooltipLines: string[] = [
+    t('app.header.usage_badge_title', {withUsage: tasksWithUsage, total: tasksTotal}),
+  ];
+  for (const row of byWorker) {
+    const label = row.model ? `${row.worker || '-'}:${row.model}` : row.worker || '-';
+    const rowParts: string[] = [];
+    if (isValidUsageNumber(row.total_tokens) && row.total_tokens > 0) {
+      rowParts.push(`${formatTokenCount(row.total_tokens)} tok`);
+    }
+    if (isValidUsageNumber(row.total_cost_usd) && row.total_cost_usd > 0) {
+      rowParts.push(formatCostUsd(row.total_cost_usd));
+    }
+    const stat = rowParts.length > 0 ? rowParts.join(' · ') : t('helpers.meta.usage_na');
+    tooltipLines.push(`${label} (×${row.tasks}): ${stat}`);
+  }
+  const tooltipText = tooltipLines.join('\n');
+
+  const totalMetrics: Array<{key: string; label: string; value: string; title?: string}> = [];
+  if (hasUsage) {
+    const addTotal = (key: string, labelKey: string, val: unknown, requirePositive = false): void => {
+      if (!isValidUsageNumber(val)) return;
+      if (requirePositive && val <= 0) return;
+      totalMetrics.push({
+        key,
+        label: t(labelKey),
+        value: formatTokenCount(val),
+        title: formatExactTokenNumber(val),
+      });
+    };
+    addTotal('input', 'app.meta.usage.input', totals.input_tokens);
+    addTotal('cache_read', 'app.meta.usage.cache_read', totals.cache_read_input_tokens, true);
+    addTotal('cache_write', 'app.meta.usage.cache_write', totals.cache_creation_input_tokens, true);
+    addTotal('output', 'app.meta.usage.output', totals.output_tokens);
+    addTotal('thinking', 'app.meta.usage.thinking', totals.thinking_tokens, true);
+    addTotal('reasoning', 'app.meta.usage.reasoning', totals.reasoning_tokens, true);
+    addTotal('total', 'app.meta.usage.total', totals.total_tokens);
+    if (isValidUsageNumber(totals.total_cost_usd) && totals.total_cost_usd > 0) {
+      totalMetrics.push({
+        key: 'cost',
+        label: t('app.meta.usage.cost'),
+        value: formatCostUsd(totals.total_cost_usd),
+      });
+    }
+    if (isValidUsageNumber(totals.num_turns) && totals.num_turns > 0) {
+      totalMetrics.push({
+        key: 'turns',
+        label: t('app.meta.usage.turns'),
+        value: String(Math.round(totals.num_turns)),
+      });
+    }
+  }
+
+  const totalsHtml = totalMetrics.length
+    ? `<div class="run-usage-totals">${totalMetrics
+        .map(
+          (m) =>
+            `<div class="run-usage-total-cell" data-run-usage-metric="${esc(m.key)}"${m.title ? ` title="${esc(m.title)}"` : ''}><span class="run-usage-total-label">${esc(m.label)}</span><span class="run-usage-total-val">${esc(m.value)}</span></div>`,
+        )
+        .join('')}</div>`
+    : '';
+
+  const workerRowsHtml = byWorker.length
+    ? `
+      <div class="run-usage-section-title">${esc(t('app.header.usage_by_worker_title'))}</div>
+      <div class="run-usage-worker-list">
+        ${byWorker
+          .map((row) => {
+            const label = row.model ? `${row.worker || '-'}:${row.model}` : row.worker || '-';
+            const hasRowTokens = isValidUsageNumber(row.total_tokens) && row.total_tokens > 0;
+            const tokStr = hasRowTokens
+              ? `${formatTokenCount(row.total_tokens)} tok`
+              : t('helpers.meta.usage_na');
+            const costStr =
+              isValidUsageNumber(row.total_cost_usd) && row.total_cost_usd > 0
+                ? formatCostUsd(row.total_cost_usd)
+                : '';
+            const statStr = costStr ? `${tokStr} · ${costStr}` : tokStr;
+            return `
+              <div class="run-usage-worker-row" data-worker-model="${esc(label)}">
+                <span class="run-usage-worker-id">
+                  <span class="run-usage-worker-name">${esc(label)}</span>
+                  <span class="run-usage-worker-count">×${row.tasks}</span>
+                </span>
+                <span class="run-usage-worker-stat">${esc(statStr)}</span>
+              </div>`;
+          })
+          .join('')}
+      </div>`
+    : '';
+
+  const unavailableTag =
+    tasksUnavailable > 0
+      ? `<span class="run-usage-na-tag">${esc(t('app.header.usage_unavailable_count', {count: tasksUnavailable}))}</span>`
+      : '';
+
+  return `
+    <div class="run-usage-wrap${state.runUsageOpen ? ' is-open' : ''}${hasUsage ? '' : ' is-muted'}">
+      <button
+        class="run-usage-badge${hasUsage ? '' : ' is-muted'}"
+        type="button"
+        data-toggle-run-usage
+        aria-expanded="${state.runUsageOpen ? 'true' : 'false'}"
+        aria-haspopup="dialog"
+        title="${esc(tooltipText)}"
+      >
+        ${svgIcon('usage')}
+        <span class="run-usage-badge-text">${esc(badgeText)}</span>
+      </button>
+      <div class="run-usage-popover" role="region" aria-label="${esc(t('app.header.usage_popover_aria'))}">
+        <div class="run-usage-popover-head">
+          <span class="run-usage-popover-title">${esc(t('app.header.usage_popover_title'))}</span>
+          <span class="run-usage-popover-badges">
+            <span class="run-usage-coverage-tag">${esc(t('app.header.usage_coverage', {withUsage: tasksWithUsage, total: tasksTotal}))}</span>
+            ${unavailableTag}
+          </span>
+        </div>
+        ${totalsHtml}
+        ${workerRowsHtml}
+      </div>
+    </div>`;
+}
+
 function buildRunHeaderHtml(det: RunDetail, selectedTask: TaskDetail | null): string {
   const handoffLabel = handoffButtonLabel(bridge.getHandoffMode());
   const canKill = isActiveStatus(det.status);
@@ -2693,6 +3071,7 @@ function buildRunHeaderHtml(det: RunDetail, selectedTask: TaskDetail | null): st
           : runSummary?.project_label || '');
   const originPillHtml = renderOriginPillHtml(state.origin);
   const roleBadgeHtml = renderRoleBadgeHtml(selectedTask?.role, selectedTask?.role_label);
+  const runUsageBadgeHtml = renderRunUsageBadgeHtml(det, runSummary);
 
   const showRollback =
     state.controlSupported &&
@@ -2730,6 +3109,7 @@ function buildRunHeaderHtml(det: RunDetail, selectedTask: TaskDetail | null): st
       </div>
       <div class="run-header-meta-group">
         ${roleBadgeHtml}
+        ${runUsageBadgeHtml}
         <div class="run-header-meta">${esc(det.run_id)}${esc(acceptanceMeta(det))}</div>
       </div>
       <div class="run-header-actions">
@@ -3474,19 +3854,32 @@ function mountShell(): void {
   });
 
   const onDocPointerDown = (e: Event) => {
-    if (!state.dropdownOpen || !dom.pickerWrap) return;
-    if (!dom.pickerWrap.contains(e.target as Node)) {
+    const targetNode = e.target as Node | null;
+    if (state.dropdownOpen && dom.pickerWrap && targetNode && !dom.pickerWrap.contains(targetNode)) {
       state.dropdownOpen = false;
       syncPickerMenuVisibility();
+    }
+    if (state.runUsageOpen) {
+      const wrap = dom.runHeaderSlot?.querySelector('.run-usage-wrap');
+      if (!wrap || (targetNode && !wrap.contains(targetNode))) {
+        state.runUsageOpen = false;
+        render();
+      }
     }
   };
   document.addEventListener('pointerdown', onDocPointerDown);
   docCleanupFns.push(() => document.removeEventListener('pointerdown', onDocPointerDown));
 
   const onDocKeyDown = (e: KeyboardEvent) => {
-    if (e.key === 'Escape' && state.dropdownOpen) {
-      state.dropdownOpen = false;
-      syncPickerMenuVisibility();
+    if (e.key === 'Escape') {
+      if (state.dropdownOpen) {
+        state.dropdownOpen = false;
+        syncPickerMenuVisibility();
+      }
+      if (state.runUsageOpen) {
+        state.runUsageOpen = false;
+        render();
+      }
     }
   };
   document.addEventListener('keydown', onDocKeyDown);
@@ -3562,6 +3955,13 @@ function mountShell(): void {
     const scopeBtn = targetEl.closest<HTMLElement>('[data-scope-mode]');
     if (scopeBtn?.dataset.scopeMode) {
       setScopeMode(scopeBtn.dataset.scopeMode === 'all' ? 'all' : 'workspace');
+      return;
+    }
+
+    if (targetEl.closest('[data-toggle-run-usage]')) {
+      e.stopPropagation();
+      state.runUsageOpen = !state.runUsageOpen;
+      render();
       return;
     }
 
@@ -4493,6 +4893,7 @@ function resetMonitorRuntimeForRemount(): void {
   state.externalSessionsFetchedAt = 0;
   state.pendingOfficeTaskId = '';
   state.dropdownOpen = false;
+  state.runUsageOpen = false;
   state.collapsedProjects.clear();
   state.expandedSteps.clear();
   state.taskMetaExpanded.clear();

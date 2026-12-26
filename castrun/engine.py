@@ -47,8 +47,10 @@ from .quota import (
 )
 from .runners import get_runner
 from .runners.base import RunContext, execute_process
+from .run_guard import WorkspaceRunLock, collect_direct_write_repos
 from .runtime_env import sanitize_child_python_env
 from .store import RunStore, make_run_id, utc_now_iso
+from .usage import merge_usage
 from .workspace import _match_path_rule, inspect_repo, resolve_target, resolve_track, select_task_repos
 from .worktree import (
     WorktreeManager,
@@ -250,6 +252,34 @@ def _truncate_verify_output(
     if h == 0:
         return marker + output[-tail_len:]
     return output[:h] + marker + output[-tail_len:]
+
+
+_VERIFY_SHELL_NO_SUCH_FILE_RE = re.compile(
+    r"(?:^|\n)\s*(?:[^\s:\n]*[/\\])?(?:sh|bash|dash|zsh|ksh|ash|fish|env)(?:\.exe)?:"
+    r"(?:[^\n]*:\s*no such file or directory\b|\s*(?:\d+:)?\s*no such file or directory:)",
+    re.IGNORECASE,
+)
+
+
+def _classify_verify_error(exit_code: int | None, output: str) -> str | None:
+    """Classify a verify_cmd exit code and output into a structured error kind."""
+    if exit_code in (None, 0):
+        return None
+    if exit_code in (127, 9009):
+        return "command_not_found"
+    if exit_code == 126:
+        return "permission_denied"
+    text = output or ""
+    lowered = text.lower()
+    if (
+        "command not found" in lowered
+        or "is not recognized as an internal or external command" in lowered
+        or _VERIFY_SHELL_NO_SUCH_FILE_RE.search(text)
+    ):
+        return "command_not_found"
+    if "permission denied" in lowered:
+        return "permission_denied"
+    return "test_failed"
 
 
 def _final_task_status(is_error: bool, verify_exit_code: int | None, verify_strict: bool) -> str:
@@ -1126,6 +1156,7 @@ class DispatcherEngine:
                             "ok": not proc_res.is_error,
                             "stalled": proc_res.stalled,
                             "error": proc_res.error_message,
+                            "usage": dict(getattr(proc_res, "usage", {}) or {}),
                         }
                     )
                     net_retries, net_base, net_cap = _network_retry_settings(config)
@@ -1150,6 +1181,7 @@ class DispatcherEngine:
                                 "stalled": proc_res.stalled,
                                 "error": proc_res.error_message,
                                 "retry_reason": "transient_network",
+                                "usage": dict(getattr(proc_res, "usage", {}) or {}),
                             }
                         )
                     fb_idx = 0
@@ -1187,6 +1219,7 @@ class DispatcherEngine:
                                 "ok": not proc_res.is_error,
                                 "stalled": proc_res.stalled,
                                 "error": proc_res.error_message,
+                                "usage": dict(getattr(proc_res, "usage", {}) or {}),
                             }
                         )
 
@@ -1246,6 +1279,7 @@ class DispatcherEngine:
                                 "ok": not proc_res.is_error,
                                 "stalled": proc_res.stalled,
                                 "error": proc_res.error_message,
+                                "usage": dict(getattr(proc_res, "usage", {}) or {}),
                             }
                         )
         except _DevServerStartError as dev_exc:
@@ -1338,6 +1372,7 @@ class DispatcherEngine:
             verify_exit_code, verify_output = self._run_verify_cmd(
                 verify_cmd, Path(primary_exec_dir), extra_env
             )
+        verify_error_kind = _classify_verify_error(verify_exit_code, verify_output)
 
         rolled_back = False
         rollback_errors: list[str] = []
@@ -1364,6 +1399,15 @@ class DispatcherEngine:
             rb_msg = "Auto-rollback failed: " + "; ".join(rollback_errors)
             task_error = f"{task_error}\n{rb_msg}" if task_error else rb_msg
 
+        total_usage: dict[str, Any] = {}
+        if attempts:
+            for att in attempts:
+                att_usage = att.get("usage")
+                if isinstance(att_usage, dict) and att_usage:
+                    total_usage = merge_usage(total_usage, att_usage, accumulate=True)
+        else:
+            total_usage = dict(getattr(proc_res, "usage", {}) or {})
+
         result = TaskResult(
             task_id=task.id,
             status=status,
@@ -1380,10 +1424,11 @@ class DispatcherEngine:
             read_repo_violations=read_violations,
             verify_exit_code=verify_exit_code,
             verify_output=verify_output,
+            verify_error_kind=verify_error_kind,
             rate_limited=proc_res.rate_limited,
             fallback_from=fallback_from,
             error=task_error,
-            usage=dict(getattr(proc_res, "usage", {}) or {}),
+            usage=total_usage,
             attempts=attempts,
             touched_files=touched_files,
             read_only_violation=read_only_violation,
@@ -1410,6 +1455,61 @@ class DispatcherEngine:
 
         return result
 
+    def _mark_run_interrupted(
+        self,
+        run_id: str,
+        manifest: RunManifest,
+        route_by_id: dict[str, RouteDecision],
+        reason: str,
+    ) -> None:
+        """Mark unfinished tasks and the run manifest as failed and persist before lock release."""
+        active_statuses = {"queued", "running", "pending"}
+        now_ts = time.time()
+        for task in manifest.plan.tasks:
+            existing = manifest.results.get(task.id)
+            if existing is not None and existing.status not in active_statuses:
+                continue
+            route = route_by_id.get(task.id)
+            live = self.store.load_task_status(run_id, task.id) or {}
+            worker = str(live.get("worker") or (route.worker if route else "-"))
+            model = str(live.get("model") or (route.model if route else "-"))
+            started_at = live.get("started_at")
+            duration = 0.0
+            if started_at is not None and not isinstance(started_at, bool):
+                try:
+                    start_ts = float(started_at)
+                    if start_ts > 0:
+                        duration = round(max(0.0, now_ts - start_ts), 3)
+                except (TypeError, ValueError):
+                    pass
+            failed_res = TaskResult(
+                task_id=task.id,
+                status="failed",
+                worker=worker,
+                model=model,
+                duration_seconds=duration,
+                error=reason,
+            )
+            manifest.results[task.id] = failed_res
+            self.store.save_task_summary(run_id, failed_res)
+            if live or existing is not None:
+                self.store.save_task_status(
+                    run_id,
+                    task.id,
+                    {
+                        **live,
+                        "task_id": task.id,
+                        "status": "failed",
+                        "worker": worker,
+                        "model": model,
+                        "started_at": live.get("started_at", now_ts),
+                        "updated_at": now_ts,
+                        "error": reason,
+                    },
+                )
+        manifest.status = "failed"
+        self.store.save_manifest(manifest)
+
     async def run_plan_async(
         self,
         plan: PlanSpec,
@@ -1417,6 +1517,7 @@ class DispatcherEngine:
         overrides: dict[str, dict[str, Any]] | None = None,
         refresh_quota: bool = False,
         origin: str = "",
+        allow_concurrent: bool = False,
     ) -> RunManifest:
         """Execute a dispatch plan asynchronously respecting depends_on DAG and resource locks."""
         if (origin or "").strip():
@@ -1436,99 +1537,140 @@ class DispatcherEngine:
         }
 
         actual_run_id = run_id or make_run_id(plan.run_name)
-        manifest = self.store.init_run(
-            actual_run_id, plan, routes, status="running", origin=self.origin
-        )
+        workspace_lock: WorkspaceRunLock | None = None
+        if not allow_concurrent:
+            effective_plan = PlanSpec(
+                run_name=plan.run_name,
+                tasks=[task_by_id[t.id] for t in plan.tasks],
+            )
+            direct_repos = collect_direct_write_repos(effective_plan, routes, config)
+            if direct_repos:
+                workspace_lock = WorkspaceRunLock(
+                    direct_repos,
+                    run_id=actual_run_id,
+                    run_name=plan.run_name,
+                    origin=self.origin,
+                    home_override=self.home_override,
+                )
+                workspace_lock.acquire()
 
-        locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        manifest_lock = asyncio.Lock()
-
-        pending = set(task_by_id.keys())
+        manifest: RunManifest | None = None
         running: dict[str, asyncio.Task[TaskResult]] = {}
-        completed_ok: set[str] = set()
-        failed_ids: set[str] = set()
+        try:
+            manifest = self.store.init_run(
+                actual_run_id, plan, routes, status="running", origin=self.origin
+            )
+            self.store.save_runner_pid(actual_run_id, os.getpid())
 
-        while pending or running:
-            # Propagate skips transitively through dependency chains before checking ready tasks
-            while True:
-                blocked_now = [
+            locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+            manifest_lock = asyncio.Lock()
+
+            pending = set(task_by_id.keys())
+            completed_ok: set[str] = set()
+            failed_ids: set[str] = set()
+
+            while pending or running:
+                # Propagate skips transitively through dependency chains before checking ready tasks
+                while True:
+                    blocked_now = [
+                        tid
+                        for tid in sorted(pending)
+                        if any(d in failed_ids for d in task_by_id[tid].depends_on)
+                    ]
+                    if not blocked_now:
+                        break
+                    for tid in blocked_now:
+                        pending.remove(tid)
+                        failed_ids.add(tid)
+                        route = route_by_id[tid]
+                        skipped_res = TaskResult(
+                            task_id=tid,
+                            status="skipped",
+                            worker=route.worker,
+                            model=route.model,
+                            error="Skipped because an upstream dependency failed",
+                        )
+                        async with manifest_lock:
+                            manifest.results[tid] = skipped_res
+                            self.store.save_task_summary(actual_run_id, skipped_res)
+                            self.store.save_manifest(manifest)
+
+                ready_now = [
                     tid
                     for tid in sorted(pending)
-                    if any(d in failed_ids for d in task_by_id[tid].depends_on)
+                    if all(d in completed_ok for d in task_by_id[tid].depends_on)
                 ]
-                if not blocked_now:
-                    break
-                for tid in blocked_now:
+
+                for tid in ready_now:
                     pending.remove(tid)
-                    failed_ids.add(tid)
-                    route = route_by_id[tid]
-                    skipped_res = TaskResult(
-                        task_id=tid,
-                        status="skipped",
-                        worker=route.worker,
-                        model=route.model,
-                        error="Skipped because an upstream dependency failed",
+                    running[tid] = asyncio.create_task(
+                        self._execute_single_task(
+                            actual_run_id,
+                            task_by_id[tid],
+                            route_by_id[tid],
+                            manifest,
+                            config,
+                            locks,
+                            manifest_lock,
+                        )
                     )
-                    async with manifest_lock:
-                        manifest.results[tid] = skipped_res
-                        self.store.save_task_summary(actual_run_id, skipped_res)
-                        self.store.save_manifest(manifest)
 
-            ready_now = [
-                tid
-                for tid in sorted(pending)
-                if all(d in completed_ok for d in task_by_id[tid].depends_on)
-            ]
+                if not running:
+                    break
 
-            for tid in ready_now:
-                pending.remove(tid)
-                running[tid] = asyncio.create_task(
-                    self._execute_single_task(
-                        actual_run_id,
-                        task_by_id[tid],
-                        route_by_id[tid],
-                        manifest,
-                        config,
-                        locks,
-                        manifest_lock,
-                    )
-                )
-
-            if not running:
-                break
-
-            done, _ = await asyncio.wait(running.values(), return_when=asyncio.FIRST_COMPLETED)
-            for done_task in done:
-                finished_tid = next(k for k, v in running.items() if v is done_task)
-                del running[finished_tid]
-                try:
-                    res = done_task.result()
-                    if res.status == "completed":
-                        completed_ok.add(finished_tid)
-                    else:
+                done, _ = await asyncio.wait(running.values(), return_when=asyncio.FIRST_COMPLETED)
+                for done_task in done:
+                    finished_tid = next(k for k, v in running.items() if v is done_task)
+                    del running[finished_tid]
+                    try:
+                        res = done_task.result()
+                        if res.status == "completed":
+                            completed_ok.add(finished_tid)
+                        else:
+                            failed_ids.add(finished_tid)
+                    except Exception as exc:
                         failed_ids.add(finished_tid)
-                except Exception as exc:
-                    failed_ids.add(finished_tid)
-                    route = route_by_id[finished_tid]
-                    err_res = TaskResult(
-                        task_id=finished_tid,
-                        status="failed",
-                        worker=route.worker,
-                        model=route.model,
-                        error=str(exc),
-                    )
-                    async with manifest_lock:
-                        manifest.results[finished_tid] = err_res
-                        self.store.save_task_summary(actual_run_id, err_res)
-                        self.store.save_manifest(manifest)
+                        route = route_by_id[finished_tid]
+                        err_res = TaskResult(
+                            task_id=finished_tid,
+                            status="failed",
+                            worker=route.worker,
+                            model=route.model,
+                            error=str(exc),
+                        )
+                        async with manifest_lock:
+                            manifest.results[finished_tid] = err_res
+                            self.store.save_task_summary(actual_run_id, err_res)
+                            self.store.save_manifest(manifest)
 
-        still_open = any(
-            manifest.results.get(t.id) is None or manifest.results[t.id].status != "completed"
-            for t in plan.tasks
-        )
-        manifest.status = "completed_with_errors" if (failed_ids or still_open) else "completed"
-        self.store.save_manifest(manifest)
-        return manifest
+            still_open = any(
+                manifest.results.get(t.id) is None or manifest.results[t.id].status != "completed"
+                for t in plan.tasks
+            )
+            manifest.status = "completed_with_errors" if (failed_ids or still_open) else "completed"
+            self.store.save_manifest(manifest)
+            return manifest
+        except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+            for active_task in running.values():
+                if not active_task.done():
+                    active_task.cancel()
+            if running:
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(
+                        asyncio.gather(*running.values(), return_exceptions=True),
+                        timeout=2.0,
+                    )
+            if manifest is not None:
+                reason = (
+                    "Interrupted by KeyboardInterrupt"
+                    if isinstance(exc, KeyboardInterrupt)
+                    else "Run cancelled before completion"
+                )
+                self._mark_run_interrupted(actual_run_id, manifest, route_by_id, reason)
+            raise
+        finally:
+            if workspace_lock is not None:
+                workspace_lock.release()
 
     def run_plan(
         self,
@@ -1537,6 +1679,7 @@ class DispatcherEngine:
         overrides: dict[str, dict[str, Any]] | None = None,
         refresh_quota: bool = False,
         origin: str = "",
+        allow_concurrent: bool = False,
     ) -> RunManifest:
         """Synchronous wrapper around run_plan_async."""
         return asyncio.run(
@@ -1546,6 +1689,7 @@ class DispatcherEngine:
                 overrides=overrides,
                 refresh_quota=refresh_quota,
                 origin=origin,
+                allow_concurrent=allow_concurrent,
             )
         )
 
@@ -1555,6 +1699,7 @@ class DispatcherEngine:
         *,
         include_verify_failed: bool = True,
         refresh_quota: bool = False,
+        allow_concurrent: bool = False,
     ) -> RunManifest:
         """Re-run failed or interrupted tasks and downstream dependents in the same run directory."""
         manifest = self.store.load_manifest(run_id)
@@ -1577,101 +1722,145 @@ class DispatcherEngine:
         task_by_id = {t.id: apply_role_defaults(t, config)[0] for t in plan.tasks}
         rerun = _tasks_to_rerun(plan.tasks, manifest.results, include_verify_failed)
 
-        for tid in rerun:
-            manifest.results.pop(tid, None)
-            self.store.clear_task_runtime_state(run_id, tid)
+        workspace_lock: WorkspaceRunLock | None = None
+        if not allow_concurrent and rerun:
+            effective_plan = PlanSpec(
+                run_name=plan.run_name,
+                tasks=[task_by_id[t.id] for t in plan.tasks],
+            )
+            direct_repos = collect_direct_write_repos(
+                effective_plan,
+                manifest.routes,
+                config,
+                task_ids=rerun,
+            )
+            if direct_repos:
+                workspace_lock = WorkspaceRunLock(
+                    direct_repos,
+                    run_id=run_id,
+                    run_name=manifest.run_name,
+                    origin=self.origin,
+                    home_override=self.home_override,
+                )
+                workspace_lock.acquire()
 
-        manifest.status = "running"
-        self.store.save_manifest(manifest)
-
-        locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        manifest_lock = asyncio.Lock()
-        pending = set(rerun)
         running: dict[str, asyncio.Task[TaskResult]] = {}
-        completed_ok: set[str] = {tid for tid in task_by_id if tid not in rerun}
-        failed_ids: set[str] = set()
+        try:
+            for tid in rerun:
+                manifest.results.pop(tid, None)
+                self.store.clear_task_runtime_state(run_id, tid)
 
-        while pending or running:
-            while True:
-                blocked_now = [
+            manifest.status = "running"
+            self.store.save_manifest(manifest)
+            self.store.save_runner_pid(run_id, os.getpid())
+
+            locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+            manifest_lock = asyncio.Lock()
+            pending = set(rerun)
+            completed_ok: set[str] = {tid for tid in task_by_id if tid not in rerun}
+            failed_ids: set[str] = set()
+
+            while pending or running:
+                while True:
+                    blocked_now = [
+                        tid
+                        for tid in sorted(pending)
+                        if any(d in failed_ids for d in task_by_id[tid].depends_on)
+                    ]
+                    if not blocked_now:
+                        break
+                    for tid in blocked_now:
+                        pending.remove(tid)
+                        failed_ids.add(tid)
+                        route = route_by_id[tid]
+                        skipped_res = TaskResult(
+                            task_id=tid,
+                            status="skipped",
+                            worker=route.worker,
+                            model=route.model,
+                            error="Skipped because an upstream dependency failed",
+                        )
+                        async with manifest_lock:
+                            manifest.results[tid] = skipped_res
+                            self.store.save_task_summary(run_id, skipped_res)
+                            self.store.save_manifest(manifest)
+
+                ready_now = [
                     tid
                     for tid in sorted(pending)
-                    if any(d in failed_ids for d in task_by_id[tid].depends_on)
+                    if all(d in completed_ok for d in task_by_id[tid].depends_on)
                 ]
-                if not blocked_now:
-                    break
-                for tid in blocked_now:
+
+                for tid in ready_now:
                     pending.remove(tid)
-                    failed_ids.add(tid)
-                    route = route_by_id[tid]
-                    skipped_res = TaskResult(
-                        task_id=tid,
-                        status="skipped",
-                        worker=route.worker,
-                        model=route.model,
-                        error="Skipped because an upstream dependency failed",
+                    running[tid] = asyncio.create_task(
+                        self._execute_single_task(
+                            run_id,
+                            task_by_id[tid],
+                            route_by_id[tid],
+                            manifest,
+                            config,
+                            locks,
+                            manifest_lock,
+                        )
                     )
-                    async with manifest_lock:
-                        manifest.results[tid] = skipped_res
-                        self.store.save_task_summary(run_id, skipped_res)
-                        self.store.save_manifest(manifest)
 
-            ready_now = [
-                tid
-                for tid in sorted(pending)
-                if all(d in completed_ok for d in task_by_id[tid].depends_on)
-            ]
+                if not running:
+                    break
 
-            for tid in ready_now:
-                pending.remove(tid)
-                running[tid] = asyncio.create_task(
-                    self._execute_single_task(
-                        run_id,
-                        task_by_id[tid],
-                        route_by_id[tid],
-                        manifest,
-                        config,
-                        locks,
-                        manifest_lock,
-                    )
-                )
-
-            if not running:
-                break
-
-            done, _ = await asyncio.wait(running.values(), return_when=asyncio.FIRST_COMPLETED)
-            for done_task in done:
-                finished_tid = next(k for k, v in running.items() if v is done_task)
-                del running[finished_tid]
-                try:
-                    res = done_task.result()
-                    if res.status == "completed":
-                        completed_ok.add(finished_tid)
-                    else:
+                done, _ = await asyncio.wait(running.values(), return_when=asyncio.FIRST_COMPLETED)
+                for done_task in done:
+                    finished_tid = next(k for k, v in running.items() if v is done_task)
+                    del running[finished_tid]
+                    try:
+                        res = done_task.result()
+                        if res.status == "completed":
+                            completed_ok.add(finished_tid)
+                        else:
+                            failed_ids.add(finished_tid)
+                    except Exception as exc:
                         failed_ids.add(finished_tid)
-                except Exception as exc:
-                    failed_ids.add(finished_tid)
-                    route = route_by_id[finished_tid]
-                    err_res = TaskResult(
-                        task_id=finished_tid,
-                        status="failed",
-                        worker=route.worker,
-                        model=route.model,
-                        error=str(exc),
-                    )
-                    async with manifest_lock:
-                        manifest.results[finished_tid] = err_res
-                        self.store.save_task_summary(run_id, err_res)
-                        self.store.save_manifest(manifest)
+                        route = route_by_id[finished_tid]
+                        err_res = TaskResult(
+                            task_id=finished_tid,
+                            status="failed",
+                            worker=route.worker,
+                            model=route.model,
+                            error=str(exc),
+                        )
+                        async with manifest_lock:
+                            manifest.results[finished_tid] = err_res
+                            self.store.save_task_summary(run_id, err_res)
+                            self.store.save_manifest(manifest)
 
-        still_open = any(
-            manifest.results.get(t.id) is None or manifest.results[t.id].status != "completed"
-            for t in plan.tasks
-        )
-        manifest.status = "completed_with_errors" if (failed_ids or still_open) else "completed"
-        self.store.save_manifest(manifest)
-        _stamp_manifest_finished_at(self.store, manifest)
-        return manifest
+            still_open = any(
+                manifest.results.get(t.id) is None or manifest.results[t.id].status != "completed"
+                for t in plan.tasks
+            )
+            manifest.status = "completed_with_errors" if (failed_ids or still_open) else "completed"
+            self.store.save_manifest(manifest)
+            _stamp_manifest_finished_at(self.store, manifest)
+            return manifest
+        except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+            for active_task in running.values():
+                if not active_task.done():
+                    active_task.cancel()
+            if running:
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(
+                        asyncio.gather(*running.values(), return_exceptions=True),
+                        timeout=2.0,
+                    )
+            reason = (
+                "Interrupted by KeyboardInterrupt"
+                if isinstance(exc, KeyboardInterrupt)
+                else "Run cancelled before completion"
+            )
+            self._mark_run_interrupted(run_id, manifest, route_by_id, reason)
+            raise
+        finally:
+            if workspace_lock is not None:
+                workspace_lock.release()
 
     def resume_run(
         self,
@@ -1679,6 +1868,7 @@ class DispatcherEngine:
         *,
         include_verify_failed: bool = True,
         refresh_quota: bool = False,
+        allow_concurrent: bool = False,
     ) -> RunManifest:
         """Synchronous wrapper around resume_run_async."""
         return asyncio.run(
@@ -1686,6 +1876,7 @@ class DispatcherEngine:
                 run_id,
                 include_verify_failed=include_verify_failed,
                 refresh_quota=refresh_quota,
+                allow_concurrent=allow_concurrent,
             )
         )
 
@@ -1723,6 +1914,8 @@ class DispatcherEngine:
                 checkpoints=dict(prev_res.checkpoints),
                 rolled_back=prev_res.rolled_back,
                 error=err_msg,
+                usage=dict(prev_res.usage or {}),
+                attempts=list(prev_res.attempts or []),
             )
             manifest.results[task_id] = blocked
             manifest.status = "completed_with_errors"
@@ -1943,6 +2136,7 @@ class DispatcherEngine:
             verify_exit_code, verify_output = self._run_verify_cmd(
                 verify_cmd, Path(primary_exec_dir), extra_env
             )
+        verify_error_kind = _classify_verify_error(verify_exit_code, verify_output)
 
         rolled_back = False
         rollback_errors: list[str] = []
@@ -1969,6 +2163,22 @@ class DispatcherEngine:
             rb_msg = "Auto-rollback failed: " + "; ".join(rollback_errors)
             task_error = f"{task_error}\n{rb_msg}" if task_error else rb_msg
 
+        resume_usage = dict(getattr(proc_res, "usage", {}) or {})
+        combined_attempts = list(prev_res.attempts or [])
+        combined_attempts.append(
+            {
+                "worker": target_worker,
+                "model": target_model,
+                "duration_seconds": proc_res.duration_seconds,
+                "ok": not proc_res.is_error,
+                "stalled": proc_res.stalled,
+                "error": proc_res.error_message,
+                "resumed": True,
+                "usage": resume_usage,
+            }
+        )
+        combined_usage = merge_usage(prev_res.usage, resume_usage, accumulate=True)
+
         updated = TaskResult(
             task_id=task_id,
             status=status,
@@ -1985,9 +2195,12 @@ class DispatcherEngine:
             read_repo_violations=prev_res.read_repo_violations,
             verify_exit_code=verify_exit_code,
             verify_output=verify_output,
+            verify_error_kind=verify_error_kind,
             rate_limited=proc_res.rate_limited,
             fallback_from=prev_res.fallback_from,
             error=task_error,
+            usage=combined_usage,
+            attempts=combined_attempts,
             touched_files=touched_files,
             read_only_violation=read_only_violation,
             checkpoints=dict(prev_res.checkpoints),
@@ -2036,6 +2249,144 @@ class DispatcherEngine:
                 model=model,
             )
         )
+
+    def reverify_task(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        cmd: str | None = None,
+        update_plan: bool = False,
+    ) -> TaskResult:
+        """Re-run only the local verify command for an existing task without invoking any worker."""
+        config = load_config(self.home_override, origin=self.origin)
+        manifest = self.store.load_manifest(run_id)
+        plan_path = self.store.run_dir(run_id) / "plan.json"
+        if plan_path.is_file():
+            manifest.plan = PlanSpec.from_dict(json.loads(plan_path.read_text(encoding="utf-8")))
+
+        orig_task = next((t for t in manifest.plan.tasks if t.id == task_id), None)
+        prev_res = manifest.results.get(task_id)
+        if orig_task is None or prev_res is None:
+            raise KeyError(f"Task '{task_id}' not found in run '{run_id}'")
+
+        task, _ = apply_role_defaults(orig_task, config)
+        ws_info = resolve_target(task.workspace, config)
+        write_repo_objs, _read_repo_objs = _resolve_task_repos(ws_info, task)
+
+        if write_repo_objs:
+            primary_repo = write_repo_objs[0]
+            wt_dir = prev_res.worktrees.get(primary_repo.name)
+            if wt_dir and Path(wt_dir).is_dir():
+                primary_exec_dir = wt_dir
+            else:
+                primary_exec_dir = primary_repo.path
+        elif ws_info.repos:
+            primary_repo = ws_info.repos[0]
+            wt_dir = prev_res.worktrees.get(primary_repo.name)
+            if wt_dir and Path(wt_dir).is_dir():
+                primary_exec_dir = wt_dir
+            else:
+                primary_exec_dir = primary_repo.path
+        elif ws_info.workspace_file:
+            primary_exec_dir = str(Path(ws_info.workspace_file).parent)
+        else:
+            primary_exec_dir = task.workspace
+
+        resolved_cmd, verify_strict = _resolve_verify(
+            task,
+            write_repo_objs,
+            primary_exec_dir,
+            home_override=self.home_override,
+            trust_repo_hooks=self.trust_repo_hooks,
+        )
+        explicit_cmd = cmd.strip() if isinstance(cmd, str) and cmd.strip() else None
+        if explicit_cmd:
+            effective_cmd = adapt_npx_command(explicit_cmd, primary_exec_dir)
+        else:
+            effective_cmd = resolved_cmd
+        if not effective_cmd:
+            raise ValueError(f"No verify command configured for task '{task_id}' in run '{run_id}'")
+
+        if explicit_cmd and update_plan:
+            orig_task.verify_cmd = explicit_cmd
+            atomic_write_json(plan_path, manifest.plan.to_dict())
+
+        started_at = time.time()
+        verify_exit_code, verify_output = self._run_verify_cmd(
+            effective_cmd, Path(primary_exec_dir), {}
+        )
+        verify_error_kind = _classify_verify_error(verify_exit_code, verify_output)
+
+        strict_effective = bool(verify_strict or task.rollback_on_verify_fail)
+        worker_succeeded = (
+            prev_res.exit_code in (0, None)
+            and prev_res.status in ("verify_failed", "completed")
+        )
+        if worker_succeeded:
+            if verify_exit_code == 0:
+                new_status = "completed"
+            elif strict_effective:
+                new_status = "verify_failed"
+            else:
+                new_status = prev_res.status
+        else:
+            new_status = prev_res.status
+
+        updated = TaskResult(
+            task_id=prev_res.task_id,
+            status=new_status,
+            worker=prev_res.worker,
+            model=prev_res.model,
+            session_id=prev_res.session_id,
+            exit_code=prev_res.exit_code,
+            duration_seconds=prev_res.duration_seconds,
+            response_summary=prev_res.response_summary,
+            worktrees=dict(prev_res.worktrees),
+            base_heads=dict(prev_res.base_heads),
+            changed_files={k: list(v) for k, v in prev_res.changed_files.items()},
+            out_of_bounds_files={k: list(v) for k, v in prev_res.out_of_bounds_files.items()},
+            read_repo_violations={k: list(v) for k, v in prev_res.read_repo_violations.items()},
+            verify_exit_code=verify_exit_code,
+            verify_output=verify_output,
+            verify_error_kind=verify_error_kind,
+            rate_limited=prev_res.rate_limited,
+            fallback_from=prev_res.fallback_from,
+            error=prev_res.error,
+            usage=dict(prev_res.usage),
+            attempts=list(prev_res.attempts),
+            touched_files=list(prev_res.touched_files),
+            read_only_violation=prev_res.read_only_violation,
+            checkpoints=dict(prev_res.checkpoints),
+            rolled_back=prev_res.rolled_back,
+        )
+
+        manifest.results[task_id] = updated
+        all_plan_ok = all(
+            (res := manifest.results.get(t.id)) is not None and res.status == "completed"
+            for t in manifest.plan.tasks
+        )
+        all_results_ok = all(r.status == "completed" for r in manifest.results.values())
+        manifest.status = "completed" if (all_plan_ok and all_results_ok) else "completed_with_errors"
+
+        self.store.save_task_summary(run_id, updated)
+        prev_status_payload = self.store.load_task_status(run_id, task_id) or {}
+        now_ts = time.time()
+        self.store.save_task_status(
+            run_id,
+            task_id,
+            {
+                **prev_status_payload,
+                "task_id": task_id,
+                "status": new_status,
+                "worker": updated.worker,
+                "model": updated.model,
+                "started_at": prev_status_payload.get("started_at", started_at),
+                "updated_at": now_ts,
+            },
+        )
+        self.store.save_manifest(manifest)
+        return updated
 
     @staticmethod
     def _collect_diagnostics(tdir: Path, tail_lines: int = 15) -> dict[str, Any]:

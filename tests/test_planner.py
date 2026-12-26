@@ -1246,6 +1246,33 @@ class TestPlannerOptionalQaAndValidation(unittest.TestCase):
             self.assertIn("duplicates or overlaps", en_warns["overlapping_owned_paths"])
             self.assertIn("重复或重叠", zh_warns["overlapping_owned_paths"])
 
+    def test_validate_serial_exec_plan_blocks_preflight_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "sample-app"
+            _init_git_repo(repo)
+
+            plan_data = {
+                "run_name": "exec-missing-venv",
+                "tasks": [
+                    {
+                        "id": "t1",
+                        "role": "builder",
+                        "workspace": str(repo),
+                        "isolation": "direct",
+                        "depends_on": [],
+                        "owned_paths": [],
+                        "verify_cmd": ".venv/bin/python -m pytest tests/test_app.py",
+                        "prompt": "implement feature",
+                    }
+                ],
+            }
+            res = validate_serial_exec_plan(plan_data)
+            self.assertFalse(res["ok"])
+            self.assertIn("missing_verify_path_executable", {e["code"] for e in res["errors"]})
+            self.assertNotIn("missing_verify_path_executable", {w["code"] for w in res["warnings"]})
+            self.assertIn("missing_owned_paths", {w["code"] for w in res["warnings"]})
+
 
 if __name__ == "__main__":
     unittest.main()

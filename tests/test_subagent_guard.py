@@ -186,7 +186,7 @@ class TestCliSubagentRecursionGuard(unittest.TestCase):
         self.assertEqual(SUBAGENT_BLOCK_EXIT_CODE, 5)
         self.assertEqual(
             _RECURSION_BLOCKED_COMMANDS,
-            frozenset({"run", "cast", "scout", "plan", "resume", "resume-run"}),
+            frozenset({"run", "cast", "scout", "plan", "resume", "resume-run", "verify"}),
         )
 
     def test_blocks_dispatch_commands_for_subagent_and_worker_env(self) -> None:
@@ -196,6 +196,7 @@ class TestCliSubagentRecursionGuard(unittest.TestCase):
             (["plan", "ws", "do something"], "plan"),
             (["resume", "run-1", "task-1", "--prompt", "retry"], "resume"),
             (["resume-run", "run-1"], "resume-run"),
+            (["verify", "run-1", "task-1"], "verify"),
         ]
         env_cases = [
             {"CASTRUN_SUBAGENT": "1", "CASTRUN_WORKER_TASK_ID": "t-sub-42"},

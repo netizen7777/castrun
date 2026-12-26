@@ -10,7 +10,15 @@ import {formatRollbackBanner, handoffButtonLabel, parseRollbackRunResult, type H
 import {parseVsCodeHostCommand} from './bridge-vscode.ts';
 import {createAdminHttpBridge} from './bridge-mcp.ts';
 import {DEFAULT_MONITOR_CONFIG, deepMergeMonitorConfig, normalizeMonitorConfig} from './monitor-config.ts';
-import {svgIcon} from './helpers.ts';
+import {
+  buildTaskMetaDescriptors,
+  formatCostUsd,
+  formatTokenCount,
+  formatUsageCompactLabel,
+  hasTaskTokenUsage,
+  renderTaskChipHtml,
+  svgIcon,
+} from './helpers.ts';
 import {initUiI18n, setUiLocale} from './i18n/index.ts';
 import {renderLogHtml} from './logs.ts';
 import {parseHTML} from 'linkedom';
@@ -1646,6 +1654,484 @@ describe('submodules i18n (en/zh-CN)', () => {
       assert.match(zhHtml, /正在渲染图表…/);
     } finally {
       setUiLocale('zh-CN', null);
+    }
+  });
+});
+
+describe('task & run token usage UI', () => {
+  let cachedUsageAppPromise: Promise<{
+    mountMonitorApp: (hostBridge: MonitorHostBridge) => Promise<void>;
+    initUiI18n: (locale?: 'zh-CN' | 'en') => 'zh-CN' | 'en';
+    setUiLocale: (locale: 'zh-CN' | 'en', doc?: Document | null) => 'zh-CN' | 'en';
+  }> | null = null;
+
+  function loadUsageAppExports() {
+    if (!cachedUsageAppPromise) {
+      const srcDir = path.dirname(fileURLToPath(import.meta.url));
+      cachedUsageAppPromise = esbuild
+        .build({
+          stdin: {
+            contents: `
+              export {mountMonitorApp} from './app.ts';
+              export {initUiI18n, setUiLocale} from './i18n/index.ts';
+            `,
+            resolveDir: srcDir,
+            loader: 'ts',
+          },
+          bundle: true,
+          write: false,
+          format: 'esm',
+          loader: {'.png': 'text'},
+          treeShaking: true,
+          logLevel: 'silent',
+        })
+        .then((built) => {
+          const code = built.outputFiles[0].text;
+          const url = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`;
+          return import(url);
+        });
+    }
+    return cachedUsageAppPromise;
+  }
+
+  it('formats token counts, USD costs, compact labels, meta pills, and task chips cleanly', () => {
+    assert.equal(formatTokenCount(0), '0');
+    assert.equal(formatTokenCount(950), '950');
+    assert.equal(formatTokenCount(12400), '12.4k');
+    assert.equal(formatTokenCount(124500), '124.5k');
+    assert.equal(formatTokenCount(1_350_000), '1.35M');
+    assert.equal(formatTokenCount(null), '');
+    assert.equal(formatTokenCount(Number.NaN), '');
+
+    assert.equal(formatCostUsd(0), '$0.00');
+    assert.equal(formatCostUsd(0.18), '$0.18');
+    assert.equal(formatCostUsd(0.0042), '$0.0042');
+    assert.equal(formatCostUsd(null), '');
+    assert.equal(formatCostUsd(-1), '');
+
+    assert.equal(hasTaskTokenUsage(null), false);
+    assert.equal(hasTaskTokenUsage({}), false);
+    assert.equal(hasTaskTokenUsage({acp_unavailable: true}), false);
+    assert.equal(hasTaskTokenUsage({input_tokens: true as unknown as number}), false);
+    assert.equal(hasTaskTokenUsage({input_tokens: 1000, output_tokens: 200}), true);
+
+    assert.equal(
+      formatUsageCompactLabel({total_tokens: 124500, total_cost_usd: 0.18}),
+      '124.5k tok · $0.18',
+    );
+    assert.equal(
+      formatUsageCompactLabel({input_tokens: 10000, output_tokens: 2400}),
+      '12.4k tok',
+    );
+    assert.equal(formatUsageCompactLabel({acp_unavailable: true}), '');
+
+    setUiLocale('zh-CN', null);
+    const withUsageDesc = buildTaskMetaDescriptors({
+      worker: 'claude',
+      usage: {total_tokens: 124500, total_cost_usd: 0.18},
+    });
+    assert.deepEqual(
+      withUsageDesc.map((d) => ({key: d.key, tone: d.tone, defaultOpen: d.defaultOpen, label: d.label})),
+      [{key: 'usage', tone: 'info', defaultOpen: false, label: '124.5k tok · $0.18'}],
+    );
+
+    const unavailableDesc = buildTaskMetaDescriptors({
+      worker: 'codebuddy',
+      usage: {acp_unavailable: true},
+    });
+    assert.deepEqual(
+      unavailableDesc.map((d) => ({key: d.key, tone: d.tone, defaultOpen: d.defaultOpen, label: d.label})),
+      [{key: 'usage', tone: 'muted', defaultOpen: false, label: '用量 N/A'}],
+    );
+
+    setUiLocale('en', null);
+    try {
+      const enUnavailableDesc = buildTaskMetaDescriptors({
+        worker: 'codebuddy',
+        usage: {acp_unavailable: true},
+      });
+      assert.equal(enUnavailableDesc[0]?.label, 'Usage N/A');
+    } finally {
+      setUiLocale('zh-CN', null);
+    }
+
+    const chipWithUsage = renderTaskChipHtml(
+      {
+        task_id: 't-usage',
+        worker: 'claude',
+        model: 'sonnet',
+        elapsed_seconds: 15,
+        usage: {total_tokens: 124000, total_cost_usd: 0.18},
+      },
+      {active: true, statusHtml: '<span class="status-inline">completed</span>'},
+    );
+    assert.match(chipWithUsage, /<span class="task-chip-usage">124k<\/span>/);
+    assert.match(chipWithUsage, /title="t-usage \(claude · sonnet · 124k tok · \$0\.18 · 15s\)"/);
+
+    const chipWithoutUsage = renderTaskChipHtml(
+      {
+        task_id: 't-empty',
+        worker: 'codebuddy',
+        model: 'glm',
+        elapsed_seconds: 9,
+        usage: {acp_unavailable: true},
+      },
+      {active: false, statusHtml: '<span class="status-inline">completed</span>'},
+    );
+    assert.doesNotMatch(chipWithoutUsage, /task-chip-usage/);
+  });
+
+  it('renders task usage detail card, acp_unavailable state, multi-round attempts, and run header summary popover', async () => {
+    const exports = await loadUsageAppExports();
+    const dom = parseHTML('<!doctype html><html lang="zh-CN"><body><div id="root"></div></body></html>');
+    const win = dom.window as unknown as Record<string, unknown>;
+    win.matchMedia = () => ({
+      matches: true,
+      media: '',
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    win.requestAnimationFrame = () => 0;
+    win.cancelAnimationFrame = () => {};
+    win.setTimeout = setTimeout;
+    win.clearTimeout = clearTimeout;
+    win.innerHeight = 900;
+    win.innerWidth = 1280;
+    win.location = {protocol: 'https:', hostname: 'localhost', search: ''};
+
+    const origCreateElement = dom.document.createElement.bind(dom.document);
+    dom.document.createElement = ((tag: string, ...rest: unknown[]) => {
+      const el = (origCreateElement as (t: string, ...r: unknown[]) => HTMLElement)(tag, ...rest);
+      if (tag.toLowerCase() === 'canvas') {
+        (el as unknown as {getContext?: () => null}).getContext = () => null;
+      }
+      return el;
+    }) as typeof dom.document.createElement;
+
+    const savedGlobals = {
+      window: (globalThis as Record<string, unknown>).window,
+      document: (globalThis as Record<string, unknown>).document,
+      requestAnimationFrame: (globalThis as Record<string, unknown>).requestAnimationFrame,
+      cancelAnimationFrame: (globalThis as Record<string, unknown>).cancelAnimationFrame,
+      MutationObserver: (globalThis as Record<string, unknown>).MutationObserver,
+      ResizeObserver: (globalThis as Record<string, unknown>).ResizeObserver,
+    };
+
+    (globalThis as Record<string, unknown>).window = win;
+    (globalThis as Record<string, unknown>).document = dom.document;
+    (globalThis as Record<string, unknown>).requestAnimationFrame = () => 0;
+    (globalThis as Record<string, unknown>).cancelAnimationFrame = () => {};
+    (globalThis as Record<string, unknown>).MutationObserver = undefined;
+    (globalThis as Record<string, unknown>).ResizeObserver = undefined;
+
+    try {
+      exports.initUiI18n('zh-CN');
+      const cfg = normalizeMonitorConfig(
+        deepMergeMonitorConfig(DEFAULT_MONITOR_CONFIG, {
+          appearance: {language: 'zh-CN'},
+          view: {auto_refresh: false, default_tab: 'timeline'},
+          office: {open: false, show_external: false, fps_mode: 'static'},
+        }),
+      );
+
+      const runUsageSummary = {
+        has_usage: true,
+        tasks_total: 4,
+        tasks_with_usage: 3,
+        tasks_unavailable: 1,
+        totals: {
+          input_tokens: 180000,
+          cache_read_input_tokens: 90000,
+          cache_creation_input_tokens: 12000,
+          output_tokens: 24400,
+          thinking_tokens: 6000,
+          reasoning_tokens: 0,
+          total_tokens: 312400,
+          total_cost_usd: 0.45,
+          num_turns: 11,
+        },
+        by_worker: [
+          {
+            worker: 'claude',
+            model: 'sonnet',
+            tasks: 2,
+            input_tokens: 120000,
+            cache_read_input_tokens: 80000,
+            cache_creation_input_tokens: 12000,
+            output_tokens: 16000,
+            thinking_tokens: 6000,
+            reasoning_tokens: 0,
+            total_tokens: 234000,
+            total_cost_usd: 0.35,
+          },
+          {
+            worker: 'codex',
+            model: 'gpt-5',
+            tasks: 1,
+            input_tokens: 60000,
+            cache_read_input_tokens: 10000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 8400,
+            thinking_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 78400,
+            total_cost_usd: 0.1,
+          },
+          {
+            worker: 'codebuddy',
+            model: 'glm-4.7',
+            tasks: 1,
+            input_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            output_tokens: 0,
+            thinking_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 0,
+            total_cost_usd: 0,
+          },
+        ],
+      };
+
+      const mockRun = {
+        run_id: 'run-usage-1',
+        run_name: 'Usage Telemetry Run',
+        status: 'completed',
+        created_at: '2026-12-26T00:00:00Z',
+        updated_at: '2026-12-26T00:05:00Z',
+        runner_alive: false,
+        task_count: 2,
+        completed_count: 2,
+        failed_count: 0,
+        workers: ['claude', 'codebuddy'],
+        project_key: 'demo-proj',
+        project_label: 'Demo Project',
+        project_path: '/tmp/demo-proj',
+        usage_summary: {
+          has_usage: true,
+          tasks_with_usage: 3,
+          tasks_total: 4,
+          totals: runUsageSummary.totals,
+        },
+      };
+
+      const mockDetail = {
+        run_id: 'run-usage-1',
+        run_name: 'Usage Telemetry Run',
+        status: 'completed',
+        runner_pid: null,
+        runner_alive: false,
+        project_key: 'demo-proj',
+        project_label: 'Demo Project',
+        project_path: '/tmp/demo-proj',
+        usage_summary: runUsageSummary,
+        tasks: [
+          {
+            task_id: 't-rich-usage',
+            status: 'completed',
+            worker: 'claude',
+            model: 'sonnet',
+            track: 'code',
+            isolation: 'worktree',
+            elapsed_seconds: 34.5,
+            session_id: 'sess-1',
+            fallback_from: null,
+            changed_files: {},
+            out_of_bounds_files: {},
+            read_repo_violations: {},
+            verify_cmd: null,
+            verify_exit_code: null,
+            verify_output: '',
+            attempts: [
+              {
+                worker: 'claude',
+                model: 'sonnet',
+                duration_seconds: 12.2,
+                ok: false,
+                retry_reason: 'transient_network',
+                usage: {input_tokens: 20000, output_tokens: 2500, total_tokens: 22500, total_cost_usd: 0.04},
+              },
+              {
+                worker: 'claude',
+                model: 'sonnet',
+                duration_seconds: 22.3,
+                ok: true,
+                resumed: true,
+                usage: {input_tokens: 80000, output_tokens: 22000, total_tokens: 102000, total_cost_usd: 0.14},
+              },
+            ],
+            usage: {
+              input_tokens: 100000,
+              cache_read_input_tokens: 45000,
+              cache_creation_input_tokens: 6000,
+              output_tokens: 24500,
+              thinking_tokens: 3200,
+              reasoning_tokens: 800,
+              total_tokens: 124500,
+              total_cost_usd: 0.18,
+              num_turns: 6,
+              usage_source: 'codebuddy_session_jsonl',
+            },
+            error: null,
+            response_summary: 'Done',
+            repo_roots: {repo: '/tmp/demo-proj'},
+            has_diff: false,
+            timeline: [],
+          },
+          {
+            task_id: 't-acp-na',
+            status: 'completed',
+            worker: 'codebuddy',
+            model: 'glm-4.7',
+            track: 'code',
+            isolation: 'worktree',
+            elapsed_seconds: 18,
+            session_id: 'sess-2',
+            fallback_from: null,
+            changed_files: {},
+            out_of_bounds_files: {},
+            read_repo_violations: {},
+            verify_cmd: null,
+            verify_exit_code: null,
+            verify_output: '',
+            attempts: [],
+            usage: {acp_unavailable: true},
+            error: null,
+            response_summary: 'Done without usage',
+            repo_roots: {repo: '/tmp/demo-proj'},
+            has_diff: false,
+            timeline: [],
+          },
+        ],
+      };
+
+      const mockBridge: MonitorHostBridge = {
+        hostKind: 'ide',
+        getHandoffMode: () => 'copy',
+        async connect() {},
+        async getMonitorConfig() {
+          return cfg;
+        },
+        async callTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === 'app_list_runs') {
+            return {runs: [mockRun]} as T;
+          }
+          if (name === 'app_get_run_detail' && args.run_id === 'run-usage-1') {
+            return mockDetail as T;
+          }
+          return {} as T;
+        },
+        async openFile() {
+          return {ok: true};
+        },
+        async performHandoff() {
+          return {ok: true};
+        },
+      };
+
+      await exports.mountMonitorApp(mockBridge);
+
+      // 1. Run header token summary badge & worker:model breakdown popover
+      const metaGroup = dom.document.querySelector('.run-header-meta-group');
+      assert.ok(metaGroup, 'run-header-meta-group should exist');
+      const runBadgeBtn = metaGroup.querySelector<HTMLButtonElement>('[data-toggle-run-usage]');
+      assert.ok(runBadgeBtn, 'run-usage-badge button should render in run-header-meta-group');
+      assert.equal(runBadgeBtn.getAttribute('aria-expanded'), 'false');
+      assert.match(runBadgeBtn.textContent || '', /312\.4k tok · \$0\.45 · 3\/4/);
+
+      runBadgeBtn.click();
+      const wrapAfterOpen = dom.document.querySelector('.run-usage-wrap');
+      assert.ok(wrapAfterOpen, 'run-usage-wrap should exist');
+      assert.equal(wrapAfterOpen.classList.contains('is-open'), true, 'clicking run usage badge should open popover');
+      const popover = wrapAfterOpen.querySelector('.run-usage-popover');
+      assert.ok(popover, 'run-usage-popover should exist');
+      const popoverText = popover.textContent || '';
+      assert.match(popoverText, /覆盖 3\/4 任务/);
+      assert.match(popoverText, /1 项不可用/);
+      assert.match(popoverText, /claude:sonnet/);
+      assert.match(popoverText, /234k tok · \$0\.35/);
+      assert.match(popoverText, /codex:gpt-5/);
+      assert.match(popoverText, /78\.4k tok · \$0\.10/);
+      assert.match(popoverText, /codebuddy:glm-4\.7/);
+      assert.match(popoverText, /用量 N\/A/);
+
+      // 2. Task chips: compact token shown for t-rich-usage, omitted for t-acp-na
+      const chipRich = dom.document.querySelector('[data-task-id="t-rich-usage"]');
+      const chipNa = dom.document.querySelector('[data-task-id="t-acp-na"]');
+      assert.ok(chipRich, 't-rich-usage chip should exist');
+      assert.ok(chipRich.querySelector('.task-chip-usage'));
+      assert.equal(chipRich.querySelector('.task-chip-usage')?.textContent, '124.5k');
+      assert.equal(chipNa?.querySelector('.task-chip-usage'), null);
+
+      // 3. Task 1 usage pill collapsed by default, expands into full detail + attempts table
+      const usagePill1 = dom.document.querySelector<HTMLButtonElement>('[data-task-meta-key="usage"]');
+      assert.ok(usagePill1, 'usage pill should render for task with usage');
+      assert.equal(usagePill1.getAttribute('aria-expanded'), 'false');
+      assert.match(usagePill1.textContent || '', /124\.5k tok · \$0\.18/);
+      assert.equal(dom.document.querySelector('[data-task-meta-card="usage"]'), null);
+
+      usagePill1.click();
+      const usageCard1 = dom.document.querySelector('[data-task-meta-card="usage"]');
+      assert.ok(usageCard1, 'clicking usage pill should expand usage detail card');
+      assert.equal(usageCard1.getAttribute('data-usage-state'), 'available');
+      for (const metricKey of [
+        'input',
+        'cache_read',
+        'cache_write',
+        'output',
+        'thinking',
+        'reasoning',
+        'total',
+        'cost',
+        'turns',
+        'source',
+      ]) {
+        assert.ok(
+          usageCard1.querySelector(`[data-usage-metric="${metricKey}"]`),
+          `usage card should render metric ${metricKey}`,
+        );
+      }
+      const card1Text = usageCard1.textContent || '';
+      assert.match(card1Text, /100k/);
+      assert.match(card1Text, /45k/);
+      assert.match(card1Text, /6k/);
+      assert.match(card1Text, /24\.5k/);
+      assert.match(card1Text, /3\.2k/);
+      assert.match(card1Text, /800/);
+      assert.match(card1Text, /124\.5k/);
+      assert.match(card1Text, /\$0\.18/);
+      assert.match(card1Text, /codebuddy_session_jsonl/);
+
+      const attemptRows = usageCard1.querySelectorAll('.usage-attempts-table tbody tr');
+      assert.equal(attemptRows.length, 2, 'multi-round attempts table should render 2 rows');
+      assert.match(attemptRows[0].textContent || '', /22\.5k tok · \$0\.04/);
+      assert.match(attemptRows[0].textContent || '', /重试/);
+      assert.match(attemptRows[0].textContent || '', /失败/);
+      assert.match(attemptRows[1].textContent || '', /102k tok · \$0\.14/);
+      assert.match(attemptRows[1].textContent || '', /续跑/);
+
+      // 4. Switch to Task 2 (acp_unavailable): muted pill collapsed by default, expands into acp_unavailable card
+      (chipNa as HTMLElement).click();
+      const usagePill2 = dom.document.querySelector<HTMLButtonElement>('[data-task-meta-key="usage"]');
+      assert.ok(usagePill2, 'usage pill should render for acp_unavailable task');
+      assert.equal(usagePill2.classList.contains('is-muted'), true);
+      assert.equal(usagePill2.getAttribute('aria-expanded'), 'false');
+      assert.match(usagePill2.textContent || '', /用量 N\/A/);
+
+      usagePill2.click();
+      const usageCard2 = dom.document.querySelector('[data-task-meta-card="usage"]');
+      assert.ok(usageCard2, 'clicking acp_unavailable usage pill should expand muted card');
+      assert.equal(usageCard2.classList.contains('is-muted'), true);
+      assert.equal(usageCard2.getAttribute('data-usage-state'), 'acp_unavailable');
+      assert.match(usageCard2.textContent || '', /ACP 运行器未返回 Token 用量/);
+    } finally {
+      (globalThis as Record<string, unknown>).window = savedGlobals.window;
+      (globalThis as Record<string, unknown>).document = savedGlobals.document;
+      (globalThis as Record<string, unknown>).requestAnimationFrame = savedGlobals.requestAnimationFrame;
+      (globalThis as Record<string, unknown>).cancelAnimationFrame = savedGlobals.cancelAnimationFrame;
+      (globalThis as Record<string, unknown>).MutationObserver = savedGlobals.MutationObserver;
+      (globalThis as Record<string, unknown>).ResizeObserver = savedGlobals.ResizeObserver;
+      exports.setUiLocale('zh-CN', null);
     }
   });
 });

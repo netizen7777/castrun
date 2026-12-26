@@ -112,7 +112,7 @@ class CodexRunner(BaseRunner):
 
         if ev_type == "turn.completed":
             usage = _extract_codex_usage(obj)
-            return ParsedEvent(usage=usage or None, activity=True)
+            return ParsedEvent(usage=usage or None, usage_accumulate=True, activity=True)
 
         if ev_type in ("error", "turn.failed"):
             err = obj.get("message") or obj.get("error") or str(obj)

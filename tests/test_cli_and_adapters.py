@@ -44,6 +44,8 @@ from castrun.models import (
     TaskResult,
     TaskSpec,
 )
+from castrun.run_guard import WorkspaceRunLock
+from castrun.store import RunStore
 from castrun.origin import resolve_origin
 from castrun.planner import workspace_dir_key
 
@@ -1875,6 +1877,362 @@ class TestCliAndAdapters(unittest.TestCase):
         self.assertEqual(rc_cast_en, 0)
         self.assertIn("Caller agent identity", out_cast_en)
         self.assertIn("Workspace/directory path used to infer current track", out_cast_en)
+
+    def test_preview_warns_non_blocking_on_active_concurrent_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / ".castrun"
+            repo = root / "demo-repo"
+            repo.mkdir(parents=True)
+            (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            save_config({**DEFAULT_CONFIG, "default_track": "personal"}, home_override=home)
+
+            plan_file = root / "plan.json"
+            plan_file.write_text(
+                json.dumps(
+                    {
+                        "run_name": "preview-conflict",
+                        "tasks": [
+                            {
+                                "id": "t1",
+                                "workspace": str(repo),
+                                "worker": "cursor",
+                                "isolation": "direct",
+                                "prompt": "edit file",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            wt_plan_file = root / "plan-wt.json"
+            wt_plan_file.write_text(
+                json.dumps(
+                    {
+                        "run_name": "preview-wt",
+                        "tasks": [
+                            {
+                                "id": "t1",
+                                "workspace": str(repo),
+                                "worker": "cursor",
+                                "isolation": "worktree",
+                                "prompt": "edit in worktree",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            env = {
+                "CASTRUN_HOME": str(home),
+                "CASTRUN_SUBAGENT": "0",
+                "CASTRUN_WORKER": "0",
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                WorkspaceRunLock(
+                    [repo],
+                    run_id="run-active-holder",
+                    run_name="holder-job",
+                    origin="cursor",
+                    home_override=home,
+                ),
+            ):
+                out_zh = io.StringIO()
+                with redirect_stdout(out_zh):
+                    rc_zh = cli_main(["preview", str(plan_file), "--lang", "zh-CN"])
+                self.assertEqual(rc_zh, 0)
+                self.assertIn("活跃并发写入告警", out_zh.getvalue())
+                self.assertIn("run-active-holder", out_zh.getvalue())
+                self.assertIn("holder-job", out_zh.getvalue())
+                self.assertIn(f"pid={os.getpid()}", out_zh.getvalue())
+                self.assertIn(str(repo.resolve()), out_zh.getvalue())
+
+                out_en = io.StringIO()
+                with redirect_stdout(out_en):
+                    rc_en = cli_main(["preview", str(plan_file), "--lang", "en"])
+                self.assertEqual(rc_en, 0)
+                self.assertIn("Active Concurrent Write Warning", out_en.getvalue())
+                self.assertIn("run-active-holder", out_en.getvalue())
+                self.assertIn("holder-job", out_en.getvalue())
+                self.assertIn(f"pid={os.getpid()}", out_en.getvalue())
+
+                out_json = io.StringIO()
+                with redirect_stdout(out_json):
+                    rc_json = cli_main(["preview", str(plan_file), "--json", "--lang", "en"])
+                self.assertEqual(rc_json, 0)
+                payload = json.loads(out_json.getvalue())
+                self.assertEqual(len(payload["concurrency_conflicts"]), 1)
+                conflict = payload["concurrency_conflicts"][0]
+                self.assertEqual(conflict["run_id"], "run-active-holder")
+                self.assertEqual(conflict["run_name"], "holder-job")
+                self.assertEqual(conflict["origin"], "cursor")
+                self.assertEqual(conflict["pid"], os.getpid())
+
+                # worktree isolation should not trigger conflict warnings
+                out_wt = io.StringIO()
+                with redirect_stdout(out_wt):
+                    rc_wt = cli_main(["preview", str(wt_plan_file), "--json"])
+                self.assertEqual(rc_wt, 0)
+                self.assertEqual(json.loads(out_wt.getvalue())["concurrency_conflicts"], [])
+
+    def test_run_and_resume_run_concurrency_gate_and_allow_concurrent_passthrough(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / ".castrun"
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            repo_a.mkdir(parents=True)
+            repo_b.mkdir(parents=True)
+            save_config({**DEFAULT_CONFIG, "default_track": "personal"}, home_override=home)
+
+            plan_file = root / "plan.json"
+            plan_file.write_text(
+                json.dumps(
+                    {
+                        "run_name": "cli-gate-run",
+                        "tasks": [
+                            {
+                                "id": "t1",
+                                "workspace": str(repo_a),
+                                "worker": "cursor",
+                                "isolation": "direct",
+                                "prompt": "edit a",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            seen_run_calls: list[dict[str, object]] = []
+
+            def _fake_run_plan(_self: DispatcherEngine, plan: PlanSpec, run_id: str | None = None, **kwargs: object) -> RunManifest:
+                seen_run_calls.append({"run_id": run_id, **kwargs})
+                return RunManifest(
+                    run_id=run_id or "r-ok",
+                    run_name=plan.run_name,
+                    created_at="2026-12-26T00:00:00Z",
+                    updated_at="2026-12-26T00:00:00Z",
+                    status="completed",
+                    plan=plan,
+                    routes=[],
+                    results={},
+                    origin="cursor",
+                )
+
+            spawned_cmds: list[list[str]] = []
+            real_popen = subprocess.Popen
+
+            class _FakeDetachedProc:
+                def __init__(self, pid: int) -> None:
+                    self.pid = pid
+
+                def poll(self) -> None:
+                    return None
+
+            def _fake_popen(cmd: list[str], *args: object, **kwargs: object) -> object:
+                if isinstance(cmd, (list, tuple)) and len(cmd) >= 3 and cmd[1:3] == ["-m", "castrun.cli"]:
+                    spawned_cmds.append(list(cmd))
+                    return _FakeDetachedProc(os.getpid())
+                return real_popen(cmd, *args, **kwargs)
+
+            env = {
+                "CASTRUN_HOME": str(home),
+                "CASTRUN_SUBAGENT": "0",
+                "CASTRUN_WORKER": "0",
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                patch.object(DispatcherEngine, "run_plan", _fake_run_plan),
+                patch("castrun.cli.subprocess.Popen", side_effect=_fake_popen),
+                patch("castrun.cli.time.sleep", return_value=None),
+                WorkspaceRunLock(
+                    [repo_a],
+                    run_id="run-holder-a",
+                    run_name="holder-a",
+                    origin="antigravity",
+                    home_override=home,
+                ),
+            ):
+                err_zh = io.StringIO()
+                with redirect_stderr(err_zh):
+                    rc_blk_zh = cli_main(["run", str(plan_file), "--origin", "cursor", "--no-notify", "--lang", "zh-CN"])
+                self.assertEqual(rc_blk_zh, 2)
+                self.assertIn("并发写入冲突", err_zh.getvalue())
+                self.assertIn("run-holder-a", err_zh.getvalue())
+                self.assertIn("--allow-concurrent", err_zh.getvalue())
+                self.assertIn('isolation: "worktree"', err_zh.getvalue())
+                self.assertEqual(seen_run_calls, [])
+
+                err_en = io.StringIO()
+                with redirect_stderr(err_en):
+                    rc_blk_en = cli_main(["run", str(plan_file), "--origin", "cursor", "--no-notify", "--lang", "en"])
+                self.assertEqual(rc_blk_en, 2)
+                self.assertIn("concurrency conflict detected", err_en.getvalue())
+                self.assertIn("run-holder-a", err_en.getvalue())
+                self.assertIn("--allow-concurrent", err_en.getvalue())
+                self.assertEqual(seen_run_calls, [])
+
+                out_ok = io.StringIO()
+                with redirect_stdout(out_ok):
+                    rc_ok = cli_main(
+                        [
+                            "run",
+                            str(plan_file),
+                            "--origin",
+                            "cursor",
+                            "--no-notify",
+                            "--allow-concurrent",
+                        ]
+                    )
+                self.assertEqual(rc_ok, 0)
+                self.assertEqual(len(seen_run_calls), 1)
+                self.assertTrue(seen_run_calls[0]["allow_concurrent"])
+
+                out_det = io.StringIO()
+                with redirect_stdout(out_det):
+                    rc_det = cli_main(
+                        [
+                            "run",
+                            str(plan_file),
+                            "--origin",
+                            "cursor",
+                            "--no-notify",
+                            "--detach",
+                            "--allow-concurrent",
+                        ]
+                    )
+                self.assertEqual(rc_det, 0)
+                self.assertEqual(len(spawned_cmds), 1)
+                self.assertIn("--allow-concurrent", spawned_cmds[0])
+                det_payload = json.loads(out_det.getvalue())
+                det_store = RunStore(home_override=home, origin="cursor")
+                det_manifest = det_store.load_manifest(det_payload["run_id"])
+                det_manifest.status = "completed"
+                det_store.save_manifest(det_manifest)
+
+            # TOCTOU race: WorkspaceConflictError thrown by engine.run_plan exits with code 2
+            def _raise_conflict(*_args: object, **_kwargs: object) -> RunManifest:
+                with WorkspaceRunLock([repo_a], run_id="run-race", run_name="race", origin="cursor", home_override=home):
+                    with WorkspaceRunLock([repo_a], run_id="run-other", run_name="other", origin="cursor", home_override=home):
+                        pass
+                raise AssertionError("unreachable")
+
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                patch.object(DispatcherEngine, "run_plan", _raise_conflict),
+            ):
+                err_race = io.StringIO()
+                with redirect_stderr(err_race):
+                    rc_race = cli_main(["run", str(plan_file), "--origin", "cursor", "--no-notify", "--lang", "en"])
+                self.assertEqual(rc_race, 2)
+                self.assertIn("run-race", err_race.getvalue())
+
+            # resume-run: excludes self and checks only pending rerun tasks
+            store = RunStore(home_override=home, origin="cursor")
+            resume_plan = PlanSpec(
+                run_name="resume-gate",
+                tasks=[
+                    TaskSpec(id="t-done", workspace=str(repo_a), worker="cursor", isolation="direct", prompt="done"),
+                    TaskSpec(id="t-fail", workspace=str(repo_b), worker="cursor", isolation="direct", prompt="fail"),
+                ],
+            )
+            resume_routes = [
+                RouteDecision(
+                    task_id="t-done",
+                    track="personal",
+                    worker="cursor",
+                    model="auto",
+                    agy_pool=None,
+                    isolation="direct",
+                    reason="test",
+                    workspace_path=str(repo_a),
+                    primary_repo=str(repo_a),
+                ),
+                RouteDecision(
+                    task_id="t-fail",
+                    track="personal",
+                    worker="cursor",
+                    model="auto",
+                    agy_pool=None,
+                    isolation="direct",
+                    reason="test",
+                    workspace_path=str(repo_b),
+                    primary_repo=str(repo_b),
+                ),
+            ]
+            manifest = store.init_run("run-resume-cli", resume_plan, resume_routes, status="failed", origin="cursor")
+            manifest.results["t-done"] = TaskResult(task_id="t-done", status="completed", worker="cursor", model="auto")
+            manifest.results["t-fail"] = TaskResult(task_id="t-fail", status="failed", worker="cursor", model="auto")
+            store.save_manifest(manifest)
+
+            seen_resume_calls: list[dict[str, object]] = []
+
+            def _fake_resume_run(_self: DispatcherEngine, run_id: str, **kwargs: object) -> RunManifest:
+                seen_resume_calls.append({"run_id": run_id, **kwargs})
+                loaded = store.load_manifest(run_id)
+                loaded.status = "completed"
+                return loaded
+
+            spawned_cmds.clear()
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                patch.object(DispatcherEngine, "resume_run", _fake_resume_run),
+                patch("castrun.cli.subprocess.Popen", side_effect=_fake_popen),
+                patch("castrun.cli.time.sleep", return_value=None),
+            ):
+                # Lock on repo_a (completed task) + own lock on repo_b (same run_id) must NOT block
+                with (
+                    WorkspaceRunLock([repo_a], run_id="run-other-a", run_name="other-a", origin="cursor", home_override=home),
+                    WorkspaceRunLock([repo_b], run_id="run-resume-cli", run_name="self", origin="cursor", home_override=home),
+                ):
+                    out_self = io.StringIO()
+                    with redirect_stdout(out_self):
+                        rc_self = cli_main(["resume-run", "run-resume-cli", "--origin", "cursor"])
+                    self.assertEqual(rc_self, 0)
+                    self.assertEqual(len(seen_resume_calls), 1)
+                    self.assertFalse(seen_resume_calls[0]["allow_concurrent"])
+
+                # Another run holding repo_b (pending rerun task) MUST block with exit code 2
+                with WorkspaceRunLock([repo_b], run_id="run-other-b", run_name="other-b", origin="cursor", home_override=home):
+                    err_rb = io.StringIO()
+                    with redirect_stderr(err_rb):
+                        rc_rb = cli_main(["resume-run", "run-resume-cli", "--origin", "cursor", "--lang", "zh-CN"])
+                    self.assertEqual(rc_rb, 2)
+                    self.assertIn("run-other-b", err_rb.getvalue())
+                    self.assertEqual(len(seen_resume_calls), 1)
+
+                    out_rb_ok = io.StringIO()
+                    with redirect_stdout(out_rb_ok):
+                        rc_rb_ok = cli_main(
+                            ["resume-run", "run-resume-cli", "--origin", "cursor", "--allow-concurrent"]
+                        )
+                    self.assertEqual(rc_rb_ok, 0)
+                    self.assertEqual(len(seen_resume_calls), 2)
+                    self.assertTrue(seen_resume_calls[1]["allow_concurrent"])
+
+                    out_rb_det = io.StringIO()
+                    with redirect_stdout(out_rb_det):
+                        rc_rb_det = cli_main(
+                            [
+                                "resume-run",
+                                "run-resume-cli",
+                                "--origin",
+                                "cursor",
+                                "--detach",
+                                "--allow-concurrent",
+                            ]
+                        )
+                    self.assertEqual(rc_rb_det, 0)
+                    self.assertEqual(len(spawned_cmds), 1)
+                    self.assertIn("--allow-concurrent", spawned_cmds[0])
 
 
 if __name__ == "__main__":

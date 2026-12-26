@@ -359,6 +359,7 @@ class TaskResult:
     read_repo_violations: dict[str, list[str]] = field(default_factory=dict)
     verify_exit_code: int | None = None
     verify_output: str = ""
+    verify_error_kind: str | None = None
     rate_limited: bool = False
     fallback_from: str | None = None
     error: str | None = None
@@ -374,6 +375,10 @@ class TaskResult:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TaskResult:
+        raw_verify_error_kind = data.get("verify_error_kind")
+        verify_error_kind = (
+            str(raw_verify_error_kind).strip() if raw_verify_error_kind is not None else ""
+        ) or None
         return cls(
             task_id=str(data["task_id"]),
             status=str(data["status"]),
@@ -390,6 +395,7 @@ class TaskResult:
             read_repo_violations=dict(data.get("read_repo_violations", {})),
             verify_exit_code=data.get("verify_exit_code"),
             verify_output=str(data.get("verify_output", "")),
+            verify_error_kind=verify_error_kind,
             rate_limited=bool(data.get("rate_limited", False)),
             fallback_from=data.get("fallback_from"),
             error=data.get("error"),

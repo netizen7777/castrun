@@ -19,7 +19,7 @@ description: >-
 
 1. **读写分离门禁**：
    - 只读 `cast` 场景在用户点名或同意后直接执行；
-   - 任何写任务（`run`、QA 补测、缺陷修复）必须先 `castrun preview <plan.json> --refresh-quota` 展示分配表，**等用户明确回复「开跑」**后再 `run`。
+   - 任何写任务（`run`、QA 补测、缺陷修复）必须先 `castrun probe <workspace>` 探测环境，再 `castrun preview <plan.json> --refresh-quota` 展示分配表（缺失命令/路径/script 会拦截返回 `2`），**等用户明确回复「开跑」**后再 `run`；验收命令报错可先 `castrun verify` 零成本复验。
 2. **赛道红线**：
    - 尊重工作区配置的赛道（可通过 `castrun preview` / `castrun cast show` 查看）；受控/隔离赛道（`isolated: true` 或 `allow_auto_escalate: false`）默认仅在其配置的 worker 池内调度；
    - 仅当用户显式指定 `--to <worker>` 时，才允许当次跨赛道破例。

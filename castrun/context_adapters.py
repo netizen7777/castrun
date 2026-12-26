@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
+import json
 import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -103,28 +106,45 @@ def _prompt_declares_l2_write(prompt: str) -> bool:
     return False
 
 
+def split_plan_risks(
+    risks: list[dict[str, str]],
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Split plan risk items into ``(errors, warnings)`` by severity."""
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+    for item in risks:
+        if item.get("severity") == "error":
+            errors.append(item)
+        else:
+            warnings.append(item)
+    return errors, warnings
+
+
 def analyze_plan_risks(
     plan: PlanSpec,
     *,
     config: dict[str, Any] | None = None,
+    probe: bool = False,
 ) -> list[dict[str, str]]:
     """Analyze a PlanSpec for task-granularity, context-bloat, and verify_cmd anti-patterns."""
-    warnings: list[dict[str, str]] = []
+    risks: list[dict[str, str]] = []
     has_worktree = any(task_item.isolation == "worktree" for task_item in plan.tasks)
     for task in plan.tasks:
         if not task.read_only and not task.owned_paths:
-            warnings.append(
+            risks.append(
                 {
                     "task_id": task.id,
                     "code": "missing_owned_paths",
+                    "severity": "warning",
                     "message": t("risk.missing_owned_paths"),
                 }
             )
         if not task.read_only and len(task.owned_paths) > MAX_RECOMMENDED_OWNED_PATHS:
-            warnings.append(
+            risks.append(
                 {
                     "task_id": task.id,
                     "code": "too_many_owned_paths",
+                    "severity": "warning",
                     "message": t(
                         "risk.too_many_owned_paths",
                         count=len(task.owned_paths),
@@ -135,10 +155,11 @@ def analyze_plan_risks(
         if not task.read_only:
             stacks = _detect_path_stacks(task.owned_paths)
             if len(stacks) >= 2:
-                warnings.append(
+                risks.append(
                     {
                         "task_id": task.id,
                         "code": "cross_stack_owned_paths",
+                        "severity": "warning",
                         "message": t("risk.cross_stack_owned_paths", stacks=", ".join(stacks)),
                     }
                 )
@@ -153,10 +174,11 @@ def analyze_plan_risks(
                 continue
         if total_ctx_bytes > MAX_RECOMMENDED_CONTEXT_BYTES:
             kb = total_ctx_bytes / 1024.0
-            warnings.append(
+            risks.append(
                 {
                     "task_id": task.id,
                     "code": "large_context_files",
+                    "severity": "warning",
                     "message": t(
                         "risk.large_context_files",
                         kb=f"{kb:.1f}",
@@ -168,10 +190,11 @@ def analyze_plan_risks(
         if not task.read_only and re.search(
             r"\bTask\s*1\b.*\bTask\s*2\b", task.prompt, re.IGNORECASE | re.DOTALL
         ):
-            warnings.append(
+            risks.append(
                 {
                     "task_id": task.id,
                     "code": "bundled_multiple_tasks",
+                    "severity": "warning",
                     "message": t("risk.bundled_multiple_tasks"),
                 }
             )
@@ -180,34 +203,37 @@ def analyze_plan_risks(
             missing_bins = _find_missing_verify_binaries(task.verify_cmd)
             if missing_bins:
                 joined = ", ".join(f"`{b}`" for b in missing_bins)
-                warnings.append(
+                risks.append(
                     {
                         "task_id": task.id,
                         "code": "missing_verify_binary",
+                        "severity": "error",
                         "message": t("risk.missing_verify_binary", bins=joined),
                     }
                 )
             repo_root = _resolve_task_verify_root(task, config=config)
-            warnings.extend(_analyze_verify_cmd_risks(task, repo_root=repo_root))
+            risks.extend(_analyze_verify_cmd_risks(task, repo_root=repo_root, probe=probe))
 
         if task.role == "qa":
             if has_worktree:
-                warnings.append(
+                risks.append(
                     {
                         "task_id": task.id,
                         "code": "qa_with_worktree",
+                        "severity": "warning",
                         "message": t("risk.qa_with_worktree"),
                     }
                 )
             if _prompt_declares_l2_write(task.prompt):
-                warnings.append(
+                risks.append(
                     {
                         "task_id": task.id,
                         "code": "qa_inline_l2_forbidden",
+                        "severity": "warning",
                         "message": t("risk.qa_inline_l2_forbidden"),
                     }
                 )
-    return warnings
+    return risks
 
 
 _ENV_ASSIGN_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
@@ -336,6 +362,44 @@ def _split_top_level_shell_segments(cmd_str: str) -> list[str]:
     return segments
 
 
+def _preserve_windows_path_backslashes(seg: str) -> str:
+    """Double unquoted backslashes preceding path characters so POSIX shlex keeps Windows paths."""
+    out: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if quote is not None:
+            out.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                out.append(seg[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            nxt = seg[i + 1]
+            if nxt.isalnum() or nxt in (".", "_", "-"):
+                out.append("\\\\")
+                i += 1
+                continue
+            out.append(ch)
+            out.append(nxt)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _extract_verify_binaries(verify_cmd: str) -> list[str]:
     """Extract leading external command names from shell segments in *verify_cmd*."""
     binaries: list[str] = []
@@ -345,7 +409,7 @@ def _extract_verify_binaries(verify_cmd: str) -> list[str]:
         if not seg or seg.startswith("#"):
             continue
         try:
-            tokens = shlex.split(seg, posix=True)
+            tokens = shlex.split(_preserve_windows_path_backslashes(seg), posix=True)
         except ValueError:
             tokens = seg.split()
         idx = 0
@@ -369,6 +433,7 @@ def _extract_verify_binaries(verify_cmd: str) -> list[str]:
             not cmd
             or cmd in _SHELL_BUILTINS_AND_KEYWORDS
             or "/" in cmd
+            or "\\" in cmd
             or "$" in cmd
             or "`" in cmd
             or "(" in cmd
@@ -425,6 +490,76 @@ _PYTEST_OPTS_WITH_VALUE = frozenset(
 )
 _PNPM_OPTS_WITH_VALUE = frozenset({"-C", "--dir", "--filter", "-F", "--workspace-root"})
 _DOTTED_TESTS_MOD_RE = re.compile(r"^tests\.[A-Za-z_][A-Za-z0-9_.]*$")
+_WINDOWS_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_VENV_PYTHON_PATH_RE = re.compile(
+    r"(?:^|/)(?:\.venv|venv)/(?:bin|Scripts)/python[^/]*$",
+    re.IGNORECASE,
+)
+_WORKTREE_VENV_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:\.venv(?:[\\/]|$|[\s'\":;&|)])|venv[\\/]|node_modules[\\/]\.bin(?:[\\/]|$|[\s'\":;&|)]))",
+    re.IGNORECASE,
+)
+_PKG_MANAGER_BUILTIN_SUBCOMMANDS = frozenset(
+    {
+        "add",
+        "audit",
+        "bin",
+        "cache",
+        "ci",
+        "config",
+        "create",
+        "dedupe",
+        "dlx",
+        "doctor",
+        "env",
+        "exec",
+        "fetch",
+        "get",
+        "help",
+        "i",
+        "import",
+        "info",
+        "init",
+        "install",
+        "link",
+        "list",
+        "login",
+        "logout",
+        "ls",
+        "node",
+        "outdated",
+        "pack",
+        "patch",
+        "patch-commit",
+        "prune",
+        "publish",
+        "rebuild",
+        "remove",
+        "rm",
+        "root",
+        "run",
+        "run-script",
+        "self-update",
+        "set",
+        "setup",
+        "store",
+        "un",
+        "uninstall",
+        "unlink",
+        "up",
+        "update",
+        "upgrade",
+        "version",
+        "view",
+        "whoami",
+        "why",
+        "workspace",
+        "workspaces",
+    }
+)
+_PYTHON_OPTS_WITH_VALUE = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_MAX_LISTED_PACKAGE_SCRIPTS = 6
+_PYTHON_MODULE_PROBE_TIMEOUT_SECONDS = 3
 
 
 def _resolve_task_verify_root(
@@ -464,7 +599,7 @@ def _resolve_task_verify_root(
 def _tokenize_verify_segment(seg: str) -> tuple[list[str], int, bool]:
     """Return ``(tokens, cmd_index, sets_pythonpath)`` for a single shell segment."""
     try:
-        tokens = shlex.split(seg, posix=True)
+        tokens = shlex.split(_preserve_windows_path_backslashes(seg), posix=True)
     except ValueError:
         tokens = seg.split()
     idx = 0
@@ -688,28 +823,332 @@ def _extract_bare_python_third_party_imports(
     return found
 
 
+def _is_path_absolute(raw_path: str) -> bool:
+    return (
+        raw_path.startswith("/")
+        or bool(_WINDOWS_DRIVE_ABS_RE.match(raw_path))
+        or Path(raw_path).is_absolute()
+    )
+
+
+def _is_executable_file(target: Path) -> bool:
+    if target.is_file():
+        return True
+    if os.name == "nt" and not target.suffix and target.with_suffix(".exe").is_file():
+        return True
+    return False
+
+
+def _suggest_venv_python_replacement(
+    abs_cwd: Path | None,
+    repo_root: Path | None,
+    *,
+    search_path: str | None = None,
+) -> str | None:
+    """Suggest an existing repo venv Python or PATH python3/python when a venv path is missing."""
+    venv_hit = _find_local_venv_python(abs_cwd, repo_root)
+    if venv_hit is not None:
+        return venv_hit[0]
+    effective_path = (
+        augment_toolchain_path(os.environ.get("PATH"), home=os.environ.get("HOME") or None)
+        if search_path is None
+        else search_path
+    )
+    for candidate in ("python3", "python"):
+        if shutil.which(candidate, path=effective_path) is not None:
+            return candidate
+    return None
+
+
+def _is_dir_covered_by_owned_paths(rel_dir: str, owned_paths: list[str]) -> bool:
+    """Return True if *rel_dir* (repo-relative POSIX path) is covered by *owned_paths*."""
+    norm_dir = rel_dir.replace("\\", "/").strip().strip("/")
+    while norm_dir.startswith("./"):
+        norm_dir = norm_dir[2:]
+    if not norm_dir or norm_dir == ".":
+        return False
+
+    for raw in owned_paths:
+        pat = raw.replace("\\", "/").strip().strip("/")
+        while pat.startswith("./"):
+            pat = pat[2:]
+        if not pat or pat in (".", "*", "**"):
+            continue
+        if pat == norm_dir:
+            return True
+        if pat.startswith(norm_dir + "/"):
+            return True
+        if norm_dir.startswith(pat + "/"):
+            return True
+        if any(ch in pat for ch in ("*", "?", "[")):
+            stripped = pat
+            while stripped.endswith(("/**", "/*")):
+                stripped = stripped.rsplit("/", 1)[0]
+            if stripped and (
+                stripped == norm_dir
+                or stripped.startswith(norm_dir + "/")
+                or norm_dir.startswith(stripped + "/")
+            ):
+                return True
+            if fnmatch.fnmatchcase(norm_dir, pat) or fnmatch.fnmatchcase(norm_dir + "/_", pat):
+                return True
+    return False
+
+
+def _extract_package_script_target(
+    cmd: str,
+    args: list[str],
+    abs_cwd: Path | None,
+) -> tuple[str, str, Path] | None:
+    """Return ``(pm, script_name, pkg_dir)`` if *cmd* invokes a package.json script."""
+    base = Path(cmd.replace("\\", "/")).name.lower()
+    pm = base[:-4] if base.endswith((".cmd", ".exe")) else base
+    if pm not in {"npm", "pnpm", "yarn"}:
+        return None
+
+    target_dir_override: str | None = None
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return None
+        if tok in ("--if-present", "-r", "--recursive", "--workspaces"):
+            return None
+        if tok in ("-F", "--filter") or tok.startswith("--filter="):
+            return None
+        if pm == "npm" and (tok in ("-w", "--workspace") or tok.startswith("--workspace=")):
+            return None
+        if pm == "pnpm" and tok in ("-C", "--dir"):
+            if i + 1 < len(args):
+                target_dir_override = args[i + 1]
+                i += 2
+                continue
+            return None
+        if pm == "pnpm" and tok.startswith("--dir="):
+            target_dir_override = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if pm == "npm" and tok == "--prefix":
+            if i + 1 < len(args):
+                target_dir_override = args[i + 1]
+                i += 2
+                continue
+            return None
+        if pm == "npm" and tok.startswith("--prefix="):
+            target_dir_override = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if pm == "yarn" and tok == "--cwd":
+            if i + 1 < len(args):
+                target_dir_override = args[i + 1]
+                i += 2
+                continue
+            return None
+        if pm == "yarn" and tok.startswith("--cwd="):
+            target_dir_override = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+
+    if i >= len(args):
+        return None
+
+    subcmd = args[i]
+    rest = args[i + 1 :]
+    script_name: str | None = None
+
+    if pm == "npm":
+        if subcmd not in {"run", "run-script"}:
+            return None
+        j = 0
+        while j < len(rest):
+            tok = rest[j]
+            if tok in ("--if-present", "-w", "--workspace", "--workspaces") or tok.startswith("--workspace="):
+                return None
+            if tok == "--prefix" and j + 1 < len(rest):
+                target_dir_override = rest[j + 1]
+                j += 2
+                continue
+            if tok.startswith("--prefix="):
+                target_dir_override = tok.split("=", 1)[1]
+                j += 1
+                continue
+            if tok == "--":
+                return None
+            if tok.startswith("-"):
+                j += 1
+                continue
+            script_name = tok
+            break
+    else:
+        if subcmd == "run":
+            j = 0
+            while j < len(rest):
+                tok = rest[j]
+                if tok in ("--if-present", "-r", "--recursive", "-F", "--filter") or tok.startswith("--filter="):
+                    return None
+                if tok == "--":
+                    return None
+                if tok.startswith("-"):
+                    j += 1
+                    continue
+                script_name = tok
+                break
+        elif subcmd in _PKG_MANAGER_BUILTIN_SUBCOMMANDS:
+            return None
+        else:
+            if any(
+                tok in ("--if-present", "-r", "--recursive", "-F", "--filter") or tok.startswith("--filter=")
+                for tok in rest
+            ):
+                return None
+            script_name = subcmd
+
+    if not script_name or "$" in script_name or "`" in script_name:
+        return None
+
+    if target_dir_override:
+        if "$" in target_dir_override or "`" in target_dir_override:
+            return None
+        if _is_path_absolute(target_dir_override):
+            pkg_dir = Path(target_dir_override)
+        elif abs_cwd is not None:
+            pkg_dir = abs_cwd / target_dir_override.replace("\\", "/")
+        else:
+            return None
+    else:
+        pkg_dir = abs_cwd
+
+    if pkg_dir is None or not pkg_dir.is_dir():
+        return None
+    return pm, script_name, pkg_dir
+
+
+def _extract_python_dash_m_module(args: list[str]) -> str | None:
+    """Extract `<mod>` from Python CLI arguments like `[-u] -m <mod> ...`."""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "-m":
+            if i + 1 < len(args):
+                mod = args[i + 1].strip()
+                if mod and "$" not in mod and "`" not in mod and not mod.startswith("-"):
+                    return mod
+            return None
+        if tok == "-c" or tok == "--" or not tok.startswith("-"):
+            return None
+        if tok in _PYTHON_OPTS_WITH_VALUE:
+            i += 2
+            continue
+        i += 1
+    return None
+
+
+def _resolve_existing_python_executable(
+    cmd: str,
+    abs_cwd: Path | None,
+    *,
+    search_path: str | None = None,
+) -> str | None:
+    """Resolve an existing Python executable path for `probe=True` checks."""
+    if "$" in cmd or "`" in cmd:
+        return None
+    if "/" in cmd or "\\" in cmd:
+        if cmd.startswith("~/"):
+            target = Path(cmd).expanduser()
+        elif _is_path_absolute(cmd):
+            target = Path(cmd)
+        elif abs_cwd is not None and abs_cwd.is_dir():
+            target = abs_cwd / cmd.replace("\\", "/")
+        else:
+            return None
+        if target.is_file():
+            return str(target)
+        if os.name == "nt" and not target.suffix and target.with_suffix(".exe").is_file():
+            return str(target.with_suffix(".exe"))
+        return None
+
+    effective_path = (
+        augment_toolchain_path(os.environ.get("PATH"), home=os.environ.get("HOME") or None)
+        if search_path is None
+        else search_path
+    )
+    return shutil.which(cmd, path=effective_path)
+
+
+def _probe_python_module_exists(
+    py_path: str,
+    module_name: str,
+    *,
+    cwd: Path | None = None,
+) -> bool | None:
+    """Return True if *module_name* is importable, False if missing, None if probe could not run."""
+    run_cwd = str(cwd) if cwd is not None and cwd.is_dir() else None
+    try:
+        proc = subprocess.run(
+            [
+                py_path,
+                "-c",
+                "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)",
+                module_name,
+            ],
+            cwd=run_cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_PYTHON_MODULE_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.returncode == 0
+
+
 def _analyze_verify_cmd_risks(
     task: TaskSpec,
     *,
     repo_root: Path | None = None,
+    probe: bool = False,
 ) -> list[dict[str, str]]:
-    """Run static anti-pattern checks on *task.verify_cmd* to catch common verify_failed causes."""
+    """Run static and optional probe preflight checks on *task.verify_cmd*."""
     verify_cmd = (task.verify_cmd or "").strip()
     if not verify_cmd:
         return []
 
-    warnings: list[dict[str, str]] = []
+    risks: list[dict[str, str]] = []
     emitted_codes: set[str] = set()
 
     rel_parts: list[str] = []
     known_rel = True
     abs_cwd: Path | None = repo_root
 
-    def _emit(code: str, message: str) -> None:
+    def _emit(code: str, message: str, *, severity: str = "warning") -> None:
         if code in emitted_codes:
             return
         emitted_codes.add(code)
-        warnings.append({"task_id": task.id, "code": code, "message": message})
+        risks.append(
+            {
+                "task_id": task.id,
+                "code": code,
+                "severity": severity,
+                "message": message,
+            }
+        )
+
+    if (
+        task.isolation == "worktree"
+        and task.bootstrap_strategy == "none"
+        and _WORKTREE_VENV_REF_RE.search(verify_cmd)
+    ):
+        _emit(
+            "verify_worktree_unbootstrapped_venv",
+            t("risk.verify_worktree_unbootstrapped_venv"),
+            severity="warning",
+        )
 
     for raw_seg in _split_top_level_shell_segments(verify_cmd):
         seg = raw_seg.strip().lstrip("(").strip()
@@ -723,17 +1162,49 @@ def _analyze_verify_cmd_risks(
 
         # Track working directory changes via `cd`
         if cmd == "cd":
-            if not args or args[0] in ("-", "~") or args[0].startswith(("~/", "$")):
+            cd_arg: str | None = None
+            cd_i = 0
+            while cd_i < len(args):
+                if args[cd_i] == "--":
+                    if cd_i + 1 < len(args):
+                        cd_arg = args[cd_i + 1]
+                    break
+                if args[cd_i] in ("-L", "-P", "-e", "-@"):
+                    cd_i += 1
+                    continue
+                cd_arg = args[cd_i]
+                break
+
+            if (
+                not cd_arg
+                or cd_arg in ("-", "~")
+                or cd_arg.startswith(("~/", "$"))
+                or "$" in cd_arg
+                or "`" in cd_arg
+            ):
                 rel_parts = []
                 known_rel = False
                 abs_cwd = None
-            elif args[0].startswith("/"):
+            elif _is_path_absolute(cd_arg):
                 rel_parts = []
                 known_rel = False
-                p_abs = Path(args[0])
+                p_abs = Path(cd_arg)
+                if repo_root is not None and not p_abs.is_dir():
+                    covered = False
+                    try:
+                        rel_to_root = p_abs.resolve(strict=False).relative_to(repo_root.resolve())
+                        covered = _is_dir_covered_by_owned_paths(rel_to_root.as_posix(), task.owned_paths)
+                    except (OSError, ValueError):
+                        covered = False
+                    if not covered:
+                        _emit(
+                            "missing_verify_cwd",
+                            t("risk.missing_verify_cwd", dir=cd_arg),
+                            severity="error",
+                        )
                 abs_cwd = p_abs if p_abs.is_dir() else None
             else:
-                target_norm = args[0].replace("\\", "/")
+                target_norm = cd_arg.replace("\\", "/")
                 for part in PurePosixPath(target_norm).parts:
                     if part in ("", "."):
                         continue
@@ -747,11 +1218,118 @@ def _analyze_verify_cmd_risks(
                     else:
                         rel_parts.append(part)
                 if known_rel and repo_root is not None:
-                    abs_cwd = repo_root.joinpath(*rel_parts) if rel_parts else repo_root
+                    cand = repo_root.joinpath(*rel_parts) if rel_parts else repo_root
+                    abs_cwd = cand
+                    if not cand.is_dir():
+                        rel_display = "/".join(rel_parts)
+                        if not _is_dir_covered_by_owned_paths(rel_display, task.owned_paths):
+                            _emit(
+                                "missing_verify_cwd",
+                                t("risk.missing_verify_cwd", dir=cd_arg),
+                                severity="error",
+                            )
                 elif abs_cwd is not None and not known_rel:
                     cand = abs_cwd / target_norm
+                    if repo_root is not None and not cand.is_dir():
+                        _emit(
+                            "missing_verify_cwd",
+                            t("risk.missing_verify_cwd", dir=cd_arg),
+                            severity="error",
+                        )
                     abs_cwd = cand if cand.is_dir() else None
             continue
+
+        # 0a. Path-qualified executable existence check (contains `/` or `\`)
+        if (
+            ("/" in cmd or "\\" in cmd)
+            and "$" not in cmd
+            and "`" not in cmd
+            and "(" not in cmd
+            and ")" not in cmd
+            and not cmd.startswith("-")
+        ):
+            target_exec: Path | None = None
+            if cmd.startswith("~/"):
+                target_exec = Path(cmd).expanduser()
+            elif _is_path_absolute(cmd):
+                target_exec = Path(cmd)
+            elif abs_cwd is not None and abs_cwd.is_dir():
+                target_exec = abs_cwd / cmd.replace("\\", "/")
+
+            if target_exec is not None and not _is_executable_file(target_exec):
+                cmd_posix = cmd.replace("\\", "/")
+                suggestion: str | None = None
+                if _VENV_PYTHON_PATH_RE.search(cmd_posix):
+                    suggestion = _suggest_venv_python_replacement(abs_cwd, repo_root)
+                if suggestion:
+                    _emit(
+                        "missing_verify_path_executable",
+                        t(
+                            "risk.missing_verify_path_executable_with_suggestion",
+                            path=cmd,
+                            suggestion=suggestion,
+                        ),
+                        severity="error",
+                    )
+                else:
+                    _emit(
+                        "missing_verify_path_executable",
+                        t("risk.missing_verify_path_executable", path=cmd),
+                        severity="error",
+                    )
+
+        # 0b. Package manager script existence check (`package.json` `scripts`)
+        pkg_script_target = _extract_package_script_target(cmd, args, abs_cwd)
+        if pkg_script_target is not None:
+            pm_name, script_name, pkg_dir = pkg_script_target
+            pkg_json_path = pkg_dir / "package.json"
+            if pkg_json_path.is_file():
+                try:
+                    pkg_data = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    pkg_data = None
+                if isinstance(pkg_data, dict) and isinstance(pkg_data.get("scripts"), dict):
+                    scripts_map = pkg_data["scripts"]
+                    if script_name not in scripts_map:
+                        avail_names = [str(k) for k in scripts_map.keys()]
+                        if avail_names:
+                            shown = avail_names[:_MAX_LISTED_PACKAGE_SCRIPTS]
+                            avail_text = ", ".join(f"`{name}`" for name in shown)
+                            if len(avail_names) > _MAX_LISTED_PACKAGE_SCRIPTS:
+                                avail_text += ", ..."
+                        else:
+                            avail_text = t("cli.common.none")
+                        pkg_display = "package.json"
+                        if repo_root is not None:
+                            try:
+                                pkg_display = pkg_json_path.resolve().relative_to(repo_root.resolve()).as_posix()
+                            except (OSError, ValueError):
+                                pkg_display = "package.json"
+                        _emit(
+                            "missing_package_script",
+                            t(
+                                "risk.missing_package_script",
+                                pm=pm_name,
+                                script=script_name,
+                                pkg_json=pkg_display,
+                                available=avail_text,
+                            ),
+                            severity="error",
+                        )
+
+        # 0c. Optional live Python module probe (`<py> -m <mod>` when `probe=True`)
+        if probe and _is_python_executable(cmd):
+            mod_name = _extract_python_dash_m_module(args)
+            if mod_name:
+                py_exec = _resolve_existing_python_executable(cmd, abs_cwd)
+                if py_exec is not None:
+                    probe_ok = _probe_python_module_exists(py_exec, mod_name, cwd=abs_cwd or repo_root)
+                    if probe_ok is False:
+                        _emit(
+                            "missing_python_module",
+                            t("risk.missing_python_module", python=cmd, module=mod_name),
+                            severity="error",
+                        )
 
         # 1. Redundant relative path prefix after `cd <subpath>`
         if known_rel and rel_parts:
@@ -821,7 +1399,7 @@ def _analyze_verify_cmd_risks(
                     t("risk.verify_repo_wide_check", cmd=wide_label),
                 )
 
-    return warnings
+    return risks
 
 
 def classify_context_file(path_str: str) -> Literal["spec", "plan", "qa-report", "general"]:

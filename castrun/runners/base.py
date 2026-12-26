@@ -16,6 +16,7 @@ from typing import Any
 
 from ..runtime_env import sanitize_child_python_env
 from ..security import protect_runtime_env
+from ..usage import merge_usage
 
 
 RATE_LIMIT_PATTERNS = [
@@ -71,6 +72,9 @@ class ParsedEvent:
     activity: bool = True
     # Optional token/cost usage reported by the worker (usually on the final result event).
     usage: dict[str, Any] | None = None
+    # When True, accumulate usage across multiple events (e.g. Codex multi-turn)
+    # instead of overwriting previous usage values.
+    usage_accumulate: bool = False
 
 
 @dataclass
@@ -235,7 +239,7 @@ async def execute_process(
 
     async def _read_stdout() -> None:
         nonlocal session_id, final_response, event_error, event_is_error
-        nonlocal last_activity, got_activity
+        nonlocal last_activity, got_activity, usage_info
         assert proc.stdout is not None
         with events_path.open("w", encoding="utf-8") as ev_file:
             while True:
@@ -258,7 +262,11 @@ async def execute_process(
                     last_activity = time.monotonic()
                     got_activity = True
                 if parsed.usage:
-                    usage_info.update(parsed.usage)
+                    usage_info = merge_usage(
+                        usage_info,
+                        parsed.usage,
+                        accumulate=parsed.usage_accumulate,
+                    )
                 if parsed.session_id:
                     session_id = parsed.session_id
                 if parsed.text_delta:
