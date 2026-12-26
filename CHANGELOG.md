@@ -1,5 +1,64 @@
 # Changelog
 
+## [1.0.2] - 2026-12-26
+
+> **CastRun (`castrun`) v1.0.2 — adds repository toolchain probing, hard verify-command preflight & zero-cost re-verification, cross-process direct-write locks with zombie-timer freezing, and unified run-level token usage reporting.**
+>
+> **CastRun（`castrun`）v1.0.2 —— 新增仓库工具链探测、验收命令硬预检与零成本复验、跨进程 `direct` 并发写入锁与僵尸任务耗时冻结，以及全链路 Token 用量归一化汇总展示。**
+
+### Highlights / 核心亮点
+
+- **Toolchain Probing & Strict Verify Preflight / 工具链探测与验收预检硬门禁**
+  Added `castrun probe <workspace>` to inspect real Python, Node.js, Go, and Rust toolchains with zero external dependencies and automatically inject verified environment facts into `castrun plan` prompts. `castrun preview` (with optional `--probe`), `run`, and `resume-run` now split risks into blocking errors and warnings, halting on missing binaries, invalid `cd` directories, unknown `package.json` scripts, or unbootstrapped worktree venvs with exit code `2` (overrideable via `--ignore-preflight`).
+  新增 `castrun probe <workspace>` 零依赖探测仓库真实的 Python、Node.js、Go 与 Rust 工具链环境，并在 `castrun plan` 阶段自动注入环境事实，避免凭空猜测解释器或脚本名；`preview`（可选 `--probe`）、`run` 与 `resume-run` 将预检风险拆分为阻塞错误与警告，遇到缺失命令、无效 `cd` 目录、不存在的 `package.json` 脚本或未初始化依赖的 worktree 引用时以退出码 `2` 硬拦截（可通过 `--ignore-preflight` 跳过）。
+- **Zero-Cost Task Re-Verification (`castrun verify`) / 零成本原地复验与错误归因**
+  Classified environment-level verification failures (`command_not_found`, `permission_denied`) via `verify_error_kind` with direct recovery hints in `castrun inspect`, and added `castrun verify <run_id> <task_id> [--cmd ...] [--update-plan]` so misspelled or missing-path verify commands can be fixed and re-verified locally without re-running the Worker before resuming downstream tasks.
+  通过 `verify_error_kind` 区分环境/命令缺失类验收失败（`command_not_found`、`permission_denied`）并在 `castrun inspect` 给出恢复指引；新增 `castrun verify <run_id> <task_id> [--cmd ...] [--update-plan]`，支持原地修正验收命令并零成本复验，无需重跑 Worker 即可直接 `resume-run` 恢复下游任务。
+- **Cross-Process Write Lock & Zombie Timer Freezing / 跨进程写入锁与僵尸任务耗时冻结**
+  Added cross-platform workspace write locks (`castrun/run_guard.py`) to detect and block concurrent `direct`-mode mutations on the same repository (bypassable with `--allow-concurrent`). Detached `SIGTERM` handlers now cleanly mark runs as interrupted, and dead/orphaned tasks freeze their elapsed timers across CLI status and live Monitor views.
+  新增跨平台仓库写入锁与冲突检测，防止多个 `castrun` 进程在 `direct` 模式下并发修改同一仓库（可通过 `--allow-concurrent` 显式放行）；同时完善后台进程 `SIGTERM` 中断收尾，并在 CLI 与实时监控视图中冻结已失效/僵尸任务的运行耗时。
+- **Run-Level Token Usage Aggregation & ACP Session Recovery / Token 用量归一化、ACP 日志回捞与 Run 级汇总**
+  Introduced pure-stdlib token normalization, multi-turn runner usage accumulation, and cursor-based local session-log recovery for ACP workers (CodeBuddy and Gemini CLI). `castrun status`, `castrun inspect`, and the Monitor UI now display run-level token totals, per-worker/model breakdowns, and multi-attempt usage details with full `zh-CN` / `en` localization.
+  新增纯标准库 Token 用量归一化与多轮累加逻辑，并为 ACP Worker（CodeBuddy、Gemini CLI）补齐基于游标去重的本地会话日志用量回捞；`castrun status`、`castrun inspect` 与 Monitor UI 同步展示 Run 级 Token 汇总、按 Worker/模型分组小计及多轮执行明细（含完整中英文文案）。
+
+### Quick Install / 快速安装
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://github.com/netizen7777/castrun/releases/download/v1.0.2/install.sh | bash
+```
+
+**Windows (PowerShell 5.1+ / 7+):**
+
+```powershell
+irm https://github.com/netizen7777/castrun/releases/download/v1.0.2/install.ps1 | iex
+```
+
+**Direct Python Wheel / 直接安装 `.whl`（已内含预构建监控 UI）：**
+
+```bash
+pip install "https://github.com/netizen7777/castrun/releases/download/v1.0.2/castrun-1.0.2-py3-none-any.whl[all]"
+```
+
+### Release Assets / 发布产物说明
+
+| Artifact / 产物 | Purpose / 用途 |
+| :--- | :--- |
+| `install.sh` | One-line installer for macOS & Linux / macOS 与 Linux 一键安装脚本 |
+| `install.ps1` | One-line installer for Windows PowerShell / Windows 一键安装脚本 |
+| `castrun-v1.0.2.tar.gz` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for macOS & Linux / 完整离线包（Unix） |
+| `castrun-v1.0.2.zip` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for Windows / 完整离线包（Windows） |
+| `castrun-1.0.2-py3-none-any.whl` | Prebuilt Python wheel with bundled Monitor UI & locales / 含监控 UI 与双语包的 Python Wheel 包 |
+| `castrun-ide-1.0.2.vsix` | IDE extension for VS Code, Cursor, Antigravity & CodeBuddy / 编辑器扩展安装包 |
+| `SHA256SUMS.txt` | SHA-256 checksums for all release artifacts / 全部发行产物 SHA-256 校验清单 |
+
+### Requirements / 运行环境
+
+- **Python**: `3.11+` (core CLI has zero third-party dependencies; `mcp` / `admin` extras are optional)
+- **Platforms**: macOS, Linux, Windows (verified by automated smoke tests on Ubuntu, macOS, and Windows)
+- **Docs / 文档**: [README (English)](https://github.com/netizen7777/castrun/blob/v1.0.2/README.md) · [简体中文文档](https://github.com/netizen7777/castrun/blob/v1.0.2/README.zh-CN.md)
+
 ## [1.0.1] - 2026-12-25
 
 > **CastRun (`castrun`) v1.0.1 — patch release fixing Topbar Capsule Overlay target filtering and stale session cleanup across Antigravity Desktop and IDE hosts.**
