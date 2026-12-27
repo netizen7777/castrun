@@ -10,10 +10,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from castrun import platform_utils
 from castrun.config import DEFAULT_CONFIG, init_origin_config, save_config
 from castrun.engine import DispatcherEngine, _resolve_npm_registry_env
 from castrun.models import PlanSpec, TaskSpec
 from castrun.runners.base import ProcessResult
+from castrun.security import UnsafePathError
+from castrun.worktree import WorktreeManager
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -516,6 +519,349 @@ class TestWorktreeAndEngine(unittest.TestCase):
             self.assertEqual(recorded[1]["context_window"], "1m")
             self.assertEqual(recorded[1]["effort"], "max")
             self.assertEqual(recorded[1]["resume_session_id"], "cb-sess-1")
+
+    def test_bootstrap_worktree_auto_cow_monorepo_and_cow_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = root / "src-monorepo"
+            dst = root / "dst-wt"
+            src.mkdir()
+            dst.mkdir()
+
+            # Root + monorepo workspaces + fallback apps/ + ignored workspace
+            (src / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            (dst / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            (src / "pnpm-workspace.yaml").write_text(
+                "packages:\n  - 'packages/*'\n  - '!packages/ignored'\n",
+                encoding="utf-8",
+            )
+            (dst / "pnpm-workspace.yaml").write_text(
+                "packages:\n  - 'packages/*'\n  - '!packages/ignored'\n",
+                encoding="utf-8",
+            )
+            (src / ".castrun.json").write_text(
+                json.dumps({"cow_dirs": [".turbo", "build/cache"]}),
+                encoding="utf-8",
+            )
+
+            for rel in (
+                "node_modules",
+                "packages/web/node_modules",
+                "packages/ignored/node_modules",
+                "apps/admin/node_modules",
+                ".turbo",
+                "build/cache",
+            ):
+                d = src / rel
+                d.mkdir(parents=True)
+                (d / "marker.txt").write_text(rel, encoding="utf-8")
+
+            # Worktree contains workspace package dirs (tracked files), without node_modules yet
+            (dst / "packages" / "web").mkdir(parents=True)
+            (dst / "packages" / "ignored").mkdir(parents=True)
+            (dst / "apps" / "admin").mkdir(parents=True)
+
+            # Python .venv exists too and must NEVER be cloned
+            (src / ".venv" / "bin").mkdir(parents=True)
+            (dst / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+
+            cloned_pairs: list[tuple[Path, Path]] = []
+
+            def _fake_clone(s: Path | str, d: Path | str) -> tuple[bool, str]:
+                s_p, d_p = Path(s), Path(d)
+                cloned_pairs.append((s_p, d_p))
+                d_p.mkdir(parents=True, exist_ok=True)
+                return True, "apfs"
+
+            mgr = WorktreeManager(home_override=root / "home")
+            with (
+                patch.object(
+                    platform_utils,
+                    "probe_cow_support",
+                    return_value=platform_utils.CowProbeResult(True, "apfs", True, None),
+                ) as mock_probe,
+                patch.object(platform_utils, "cow_clone_dir", side_effect=_fake_clone),
+                patch.object(platform_utils, "create_dir_link") as mock_link,
+            ):
+                extra_env = mgr.bootstrap_worktree(src, dst, strategy="auto")
+
+            mock_probe.assert_called_once_with(src, dst)
+            mock_link.assert_not_called()
+            cloned_rels = [d.relative_to(dst).as_posix() for _, d in cloned_pairs]
+            self.assertEqual(
+                cloned_rels,
+                [
+                    "node_modules",
+                    "packages/web/node_modules",
+                    "apps/admin/node_modules",
+                    ".turbo",
+                    "build/cache",
+                ],
+            )
+            self.assertNotIn("packages/ignored/node_modules", cloned_rels)
+            self.assertNotIn(".venv", cloned_rels)
+            self.assertFalse((dst / ".venv").exists())
+            self.assertEqual(extra_env.get("VIRTUAL_ENV"), str(src / ".venv"))
+
+    def test_bootstrap_worktree_cow_fallback_and_partial_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            mgr = WorktreeManager(home_override=root / "home")
+
+            # Case A: CoW unsupported -> non-touches_pkg_json falls back to symlink; cow_dirs skipped
+            src_a = root / "src_a"
+            dst_a = root / "dst_a"
+            (src_a / "node_modules").mkdir(parents=True)
+            (src_a / "packages" / "ui" / "node_modules").mkdir(parents=True)
+            (src_a / ".turbo").mkdir(parents=True)
+            (src_a / ".castrun.json").write_text(json.dumps({"cow_dirs": [".turbo"]}), encoding="utf-8")
+            (dst_a / "packages" / "ui").mkdir(parents=True)
+            (dst_a / "package.json").write_text('{"name":"sample-app"}\n', encoding="utf-8")
+
+            with (
+                patch.object(
+                    platform_utils,
+                    "probe_cow_support",
+                    return_value=platform_utils.CowProbeResult(False, "none", False, "cross_volume"),
+                ),
+                patch.object(platform_utils, "cow_clone_dir") as mock_clone,
+                patch.object(platform_utils, "create_dir_link", return_value="symlink") as mock_link,
+            ):
+                mgr.bootstrap_worktree(src_a, dst_a, strategy="auto")
+
+            mock_clone.assert_not_called()
+            self.assertEqual(
+                [call.args for call in mock_link.call_args_list],
+                [
+                    (src_a / "node_modules", dst_a / "node_modules"),
+                    (src_a / "packages" / "ui" / "node_modules", dst_a / "packages" / "ui" / "node_modules"),
+                ],
+            )
+            self.assertFalse((dst_a / ".turbo").exists())
+
+            # Case B: CoW unsupported + touches_pkg_json + pnpm -> runs pnpm-offline, no symlink
+            src_b = root / "src_b"
+            dst_b = root / "dst_b"
+            (src_b / "node_modules").mkdir(parents=True)
+            dst_b.mkdir(parents=True)
+            (dst_b / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+
+            with (
+                patch.object(
+                    platform_utils,
+                    "probe_cow_support",
+                    return_value=platform_utils.CowProbeResult(False, "none", True, "cow_failed"),
+                ),
+                patch.object(platform_utils, "create_dir_link") as mock_link_b,
+                patch("castrun.worktree.subprocess.run") as mock_sub_b,
+            ):
+                mgr.bootstrap_worktree(src_b, dst_b, strategy="auto", owned_paths=["package.json"])
+
+            mock_link_b.assert_not_called()
+            mock_sub_b.assert_called_once()
+            self.assertEqual(
+                mock_sub_b.call_args[0][0],
+                ["pnpm", "install", "--offline", "--prefer-offline", "--ignore-scripts"],
+            )
+
+            # Case C: CoW supported, clone succeeds + touches_pkg_json + pnpm -> incremental pnpm-offline
+            src_c = root / "src_c"
+            dst_c = root / "dst_c"
+            (src_c / "node_modules").mkdir(parents=True)
+            dst_c.mkdir(parents=True)
+            (dst_c / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+
+            with (
+                patch.object(
+                    platform_utils,
+                    "probe_cow_support",
+                    return_value=platform_utils.CowProbeResult(True, "apfs", True, None),
+                ),
+                patch.object(platform_utils, "cow_clone_dir", return_value=(True, "apfs")) as mock_clone_c,
+                patch.object(platform_utils, "create_dir_link") as mock_link_c,
+                patch("castrun.worktree.subprocess.run") as mock_sub_c,
+            ):
+                mgr.bootstrap_worktree(src_c, dst_c, strategy="auto", owned_paths=["package.json"])
+
+            mock_clone_c.assert_called_once_with(src_c / "node_modules", dst_c / "node_modules")
+            mock_link_c.assert_not_called()
+            mock_sub_c.assert_called_once()
+
+            # Case D: CoW supported, single clone fails -> fallback to symlink when not touching package.json,
+            # but NO symlink fallback when touching package.json
+            src_d = root / "src_d"
+            dst_d1 = root / "dst_d1"
+            dst_d2 = root / "dst_d2"
+            (src_d / "node_modules").mkdir(parents=True)
+            dst_d1.mkdir(parents=True)
+            dst_d2.mkdir(parents=True)
+            (dst_d1 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            (dst_d2 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+
+            with (
+                patch.object(
+                    platform_utils,
+                    "probe_cow_support",
+                    return_value=platform_utils.CowProbeResult(True, "reflink", True, None),
+                ),
+                patch.object(platform_utils, "cow_clone_dir", return_value=(False, "cow_failed")),
+                patch.object(platform_utils, "create_dir_link", return_value="symlink") as mock_link_d1,
+            ):
+                mgr.bootstrap_worktree(src_d, dst_d1, strategy="cow")
+            mock_link_d1.assert_called_once_with(src_d / "node_modules", dst_d1 / "node_modules")
+
+            with (
+                patch.object(
+                    platform_utils,
+                    "probe_cow_support",
+                    return_value=platform_utils.CowProbeResult(True, "reflink", True, None),
+                ),
+                patch.object(platform_utils, "cow_clone_dir", return_value=(False, "cow_failed")),
+                patch.object(platform_utils, "create_dir_link") as mock_link_d2,
+                patch("castrun.worktree.subprocess.run") as mock_sub_d2,
+            ):
+                mgr.bootstrap_worktree(src_d, dst_d2, strategy="cow", owned_paths=["package.json"])
+            mock_link_d2.assert_not_called()
+            mock_sub_d2.assert_called_once()
+
+    def test_bootstrap_worktree_explicit_symlink_pnpm_offline_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            mgr = WorktreeManager(home_override=root / "home")
+
+            src = root / "src"
+            (src / "node_modules").mkdir(parents=True)
+
+            # symlink
+            dst_sym = root / "dst_sym"
+            dst_sym.mkdir()
+            (dst_sym / "package.json").write_text('{"name":"sample-app"}\n', encoding="utf-8")
+            with (
+                patch.object(platform_utils, "probe_cow_support") as mock_probe,
+                patch.object(platform_utils, "create_dir_link", return_value="symlink") as mock_link,
+            ):
+                mgr.bootstrap_worktree(src, dst_sym, strategy="symlink")
+            mock_probe.assert_not_called()
+            mock_link.assert_called_once_with(src / "node_modules", dst_sym / "node_modules")
+
+            # pnpm-offline
+            dst_pnpm = root / "dst_pnpm"
+            dst_pnpm.mkdir()
+            (dst_pnpm / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            with (
+                patch.object(platform_utils, "probe_cow_support") as mock_probe,
+                patch("castrun.worktree.subprocess.run") as mock_sub,
+            ):
+                mgr.bootstrap_worktree(src, dst_pnpm, strategy="pnpm-offline")
+            mock_probe.assert_not_called()
+            mock_sub.assert_called_once()
+
+            # none
+            dst_none = root / "dst_none"
+            dst_none.mkdir()
+            (dst_none / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            with (
+                patch.object(platform_utils, "probe_cow_support") as mock_probe,
+                patch.object(platform_utils, "create_dir_link") as mock_link,
+                patch("castrun.worktree.subprocess.run") as mock_sub,
+            ):
+                mgr.bootstrap_worktree(src, dst_none, strategy="none")
+            mock_probe.assert_not_called()
+            mock_link.assert_not_called()
+            mock_sub.assert_not_called()
+
+    def test_bootstrap_worktree_cow_dirs_security_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            outside = root / "outside_dir"
+            outside.mkdir()
+            mgr = WorktreeManager(home_override=root / "home")
+
+            bad_entries = [
+                "",
+                "   ",
+                "cache\x00dir",
+                "/tmp/abs-dir",
+                "../outside_dir",
+                "sub/../../outside_dir",
+            ]
+            for entry in bad_entries:
+                src = root / f"src_{abs(hash(entry))}"
+                dst = root / f"dst_{abs(hash(entry))}"
+                src.mkdir(exist_ok=True)
+                dst.mkdir(exist_ok=True)
+                (src / ".castrun.json").write_text(json.dumps({"cow_dirs": [entry]}), encoding="utf-8")
+                with self.assertRaises(UnsafePathError, msg=f"Expected UnsafePathError for {entry!r}"):
+                    mgr.bootstrap_worktree(src, dst, strategy="auto")
+
+            # Symlink in source chain
+            src_sym = root / "src_sym"
+            dst_sym = root / "dst_sym"
+            src_sym.mkdir()
+            dst_sym.mkdir()
+            (src_sym / "linked_cache").symlink_to(outside, target_is_directory=True)
+            (src_sym / ".castrun.json").write_text(json.dumps({"cow_dirs": ["linked_cache"]}), encoding="utf-8")
+            with self.assertRaises(UnsafePathError):
+                mgr.bootstrap_worktree(src_sym, dst_sym, strategy="auto")
+
+            # Symlink in destination chain
+            src_dsym = root / "src_dsym"
+            dst_dsym = root / "dst_dsym"
+            (src_dsym / "cache" / "sub").mkdir(parents=True)
+            dst_dsym.mkdir()
+            (dst_dsym / "cache").symlink_to(outside, target_is_directory=True)
+            (src_dsym / ".castrun.json").write_text(json.dumps({"cow_dirs": ["cache/sub"]}), encoding="utf-8")
+            with self.assertRaises(UnsafePathError):
+                mgr.bootstrap_worktree(src_dsym, dst_dsym, strategy="auto")
+
+    def test_bootstrap_worktree_monorepo_skips_symlink_and_escaping_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            outside = root / "outside_pkg"
+            (outside / "node_modules").mkdir(parents=True)
+
+            src = root / "src_mono"
+            dst = root / "dst_mono"
+            (src / "node_modules").mkdir(parents=True)
+            (src / "packages" / "safe" / "node_modules").mkdir(parents=True)
+            (src / "packages" / "sym_pkg").mkdir(parents=True)
+            (src / "packages" / "sym_pkg" / "node_modules").symlink_to(
+                outside / "node_modules", target_is_directory=True
+            )
+            (src / "packages" / "linked_dir").symlink_to(outside, target_is_directory=True)
+            (src / "package.json").write_text(
+                json.dumps({"name": "sample-mono", "workspaces": ["../outside_pkg", "packages/*"]}),
+                encoding="utf-8",
+            )
+            (dst / "packages" / "safe").mkdir(parents=True)
+            (dst / "packages" / "sym_pkg").mkdir(parents=True)
+            (dst / "package.json").write_text(
+                json.dumps({"name": "sample-mono", "workspaces": ["../outside_pkg", "packages/*"]}),
+                encoding="utf-8",
+            )
+
+            cloned: list[Path] = []
+
+            def _fake_clone(s: Path | str, d: Path | str) -> tuple[bool, str]:
+                cloned.append(Path(d))
+                Path(d).mkdir(parents=True, exist_ok=True)
+                return True, "apfs"
+
+            mgr = WorktreeManager(home_override=root / "home")
+            with (
+                patch.object(
+                    platform_utils,
+                    "probe_cow_support",
+                    return_value=platform_utils.CowProbeResult(True, "apfs", True, None),
+                ),
+                patch.object(platform_utils, "cow_clone_dir", side_effect=_fake_clone),
+            ):
+                mgr.bootstrap_worktree(src, dst, strategy="auto")
+
+            self.assertEqual(
+                [p.relative_to(dst).as_posix() for p in cloned],
+                ["node_modules", "packages/safe/node_modules"],
+            )
 
 
 if __name__ == "__main__":

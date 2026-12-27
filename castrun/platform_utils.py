@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+from dataclasses import dataclass
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -454,3 +456,174 @@ def configure_stdio_utf8() -> None:
                 reconfigure(encoding="utf-8", errors="replace")
             except (AttributeError, OSError, ValueError):
                 pass
+
+
+@dataclass(frozen=True)
+class CowProbeResult:
+    """Result of probing strict Copy-on-Write (CoW) clone support between two paths."""
+
+    supported: bool
+    backend: str  # "apfs" | "reflink" | "none"
+    same_device: bool
+    reason: str | None = None
+
+
+def _find_cow_probe_file(src_path: Path) -> Path | None:
+    """Locate an existing regular non-symlink file inside *src_path* (shallow search, read-only)."""
+    try:
+        if not src_path.is_symlink() and src_path.is_file():
+            return src_path
+        if not src_path.is_dir():
+            return None
+    except OSError:
+        return None
+
+    subdirs: list[Path] = []
+    skipped_dirs = {".git", "node_modules", ".venv"}
+    try:
+        with os.scandir(src_path) as it:
+            for entry in it:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        return Path(entry.path)
+                    if (
+                        len(subdirs) < 32
+                        and entry.name not in skipped_dirs
+                        and entry.is_dir(follow_symlinks=False)
+                    ):
+                        subdirs.append(Path(entry.path))
+                except OSError:
+                    continue
+    except OSError:
+        return None
+
+    for subdir in subdirs:
+        try:
+            with os.scandir(subdir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            return Path(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return None
+
+
+def _cleanup_cow_partial(dst_path: Path) -> None:
+    """Remove a partial non-symlink CoW clone destination without following links."""
+    try:
+        if not os.path.lexists(dst_path):
+            return
+        if is_dir_link(dst_path):
+            return
+        if dst_path.is_dir():
+            shutil.rmtree(dst_path, ignore_errors=True)
+        else:
+            dst_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def probe_cow_support(src_dir: Path | str, dst_parent_dir: Path | str) -> CowProbeResult:
+    """Probe whether strict Copy-on-Write cloning is supported from *src_dir* into *dst_parent_dir*.
+
+    Never writes any file into *src_dir*.
+    """
+    if is_windows():
+        return CowProbeResult(False, "none", False, "unsupported_os")
+
+    src = Path(src_dir)
+    dst_parent = Path(dst_parent_dir)
+    try:
+        src_stat = os.stat(src)
+        dst_stat = os.stat(dst_parent)
+    except OSError:
+        return CowProbeResult(False, "none", False, "stat_failed")
+
+    if src_stat.st_dev != dst_stat.st_dev:
+        return CowProbeResult(False, "none", False, "cross_volume")
+
+    if sys.platform == "darwin":
+        backend = "apfs"
+        cmd_prefix = ["cp", "-c"]
+    elif sys.platform.startswith("linux"):
+        backend = "reflink"
+        cmd_prefix = ["cp", "--reflink=always"]
+    else:
+        return CowProbeResult(False, "none", True, "unsupported_os")
+
+    probe_src = _find_cow_probe_file(src)
+    created_temp_src = False
+    stamp = f"{os.getpid()}.{time.monotonic_ns()}"
+    if probe_src is None:
+        probe_src = dst_parent / f".castrun-cow-probe-src.{stamp}"
+        try:
+            probe_src.write_bytes(b"castrun-cow-probe\n")
+            created_temp_src = True
+        except OSError:
+            return CowProbeResult(False, "none", True, "no_probe_file")
+
+    probe_dst = dst_parent / f".castrun-cow-probe-dst.{stamp}"
+    try:
+        res = subprocess.run(
+            [*cmd_prefix, str(probe_src), str(probe_dst)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return CowProbeResult(False, "none", True, "cow_failed")
+    finally:
+        _cleanup_cow_partial(probe_dst)
+        if created_temp_src:
+            _cleanup_cow_partial(probe_src)
+
+    if res.returncode == 0:
+        return CowProbeResult(True, backend, True, None)
+    return CowProbeResult(False, "none", True, "cow_failed")
+
+
+def cow_clone_dir(src: Path | str, dst: Path | str) -> tuple[bool, str]:
+    """Strictly CoW-clone directory *src* to non-existent *dst* without physical-copy fallback."""
+    if is_windows():
+        return False, "unsupported_os"
+
+    if sys.platform == "darwin":
+        backend = "apfs"
+        cmd_prefix = ["cp", "-cR"]
+    elif sys.platform.startswith("linux"):
+        backend = "reflink"
+        cmd_prefix = ["cp", "--reflink=always", "-a"]
+    else:
+        return False, "unsupported_os"
+
+    src_path = Path(src)
+    dst_path = Path(dst)
+    if os.path.lexists(dst_path):
+        return False, f"Destination already exists: {dst_path}"
+    if is_dir_link(src_path) or not src_path.is_dir():
+        return False, f"Source is not a real directory: {src_path}"
+
+    try:
+        res = subprocess.run(
+            [*cmd_prefix, str(src_path), str(dst_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _cleanup_cow_partial(dst_path)
+        return False, str(exc)
+
+    if res.returncode != 0:
+        _cleanup_cow_partial(dst_path)
+        detail = (res.stderr or res.stdout).strip() or f"cp exited with code {res.returncode}"
+        return False, detail
+    return True, backend

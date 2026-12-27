@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import shutil
 import subprocess
@@ -24,6 +25,298 @@ from .security import (
     validate_safe_id,
     validate_safe_repo_name,
 )
+
+
+_FALLBACK_WORKSPACE_GLOBS: tuple[str, ...] = (
+    "packages/*",
+    "apps/*",
+    "services/*",
+    "libs/*",
+)
+_PRUNE_SCAN_DIRS: frozenset[str] = frozenset({"node_modules", ".git", ".venv"})
+
+
+def _resolve_safe_rel_pair(
+    src: Path,
+    dst: Path,
+    raw_rel: Any,
+    *,
+    field_name: str,
+) -> tuple[Path, Path]:
+    """Validate a relative repo entry (copy_files / cow_dirs) against traversal and symlinks."""
+    rel_str = str(raw_rel or "").strip()
+    if (
+        not rel_str
+        or "\x00" in rel_str
+        or rel_str.startswith(("/", "\\"))
+        or Path(rel_str).is_absolute()
+        or ".." in Path(rel_str).parts
+    ):
+        raise UnsafePathError(f"Unsafe {field_name} entry in .castrun.json: {raw_rel!r}")
+    rel_parts = Path(rel_str).parts
+    cur_src = src
+    cur_dst = dst
+    for part in rel_parts:
+        cur_src = cur_src / part
+        cur_dst = cur_dst / part
+        if cur_src.is_symlink() or platform_utils.is_dir_link(cur_src):
+            raise UnsafePathError(f"Symlink not allowed in {field_name} source: {raw_rel!r}")
+        if cur_dst.is_symlink() or platform_utils.is_dir_link(cur_dst):
+            raise UnsafePathError(f"Symlink not allowed in {field_name} destination: {raw_rel!r}")
+    src_p = assert_safe_path(ensure_within_dir(src, cur_src, label=f"{field_name}_src"))
+    dst_p = assert_safe_path(ensure_within_dir(dst, cur_dst, label=f"{field_name}_dst"))
+    return src_p, dst_p
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    if text[0] in ("'", '"'):
+        quote = text[0]
+        end = text.find(quote, 1)
+        if end != -1:
+            return text[1:end].strip()
+        return text[1:].strip()
+    if "#" in text:
+        text = text.split("#", 1)[0].strip()
+    return text
+
+
+def _split_workspace_patterns(raw_items: list[str]) -> tuple[list[str], list[str]]:
+    includes: list[str] = []
+    excludes: list[str] = []
+    for item in raw_items:
+        cleaned = str(item or "").strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith("!"):
+            pat = cleaned[1:].strip().lstrip("./").rstrip("/")
+            if pat:
+                excludes.append(pat)
+        else:
+            pat = cleaned.lstrip("./").rstrip("/")
+            if pat:
+                includes.append(pat)
+    return includes, excludes
+
+
+def _parse_pnpm_workspace_yaml(yaml_path: Path) -> tuple[list[str], list[str]]:
+    """Minimal stdlib parser for the `packages:` list in pnpm-workspace.yaml."""
+    try:
+        if yaml_path.is_symlink() or not yaml_path.is_file():
+            return [], []
+        content = yaml_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return [], []
+
+    raw_items: list[str] = []
+    in_packages = False
+    packages_indent = 0
+    for raw_line in content.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if not in_packages:
+            if stripped.startswith("packages:"):
+                rest = stripped[len("packages:") :].strip()
+                if rest.startswith("#"):
+                    rest = ""
+                if rest.startswith("[") and "]" in rest:
+                    inner = rest[1 : rest.index("]")]
+                    for token in inner.split(","):
+                        val = _strip_yaml_scalar(token)
+                        if val:
+                            raw_items.append(val)
+                    return _split_workspace_patterns(raw_items)
+                in_packages = True
+                packages_indent = indent
+            continue
+
+        if indent <= packages_indent and not stripped.startswith("-"):
+            break
+        if stripped.startswith("-"):
+            val = _strip_yaml_scalar(stripped[1:])
+            if val:
+                raw_items.append(val)
+    return _split_workspace_patterns(raw_items)
+
+
+def _parse_package_json_workspaces(pkg_json_path: Path) -> tuple[list[str], list[str]]:
+    try:
+        if pkg_json_path.is_symlink() or not pkg_json_path.is_file():
+            return [], []
+        data = json.loads(pkg_json_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return [], []
+
+    if not isinstance(data, dict):
+        return [], []
+    workspaces = data.get("workspaces")
+    if isinstance(workspaces, dict):
+        workspaces = workspaces.get("packages")
+    if not isinstance(workspaces, list):
+        return [], []
+    raw_items = [str(item) for item in workspaces if isinstance(item, str)]
+    return _split_workspace_patterns(raw_items)
+
+
+def _is_safe_chain_within(base: Path, rel_path: Path, *, label: str) -> Path | None:
+    """Return resolved path if every segment under *base* is non-symlink and stays within *base*."""
+    cur = base
+    for part in rel_path.parts:
+        if part in ("", ".", "..") or "\x00" in part:
+            return None
+        cur = cur / part
+        try:
+            if cur.is_symlink() or platform_utils.is_dir_link(cur):
+                return None
+        except OSError:
+            return None
+    try:
+        return ensure_within_dir(base, cur, label=label)
+    except (UnsafePathError, OSError):
+        return None
+
+
+def _matches_workspace_exclude(rel_posix: str, excludes: list[str]) -> bool:
+    for pat in excludes:
+        norm = pat.lstrip("./").rstrip("/")
+        if not norm:
+            continue
+        if norm.endswith("/**"):
+            prefix = norm[:-3].rstrip("/")
+            if rel_posix == prefix or rel_posix.startswith(prefix + "/"):
+                return True
+        if fnmatch.fnmatch(rel_posix, norm):
+            return True
+    return False
+
+
+def _expand_workspace_dirs(
+    src: Path,
+    includes: list[str],
+    excludes: list[str],
+) -> list[Path]:
+    """Safely expand workspace directory globs inside *src*, skipping symlinks and escapes."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for raw_pat in includes:
+        pat = raw_pat.strip().lstrip("./").rstrip("/")
+        if (
+            not pat
+            or "\x00" in pat
+            or pat.startswith(("/", "\\"))
+            or Path(pat).is_absolute()
+            or ".." in Path(pat).parts
+        ):
+            continue
+
+        candidates: list[Path] = []
+        if "**" in pat:
+            for dirpath, dirnames, _filenames in os.walk(src, followlinks=False):
+                dir_p = Path(dirpath)
+                dirnames[:] = [
+                    d
+                    for d in sorted(dirnames)
+                    if d not in _PRUNE_SCAN_DIRS
+                    and not (dir_p / d).is_symlink()
+                    and not platform_utils.is_dir_link(dir_p / d)
+                ]
+                for d in dirnames:
+                    cand = dir_p / d
+                    try:
+                        rel_posix = cand.relative_to(src).as_posix()
+                    except ValueError:
+                        continue
+                    if fnmatch.fnmatch(rel_posix, pat):
+                        candidates.append(cand)
+        else:
+            try:
+                candidates = sorted(src.glob(pat))
+            except OSError:
+                candidates = []
+
+        for cand in candidates:
+            try:
+                rel_pkg = cand.relative_to(src)
+            except ValueError:
+                continue
+            if not rel_pkg.parts or any(part in _PRUNE_SCAN_DIRS for part in rel_pkg.parts):
+                continue
+            if _matches_workspace_exclude(rel_pkg.as_posix(), excludes):
+                continue
+            safe_pkg = _is_safe_chain_within(src, rel_pkg, label="workspace_pkg")
+            if safe_pkg is None or not safe_pkg.is_dir():
+                continue
+            if rel_pkg not in seen:
+                seen.add(rel_pkg)
+                found.append(rel_pkg)
+    return found
+
+
+def _discover_node_modules_rel_paths(src: Path, dst: Path) -> list[Path]:
+    """Discover root and monorepo sub-package node_modules relative paths safely."""
+    discovered: list[Path] = []
+    seen: set[Path] = set()
+
+    # 1) Root node_modules
+    root_nm_rel = Path("node_modules")
+    safe_root_src = _is_safe_chain_within(src, root_nm_rel, label="node_modules_src")
+    if safe_root_src is not None and safe_root_src.is_dir():
+        if not platform_utils.is_dir_link(dst / root_nm_rel):
+            discovered.append(root_nm_rel)
+            seen.add(root_nm_rel)
+
+    # 2) Monorepo sub-package node_modules
+    includes: list[str] = []
+    excludes: list[str] = []
+
+    ws_yaml = dst / "pnpm-workspace.yaml"
+    if not ws_yaml.is_file():
+        ws_yaml = src / "pnpm-workspace.yaml"
+    y_inc, y_exc = _parse_pnpm_workspace_yaml(ws_yaml)
+    includes.extend(y_inc)
+    excludes.extend(y_exc)
+
+    pkg_json = dst / "package.json"
+    if not pkg_json.is_file():
+        pkg_json = src / "package.json"
+    p_inc, p_exc = _parse_package_json_workspaces(pkg_json)
+    includes.extend(p_inc)
+    excludes.extend(p_exc)
+
+    includes.extend(_FALLBACK_WORKSPACE_GLOBS)
+
+    for rel_pkg in _expand_workspace_dirs(src, includes, excludes):
+        rel_nm = rel_pkg / "node_modules"
+        if rel_nm in seen:
+            continue
+        safe_src_nm = _is_safe_chain_within(src, rel_nm, label="workspace_node_modules_src")
+        if safe_src_nm is None or not safe_src_nm.is_dir():
+            continue
+        safe_dst_pkg = _is_safe_chain_within(dst, rel_pkg, label="workspace_pkg_dst")
+        if safe_dst_pkg is None or not safe_dst_pkg.is_dir():
+            continue
+        if platform_utils.is_dir_link(dst / rel_nm):
+            continue
+        discovered.append(rel_nm)
+        seen.add(rel_nm)
+
+    return discovered
+
+
+def _run_pnpm_offline_install(dst: Path) -> None:
+    subprocess.run(
+        ["pnpm", "install", "--offline", "--prefer-offline", "--ignore-scripts"],
+        cwd=str(dst),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
 
 
 def _git(repo_path: Path | str, args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -279,60 +572,75 @@ class WorktreeManager:
                     copy_sanitized_env_file(item, target)
 
         for raw_rel in override.get("copy_files", []):
-            rel_str = str(raw_rel or "").strip()
-            if (
-                not rel_str
-                or "\x00" in rel_str
-                or rel_str.startswith(("/", "\\"))
-                or Path(rel_str).is_absolute()
-                or ".." in Path(rel_str).parts
-            ):
-                raise UnsafePathError(f"Unsafe copy_files entry in .castrun.json: {raw_rel!r}")
-            rel_parts = Path(rel_str).parts
-            cur_src = src
-            cur_dst = dst
-            for part in rel_parts:
-                cur_src = cur_src / part
-                cur_dst = cur_dst / part
-                if cur_src.is_symlink():
-                    raise UnsafePathError(f"Symlink not allowed in copy_files source: {raw_rel!r}")
-                if cur_dst.is_symlink():
-                    raise UnsafePathError(f"Symlink not allowed in copy_files destination: {raw_rel!r}")
-            src_f = assert_safe_path(ensure_within_dir(src, cur_src, label="copy_files_src"))
-            dst_f = assert_safe_path(ensure_within_dir(dst, cur_dst, label="copy_files_dst"))
+            src_f, dst_f = _resolve_safe_rel_pair(src, dst, raw_rel, field_name="copy_files")
             if src_f.is_file() and not dst_f.exists():
                 dst_f.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_f, dst_f)
+
+        safe_cow_dirs: list[tuple[tuple[str, ...], Path, Path]] = []
+        raw_cow_dirs = override.get("cow_dirs") or []
+        for raw_rel in raw_cow_dirs:
+            src_d, dst_d = _resolve_safe_rel_pair(src, dst, raw_rel, field_name="cow_dirs")
+            rel_parts = Path(str(raw_rel).strip()).parts
+            if rel_parts and rel_parts[0] == ".venv":
+                continue
+            safe_cow_dirs.append((rel_parts, src_d, dst_d))
 
         touches_pkg_json = any(
             Path(p).name == "package.json" or p.rstrip("/") == "package.json"
             for p in (owned_paths or [])
         )
 
+        is_pnpm = (dst / "pnpm-lock.yaml").is_file()
+        is_node = (
+            is_pnpm
+            or (dst / "package-lock.json").is_file()
+            or (dst / "yarn.lock").is_file()
+            or (dst / "package.json").is_file()
+        )
+
+        cow_probe: platform_utils.CowProbeResult | None = None
+        if effective_strategy in ("auto", "cow") and (is_node or safe_cow_dirs):
+            cow_probe = platform_utils.probe_cow_support(src, dst)
+
         # Node / Vue3 / TS projects
-        if (dst / "pnpm-lock.yaml").is_file() and effective_strategy != "none":
-            use_offline = effective_strategy == "pnpm-offline" or (
-                effective_strategy == "auto" and touches_pkg_json
-            )
-            if use_offline:
-                subprocess.run(
-                    ["pnpm", "install", "--offline", "--prefer-offline", "--ignore-scripts"],
-                    cwd=str(dst),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
-            elif (src / "node_modules").exists() and not (dst / "node_modules").exists():
-                platform_utils.create_dir_link(src / "node_modules", dst / "node_modules")
-        elif (
-            ((dst / "package-lock.json").is_file() or (dst / "yarn.lock").is_file() or (dst / "package.json").is_file())
-            and effective_strategy in ("auto", "symlink")
-            and (src / "node_modules").exists()
-            and not (dst / "node_modules").exists()
-        ):
-            platform_utils.create_dir_link(src / "node_modules", dst / "node_modules")
+        if is_node and effective_strategy != "none":
+            if effective_strategy == "pnpm-offline":
+                if is_pnpm:
+                    _run_pnpm_offline_install(dst)
+            elif effective_strategy == "symlink":
+                for rel_nm in _discover_node_modules_rel_paths(src, dst):
+                    dst_nm = dst / rel_nm
+                    if not os.path.lexists(dst_nm):
+                        platform_utils.create_dir_link(src / rel_nm, dst_nm)
+            elif effective_strategy in ("auto", "cow"):
+                nm_rel_paths = _discover_node_modules_rel_paths(src, dst)
+                if cow_probe is not None and cow_probe.supported:
+                    for rel_nm in nm_rel_paths:
+                        src_nm = src / rel_nm
+                        dst_nm = dst / rel_nm
+                        if os.path.lexists(dst_nm):
+                            continue
+                        ok, _err = platform_utils.cow_clone_dir(src_nm, dst_nm)
+                        if not ok and not touches_pkg_json:
+                            platform_utils.create_dir_link(src_nm, dst_nm)
+                    if touches_pkg_json and is_pnpm:
+                        _run_pnpm_offline_install(dst)
+                else:
+                    if is_pnpm and touches_pkg_json:
+                        _run_pnpm_offline_install(dst)
+                    else:
+                        for rel_nm in nm_rel_paths:
+                            dst_nm = dst / rel_nm
+                            if not os.path.lexists(dst_nm):
+                                platform_utils.create_dir_link(src / rel_nm, dst_nm)
+
+        # Optional .castrun.json cow_dirs (strict CoW only; silently skipped when unsupported)
+        if effective_strategy in ("auto", "cow") and cow_probe is not None and cow_probe.supported:
+            for _rel_parts, src_d, dst_d in safe_cow_dirs:
+                if src_d.is_dir() and not os.path.lexists(dst_d):
+                    dst_d.parent.mkdir(parents=True, exist_ok=True)
+                    platform_utils.cow_clone_dir(src_d, dst_d)
 
         # Python projects: only prepend repo .venv/bin to PATH when repo hooks are trusted
         # so untrusted repos cannot hijack worker/git binaries via .venv/bin.

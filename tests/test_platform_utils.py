@@ -433,3 +433,255 @@ def test_configure_stdio_utf8_reconfigures_cp1252_streams() -> None:
 
     assert out_buf.getvalue().decode("utf-8") == "已安装版本: v0.1.1\n"
     assert err_buf.getvalue().decode("utf-8") == "警告: 测试\n"
+
+
+def test_probe_cow_support_windows_returns_unsupported_os(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "sample.txt").write_text("hello", encoding="utf-8")
+
+    with (
+        patch.object(platform_utils, "is_windows", return_value=True),
+        patch("castrun.platform_utils.subprocess.run") as mock_run,
+    ):
+        res = platform_utils.probe_cow_support(src, dst)
+
+    assert res == platform_utils.CowProbeResult(
+        supported=False,
+        backend="none",
+        same_device=False,
+        reason="unsupported_os",
+    )
+    mock_run.assert_not_called()
+
+
+def test_probe_cow_support_cross_volume_returns_cross_volume(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+
+    def _fake_stat(path: Path | str, *args, **kwargs):
+        p = Path(path)
+        if p == src:
+            return SimpleNamespace(st_dev=1001)
+        if p == dst:
+            return SimpleNamespace(st_dev=2002)
+        return os.stat(path)
+
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch("castrun.platform_utils.os.stat", side_effect=_fake_stat),
+        patch("castrun.platform_utils.subprocess.run") as mock_run,
+    ):
+        res = platform_utils.probe_cow_support(src, dst)
+
+    assert res == platform_utils.CowProbeResult(
+        supported=False,
+        backend="none",
+        same_device=False,
+        reason="cross_volume",
+    )
+    mock_run.assert_not_called()
+
+
+def test_probe_cow_support_darwin_apfs_and_no_writes_to_src(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    (src / "nested").mkdir(parents=True)
+    dst.mkdir()
+    probe_file = src / "nested" / "marker.txt"
+    probe_file.write_text("immutable-src", encoding="utf-8")
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        # Simulate cp creating the probe target file
+        Path(cmd[-1]).write_text("cloned", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch.object(sys, "platform", "darwin"),
+        patch("castrun.platform_utils.subprocess.run", side_effect=_fake_run),
+    ):
+        res = platform_utils.probe_cow_support(src, dst)
+
+    assert res == platform_utils.CowProbeResult(
+        supported=True,
+        backend="apfs",
+        same_device=True,
+        reason=None,
+    )
+    assert len(captured_cmds) == 1
+    assert captured_cmds[0][:3] == ["cp", "-c", str(probe_file)]
+    assert Path(captured_cmds[0][3]).parent == dst
+    # Source directory remained untouched and destination temporary probe was cleaned up
+    assert sorted(p.relative_to(src).as_posix() for p in src.rglob("*")) == ["nested", "nested/marker.txt"]
+    assert list(dst.iterdir()) == []
+
+
+def test_probe_cow_support_linux_reflink_empty_src_and_failures(tmp_path: Path) -> None:
+    src = tmp_path / "empty_src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_ok(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        assert Path(cmd[2]).parent == dst
+        assert Path(cmd[3]).parent == dst
+        Path(cmd[3]).write_bytes(b"ok")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch.object(sys, "platform", "linux"),
+        patch("castrun.platform_utils.subprocess.run", side_effect=_fake_ok),
+    ):
+        res_ok = platform_utils.probe_cow_support(src, dst)
+
+    assert res_ok == platform_utils.CowProbeResult(
+        supported=True,
+        backend="reflink",
+        same_device=True,
+        reason=None,
+    )
+    assert captured_cmds[0][:2] == ["cp", "--reflink=always"]
+    assert list(src.iterdir()) == []
+    assert list(dst.iterdir()) == []
+
+    # Failure returns cow_failed and cleans up temporary files
+    fail_res = subprocess.CompletedProcess(["cp"], 1, "", "Operation not supported")
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch.object(sys, "platform", "linux"),
+        patch("castrun.platform_utils.subprocess.run", return_value=fail_res),
+    ):
+        res_fail = platform_utils.probe_cow_support(src, dst)
+
+    assert res_fail == platform_utils.CowProbeResult(
+        supported=False,
+        backend="none",
+        same_device=True,
+        reason="cow_failed",
+    )
+    assert list(src.iterdir()) == []
+    assert list(dst.iterdir()) == []
+
+    # Other POSIX OS returns unsupported_os
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch.object(sys, "platform", "freebsd14"),
+        patch("castrun.platform_utils.subprocess.run") as mock_run,
+    ):
+        res_other = platform_utils.probe_cow_support(src, dst)
+
+    assert not res_other.supported
+    assert res_other.backend == "none"
+    assert res_other.reason == "unsupported_os"
+    mock_run.assert_not_called()
+
+
+def test_cow_clone_dir_commands_and_cleanup_on_failure(tmp_path: Path) -> None:
+    src = tmp_path / "src_nm"
+    src.mkdir()
+    (src / "pkg.json").write_text('{"name":"demo"}', encoding="utf-8")
+
+    # macOS command
+    dst_mac = tmp_path / "dst_mac"
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch.object(sys, "platform", "darwin"),
+        patch(
+            "castrun.platform_utils.subprocess.run",
+            return_value=subprocess.CompletedProcess(["cp"], 0, "", ""),
+        ) as mock_run,
+    ):
+        ok, _msg = platform_utils.cow_clone_dir(src, dst_mac)
+    assert ok
+    assert mock_run.call_args[0][0] == ["cp", "-cR", str(src), str(dst_mac)]
+
+    # Linux command
+    dst_linux = tmp_path / "dst_linux"
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch.object(sys, "platform", "linux"),
+        patch(
+            "castrun.platform_utils.subprocess.run",
+            return_value=subprocess.CompletedProcess(["cp"], 0, "", ""),
+        ) as mock_run,
+    ):
+        ok, _msg = platform_utils.cow_clone_dir(src, dst_linux)
+    assert ok
+    assert mock_run.call_args[0][0] == ["cp", "--reflink=always", "-a", str(src), str(dst_linux)]
+
+    # Windows unsupported
+    dst_win = tmp_path / "dst_win"
+    with (
+        patch.object(platform_utils, "is_windows", return_value=True),
+        patch("castrun.platform_utils.subprocess.run") as mock_run,
+    ):
+        ok, reason = platform_utils.cow_clone_dir(src, dst_win)
+    assert not ok
+    assert reason == "unsupported_os"
+    mock_run.assert_not_called()
+
+    # Existing destination is rejected
+    existing_dst = tmp_path / "existing_dst"
+    existing_dst.mkdir()
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch.object(sys, "platform", "darwin"),
+        patch("castrun.platform_utils.subprocess.run") as mock_run,
+    ):
+        ok, err = platform_utils.cow_clone_dir(src, existing_dst)
+    assert not ok
+    assert "exists" in err.lower()
+    mock_run.assert_not_called()
+
+    # Partial destination is cleaned up on non-zero exit
+    partial_dst = tmp_path / "partial_dst"
+
+    def _fail_with_partial(cmd, **kwargs):
+        partial_dst.mkdir(parents=True, exist_ok=True)
+        (partial_dst / "half.txt").write_text("partial", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 1, "", "clonefile failed: ENOTSUP")
+
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch.object(sys, "platform", "darwin"),
+        patch("castrun.platform_utils.subprocess.run", side_effect=_fail_with_partial),
+    ):
+        ok, err = platform_utils.cow_clone_dir(src, partial_dst)
+    assert not ok
+    assert "ENOTSUP" in err
+    assert not os.path.lexists(partial_dst)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Real APFS CoW test runs on macOS")
+def test_cow_real_apfs_clone_isolation_on_macos(tmp_path: Path) -> None:
+    src_repo = tmp_path / "repo"
+    dst_wt = tmp_path / "wt"
+    src_nm = src_repo / "node_modules" / "demo-pkg"
+    src_nm.mkdir(parents=True)
+    dst_wt.mkdir()
+    (src_nm / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+
+    probe = platform_utils.probe_cow_support(src_repo, dst_wt)
+    if not probe.supported:
+        pytest.skip(f"Filesystem at tmp_path does not support APFS CoW: {probe.reason}")
+
+    assert probe.backend == "apfs"
+    dst_nm = dst_wt / "node_modules"
+    ok, err = platform_utils.cow_clone_dir(src_repo / "node_modules", dst_nm)
+    assert ok, err
+    assert (dst_nm / "demo-pkg" / "index.js").read_text(encoding="utf-8") == "module.exports = 1;\n"
+    # Mutating clone must not mutate original
+    (dst_nm / "demo-pkg" / "index.js").write_text("module.exports = 2;\n", encoding="utf-8")
+    assert (src_nm / "index.js").read_text(encoding="utf-8") == "module.exports = 1;\n"

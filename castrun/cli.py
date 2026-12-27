@@ -29,6 +29,7 @@ from .config import (
     resolve_role_label,
 )
 from .context_adapters import analyze_plan_risks, split_plan_risks
+from .doctor import format_doctor_report, run_doctor
 from .engine import DispatcherEngine, _tasks_to_rerun, adapt_npx_command, validate_dev_server_url
 from .i18n import get_runtime_lang, normalize_lang, set_runtime_lang, t
 from .installer import (
@@ -2612,6 +2613,20 @@ def _cmd_overlay_authorize_host(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    report = run_doctor(
+        workspace=args.workspace,
+        live=bool(args.live),
+        origin=origin,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(format_doctor_report(report))
+    return 0 if report.get("ok") else 1
+
+
 def _cmd_self_uninstall(args: argparse.Namespace) -> int:
     purge = bool(args.purge)
     dry_run = bool(args.dry_run)
@@ -2713,6 +2728,31 @@ def build_parser() -> argparse.ArgumentParser:
     _add_origin_arg(p_disc)
     _add_lang_arg(p_disc, suppress_default=True)
     p_disc.set_defaults(func=_cmd_discover)
+
+    p_doc = sub.add_parser(
+        "doctor",
+        help=t("cli.argparse.doctor.help"),
+        description=t("cli.argparse.doctor.help"),
+    )
+    p_doc.add_argument(
+        "workspace",
+        nargs="?",
+        default=None,
+        help=t("cli.argparse.doctor.workspace"),
+    )
+    p_doc.add_argument(
+        "--live",
+        action="store_true",
+        help=t("cli.argparse.doctor.live"),
+    )
+    p_doc.add_argument(
+        "--json",
+        action="store_true",
+        help=t("cli.argparse.doctor.json"),
+    )
+    _add_origin_arg(p_doc)
+    _add_lang_arg(p_doc, suppress_default=True)
+    p_doc.set_defaults(func=_cmd_doctor)
 
     p_models = sub.add_parser(
         "models",
