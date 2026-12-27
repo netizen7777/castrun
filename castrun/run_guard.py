@@ -432,14 +432,24 @@ def _find_manifest_conflicts(
                 continue
 
             pid = _read_pid_file(run_dir / "runner.pid")
-            if pid is None or not platform_utils.pid_alive(pid):
-                continue
+            pid_is_live = pid is not None and platform_utils.pid_alive(pid)
 
             try:
-                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                raw_text = manifest_path.read_text(encoding="utf-8")
+                if not pid_is_live and "needs_input" not in raw_text:
+                    continue
+                raw = json.loads(raw_text)
                 if not isinstance(raw, dict):
                     continue
-                if str(raw.get("status") or "").strip() not in ACTIVE_RUN_STATUSES:
+                raw_status = str(raw.get("status") or "").strip()
+                raw_results = raw.get("results")
+                has_task_needs_input = isinstance(raw_results, dict) and any(
+                    isinstance(v, dict) and str(v.get("status") or "").strip() == "needs_input"
+                    for v in raw_results.values()
+                )
+                is_needs_input = raw_status == "needs_input" or has_task_needs_input
+                is_active_live = pid_is_live and raw_status in ACTIVE_RUN_STATUSES
+                if not is_active_live and not is_needs_input:
                     continue
                 manifest = RunManifest.from_dict(raw)
             except Exception:
@@ -455,11 +465,35 @@ def _find_manifest_conflicts(
                 except Exception:
                     origin_configs[origin_name] = DEFAULT_CONFIG
 
+            scope_task_ids: set[str] | None = None
+            if not is_active_live:
+                needs_input_tids = {
+                    tid for tid, res in manifest.results.items() if res.status == "needs_input"
+                }
+                if needs_input_tids:
+                    scope_task_ids = needs_input_tids
+                else:
+                    terminal_statuses = {
+                        "completed",
+                        "failed",
+                        "verify_failed",
+                        "skipped",
+                        "cancelled",
+                    }
+                    scope_task_ids = {
+                        t.id
+                        for t in manifest.plan.tasks
+                        if manifest.results.get(t.id) is None
+                        or manifest.results[t.id].status not in terminal_statuses
+                    }
+
             direct_repos = collect_direct_write_repos(
                 manifest.plan,
                 manifest.routes,
                 origin_configs[origin_name],
+                task_ids=scope_task_ids,
             )
+            conflict_pid = pid if pid_is_live else None
             for repo_path in direct_repos:
                 rkey = _repo_path_key(repo_path)
                 if rkey not in target_map:
@@ -474,7 +508,7 @@ def _find_manifest_conflicts(
                         run_id=manifest.run_id,
                         run_name=manifest.run_name,
                         origin=origin_name,
-                        pid=pid,
+                        pid=conflict_pid,
                         source="manifest",
                     )
                 )

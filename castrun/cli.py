@@ -321,6 +321,108 @@ def _build_qa_handoff_section(manifest: Any) -> list[str]:
     return section
 
 
+def _normalize_pending_question(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if hasattr(raw, "to_dict") and callable(raw.to_dict):
+        data = raw.to_dict()
+    elif isinstance(raw, dict):
+        data = dict(raw)
+    else:
+        return None
+    question = str(data.get("question") or "").strip()
+    if not question:
+        return None
+    return data
+
+
+def _waiting_needs_input_task_ids(manifest: Any) -> list[str]:
+    ordered_plan_ids = [t_spec.id for t_spec in manifest.plan.tasks]
+    waiting_ids: list[str] = [
+        tid
+        for tid in ordered_plan_ids
+        if (r := manifest.results.get(tid)) is not None and r.status == "needs_input"
+    ]
+    for tid, r in manifest.results.items():
+        if r.status == "needs_input" and tid not in waiting_ids:
+            waiting_ids.append(tid)
+    return waiting_ids
+
+
+def _format_pending_question_lines(
+    run_id: str,
+    task_id: str,
+    pending_question: Any,
+    *,
+    origin: str | None = None,
+    indent: str = "",
+) -> list[str]:
+    origin_suffix = _origin_flag(origin)
+    pq = _normalize_pending_question(pending_question)
+    if pq is None:
+        return [
+            f"{indent}[NEEDS_INPUT] {task_id}",
+            f"{indent}  "
+            + t(
+                "cli.reply.hint_cmd",
+                run_id=run_id,
+                task_id=task_id,
+                origin_suffix=origin_suffix,
+            ),
+        ]
+
+    round_num = int(pq.get("round") or 1)
+    question_text = str(pq.get("question") or "").strip()
+    context_text = str(pq.get("context") or "").strip()
+    options = pq.get("options") or []
+
+    lines: list[str] = [
+        f"{indent}[NEEDS_INPUT] "
+        + t(
+            "cli.reply.pending_header",
+            task_id=task_id,
+            round=round_num,
+            question=question_text,
+        )
+    ]
+    if context_text:
+        lines.append(f"{indent}  Context: {context_text}")
+
+    sample_opt: str | None = None
+    first_opt: str | None = None
+    for idx, opt in enumerate(options, start=1):
+        if isinstance(opt, dict):
+            opt_id = str(opt.get("id") or idx)
+            opt_label = str(opt.get("label") or "").strip()
+            recommended = bool(opt.get("recommended", False))
+        else:
+            opt_id = str(getattr(opt, "id", idx))
+            opt_label = str(getattr(opt, "label", "")).strip()
+            recommended = bool(getattr(opt, "recommended", False))
+        if first_opt is None:
+            first_opt = opt_id
+        if recommended and sample_opt is None:
+            sample_opt = opt_id
+        rec_tag = t("cli.reply.option_recommended") if recommended else ""
+        lines.append(f"{indent}  [{opt_id}] {opt_label}{rec_tag}")
+
+    lines.append(
+        f"{indent}  "
+        + t(
+            "cli.reply.hint_cmd",
+            run_id=run_id,
+            task_id=task_id,
+            origin_suffix=origin_suffix,
+        )
+    )
+    chosen_sample = sample_opt or first_opt
+    if chosen_sample:
+        lines.append(
+            f"{indent}  castrun reply {run_id} {task_id} --option {chosen_sample}{origin_suffix}"
+        )
+    return lines
+
+
 def build_handoff(
     run_id: str,
     home_override: Path | str | None = None,
@@ -336,10 +438,27 @@ def build_handoff(
 
     list_sep = t("cli.common.list_sep")
     is_terminal = manifest.status in TERMINAL_RUN_STATUSES
-    origin_suffix = _origin_flag(manifest.origin or origin)
+    effective_origin = manifest.origin or origin
+    origin_suffix = _origin_flag(effective_origin)
     lines = [
         t("cli.handoff.header", run_id=run_id, run_name=manifest.run_name, status=manifest.status),
     ]
+    waiting_ids = _waiting_needs_input_task_ids(manifest)
+    if waiting_ids:
+        for tid in waiting_ids:
+            res_obj = manifest.results.get(tid)
+            pq = res_obj.pending_question if res_obj is not None else None
+            if pq is None:
+                live = store.load_task_status(run_id, tid) or {}
+                pq = live.get("pending_question")
+            lines.extend(
+                _format_pending_question_lines(
+                    run_id,
+                    tid,
+                    pq,
+                    origin=effective_origin,
+                )
+            )
     if is_terminal:
         for tid, res in manifest.results.items():
             chg_cnt = sum(len(v) for v in res.changed_files.values())
@@ -744,6 +863,7 @@ def _cmd_cast(args: argparse.Namespace) -> int:
     p_exec.add_argument("--resume", dest="resume_ref", help=t("cli.argparse.cast.exec.resume"))
     p_exec.add_argument("--context", action="append", help=t("cli.argparse.cast.exec.context"))
     p_exec.add_argument("--allow-dirty", action="store_true", help=t("cli.argparse.cast.exec.allow_dirty"))
+    p_exec.add_argument("--allow-ask", action="store_true", help=t("cli.argparse.cast.allow_ask"))
     p_exec.add_argument("--force", action="store_true", help=t("cli.argparse.cast.exec.force"))
     p_exec.add_argument("--timeout", type=int, default=600, help=t("cli.argparse.cast.exec.timeout"))
     p_exec.add_argument("--json", action="store_true", help=t("cli.argparse.cast.exec.json"))
@@ -764,6 +884,7 @@ def _cmd_cast(args: argparse.Namespace) -> int:
         resume_ref=sub_args.resume_ref,
         context_files=list(sub_args.context or []),
         allow_dirty=bool(sub_args.allow_dirty),
+        allow_ask=bool(sub_args.allow_ask),
         force=bool(sub_args.force),
         timeout_seconds=sub_args.timeout,
         origin=origin,
@@ -788,6 +909,14 @@ def _cmd_cast(args: argparse.Namespace) -> int:
         f"{payload['status']} ({payload['worker']}:{payload['model']}, {payload['duration_seconds']}s)"
     )
     print(payload.get("response") or t("cli.common.empty"))
+    if payload.get("status") == "needs_input":
+        for line in _format_pending_question_lines(
+            payload["run_id"],
+            str(payload.get("task_id") or payload["scene"]),
+            payload.get("pending_question"),
+            origin=payload.get("origin") or origin,
+        ):
+            print(line)
     if payload.get("read_only_violation"):
         print(t("cli.cast.read_only_violation", files=payload.get("touched_files")))
     if payload.get("after_guidance"):
@@ -1648,17 +1777,23 @@ def _collect_live_tasks(
         r = route_map.get(task.id)
         res = manifest.results.get(task.id)
         if res is not None:
-            rows.append(
-                {
-                    "task_id": task.id,
-                    "status": res.status,
-                    "worker": res.worker,
-                    "model": res.model,
-                    "elapsed_seconds": res.duration_seconds,
-                    "elapsed_frozen": False,
-                    "latest_event": None,
-                }
-            )
+            row: dict[str, Any] = {
+                "task_id": task.id,
+                "status": res.status,
+                "worker": res.worker,
+                "model": res.model,
+                "elapsed_seconds": res.duration_seconds,
+                "elapsed_frozen": False,
+                "latest_event": None,
+            }
+            if res.status == "needs_input":
+                pq = _normalize_pending_question(res.pending_question)
+                if pq is None:
+                    live_fallback = store.load_task_status(manifest.run_id, task.id) or {}
+                    pq = _normalize_pending_question(live_fallback.get("pending_question"))
+                if pq is not None:
+                    row["pending_question"] = pq
+            rows.append(row)
             continue
 
         live = store.load_task_status(manifest.run_id, task.id) or {}
@@ -1675,17 +1810,20 @@ def _collect_live_tasks(
         )
         elapsed_frozen = bool(runner_dead and st in ("queued", "running", "pending"))
         latest = store.read_latest_event_snippet(manifest.run_id, task.id) if st == "running" else None
-        rows.append(
-            {
-                "task_id": task.id,
-                "status": st,
-                "worker": w,
-                "model": m,
-                "elapsed_seconds": elapsed,
-                "elapsed_frozen": elapsed_frozen,
-                "latest_event": latest,
-            }
-        )
+        live_row: dict[str, Any] = {
+            "task_id": task.id,
+            "status": st,
+            "worker": w,
+            "model": m,
+            "elapsed_seconds": elapsed,
+            "elapsed_frozen": elapsed_frozen,
+            "latest_event": latest,
+        }
+        if st == "needs_input":
+            pq = _normalize_pending_question(live.get("pending_question"))
+            if pq is not None:
+                live_row["pending_question"] = pq
+        rows.append(live_row)
     return rows
 
 
@@ -1788,18 +1926,33 @@ def _cmd_status(args: argparse.Namespace) -> int:
     if summary_line:
         print(summary_line)
 
-    if manifest.status not in TERMINAL_RUN_STATUSES and pid is not None and not pid_alive:
+    if (
+        manifest.status not in TERMINAL_RUN_STATUSES
+        and manifest.status != "needs_input"
+        and pid is not None
+        and not pid_alive
+    ):
         tail = store.read_runner_log_tail(args.run_id, max_lines=15)
         print(t("cli.status.runner_exited_non_terminal", pid=pid))
         if tail:
             print("  " + tail.replace("\n", "\n  "))
 
+    effective_origin = manifest.origin or origin
     for row in live_tasks:
         dur = f"{row['elapsed_seconds']}s" if row["elapsed_seconds"] is not None else "-"
         if row.get("elapsed_frozen") and row["elapsed_seconds"] is not None:
             dur = f"{dur} ({t('cli.status.elapsed_frozen')})"
         ev = f" | {row['latest_event']}" if row.get("latest_event") else ""
         print(f"  - {row['task_id']}: {row['status']} | {row['worker']} ({row['model']}) | {dur}{ev}")
+        if row["status"] == "needs_input":
+            for line in _format_pending_question_lines(
+                manifest.run_id,
+                row["task_id"],
+                row.get("pending_question"),
+                origin=effective_origin,
+                indent="    ",
+            ):
+                print(line)
 
     if notif and notif.get("auto_conversation_id"):
         print(t("cli.status.auto_conv_id", conv_id=notif["auto_conversation_id"]))
@@ -1849,10 +2002,42 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 print(t("cli.watch.auto_conv_id", conv_id=notif["auto_conversation_id"]))
             return 0 if manifest.status == "completed" else 1
 
+        if manifest.status == "needs_input":
+            effective_origin = manifest.origin or origin
+            printed_any = False
+            for row in live_tasks:
+                if row["status"] != "needs_input":
+                    continue
+                pq = row.get("pending_question")
+                if pq is None:
+                    res_obj = manifest.results.get(row["task_id"])
+                    if res_obj is not None:
+                        pq = res_obj.pending_question
+                for line in _format_pending_question_lines(
+                    args.run_id,
+                    row["task_id"],
+                    pq,
+                    origin=effective_origin,
+                ):
+                    print(line, flush=True)
+                printed_any = True
+            if not printed_any:
+                for line in _format_pending_question_lines(
+                    args.run_id,
+                    "<task_id>",
+                    None,
+                    origin=effective_origin,
+                ):
+                    print(line, flush=True)
+            return 2
+
         if pid is not None and not pid_alive:
             # Re-read once to guard against race right as runner finishes
             manifest_recheck = store.load_manifest(args.run_id)
-            if manifest_recheck.status in TERMINAL_RUN_STATUSES:
+            if (
+                manifest_recheck.status in TERMINAL_RUN_STATUSES
+                or manifest_recheck.status == "needs_input"
+            ):
                 continue
             tail = store.read_runner_log_tail(args.run_id, max_lines=20)
             print(t("cli.watch.runner_exited_abnormally", pid=pid, tail=tail), file=sys.stderr)
@@ -1894,6 +2079,14 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
                 session_id=res["session_id"],
             )
         )
+        if res.get("status") == "needs_input" or res.get("pending_question"):
+            for line in _format_pending_question_lines(
+                payload["run_id"],
+                item["task_id"],
+                res.get("pending_question"),
+                origin=origin,
+            ):
+                print(line)
         if res.get("fallback_from"):
             print(t("cli.inspect.fallback_from", fallback_from=res["fallback_from"]))
         print(t("cli.inspect.changed_files", files=res["changed_files"] or t("cli.common.none")))
@@ -1981,6 +2174,103 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         if res["response_summary"]:
             print(t("cli.inspect.response_summary", summary=res["response_summary"][:600]))
     return 0
+
+
+def _cmd_reply(args: argparse.Namespace) -> int:
+    origin = _cmd_origin(args)
+    engine = DispatcherEngine(origin=origin)
+
+    pos_first = getattr(args, "task_id", None)
+    pos_second = getattr(args, "answer", None)
+    opt_answer = getattr(args, "answer_opt", None)
+    option_id = getattr(args, "option_id", None)
+    abort = bool(getattr(args, "abort", False))
+    escalate = bool(getattr(args, "escalate", False))
+    detach = bool(getattr(args, "detach", False))
+
+    try:
+        if pos_second is not None and opt_answer is not None:
+            raise ValueError("Cannot specify both positional answer and --answer.")
+
+        resolved_task_id: str | None = pos_first
+        resolved_answer: str | None = opt_answer if opt_answer is not None else pos_second
+
+        if (
+            pos_first is not None
+            and pos_second is None
+            and opt_answer is None
+            and not option_id
+            and not abort
+        ):
+            manifest = engine.store.load_manifest(args.run_id)
+            waiting_ids = _waiting_needs_input_task_ids(manifest)
+            if pos_first not in waiting_ids and len(waiting_ids) == 1:
+                resolved_task_id = waiting_ids[0]
+                resolved_answer = pos_first
+
+        result = engine.reply_task(
+            args.run_id,
+            resolved_task_id,
+            answer=resolved_answer,
+            option_id=option_id,
+            abort=abort,
+            escalate=escalate,
+            replied_by="cli",
+            detach=detach,
+        )
+    except (ValueError, FileNotFoundError, PermissionError) as exc:
+        print(t("cli.error.prefix", message=exc), file=sys.stderr)
+        if isinstance(exc, FileNotFoundError):
+            hint = _format_run_not_found_hint(args.run_id, "reply", origin)
+            if hint:
+                print(hint, file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok", True) else 1
+
+    action = str(result.get("action") or "")
+    r_run_id = str(result.get("run_id") or args.run_id)
+    r_task_id = str(result.get("task_id") or resolved_task_id or "-")
+    r_status = str(result.get("status") or "-")
+
+    if action == "aborted":
+        print(
+            t(
+                "cli.reply.aborted",
+                run_id=r_run_id,
+                task_id=r_task_id,
+                status=r_status,
+            )
+        )
+    elif action == "signaled_live_runner":
+        print(
+            t(
+                "cli.reply.sent_live",
+                run_id=r_run_id,
+                task_id=r_task_id,
+            )
+        )
+    elif action == "spawned_resume_run":
+        print(
+            t(
+                "cli.reply.spawned",
+                run_id=r_run_id,
+                task_id=r_task_id,
+                pid=result.get("pid", "-"),
+            )
+        )
+    else:
+        print(
+            t(
+                "cli.reply.resumed",
+                run_id=r_run_id,
+                task_id=r_task_id,
+                status=r_status,
+            )
+        )
+    return 0 if result.get("ok", True) else 1
 
 
 def _cmd_resume(args: argparse.Namespace) -> int:
@@ -3010,6 +3300,24 @@ def build_parser() -> argparse.ArgumentParser:
     _add_lang_arg(p_insp, suppress_default=True)
     p_insp.set_defaults(func=_cmd_inspect)
 
+    p_reply = sub.add_parser(
+        "reply",
+        help=t("cli.argparse.reply.help"),
+        description=t("cli.argparse.reply.help"),
+    )
+    p_reply.add_argument("run_id", help=t("cli.argparse.reply.run_id"))
+    p_reply.add_argument("task_id", nargs="?", default=None, help=t("cli.argparse.reply.task_id"))
+    p_reply.add_argument("answer", nargs="?", default=None, help=t("cli.argparse.reply.answer"))
+    p_reply.add_argument("--option", dest="option_id", help=t("cli.argparse.reply.option"))
+    p_reply.add_argument("--answer", dest="answer_opt", default=None, help=t("cli.argparse.reply.answer"))
+    p_reply.add_argument("--escalate", action="store_true", help=t("cli.argparse.reply.escalate"))
+    p_reply.add_argument("--abort", action="store_true", help=t("cli.argparse.reply.abort"))
+    p_reply.add_argument("--detach", action="store_true", help=t("cli.argparse.reply.detach"))
+    p_reply.add_argument("--json", action="store_true", help=t("cli.argparse.reply.json"))
+    _add_origin_arg(p_reply)
+    _add_lang_arg(p_reply, suppress_default=True)
+    p_reply.set_defaults(func=_cmd_reply)
+
     p_res = sub.add_parser(
         "resume",
         help=t("cli.argparse.resume.help"),
@@ -3331,7 +3639,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 SUBAGENT_BLOCK_EXIT_CODE = 5
 _RECURSION_BLOCKED_COMMANDS = frozenset(
-    {"run", "cast", "scout", "plan", "resume", "resume-run", "verify"}
+    {"run", "cast", "scout", "plan", "resume", "resume-run", "verify", "reply"}
 )
 _SELF_BLOCKED_COMMANDS = _RECURSION_BLOCKED_COMMANDS | frozenset({"self"})
 

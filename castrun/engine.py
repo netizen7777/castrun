@@ -9,6 +9,8 @@ import json
 import os
 import re
 import subprocess
+import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -18,6 +20,12 @@ from pathlib import Path
 from typing import Any
 
 from . import platform_utils, security
+from .ask_protocol import (
+    build_ask_prompt_section,
+    build_reply_followup_prompt,
+    parse_castrun_ask,
+    resolve_reply_payload,
+)
 from .checkpoint import create_git_checkpoint, restore_git_checkpoint
 from .config import atomic_write_json, is_isolated_track, load_config, load_repo_override
 from .context_adapters import compose_task_prompt
@@ -29,10 +37,12 @@ from .models import (
     RepoInfo,
     RouteDecision,
     RunManifest,
+    TaskQuestion,
     TaskResult,
     TaskSpec,
     WorkspaceInfo,
 )
+from .notify import notify_run_needs_input
 from .origin import resolve_origin
 from .quota import (
     choose_route,
@@ -59,6 +69,38 @@ from .worktree import (
     collect_diff_and_audit,
     path_matches_owned,
 )
+
+
+_ACTIVE_INPROCESS_RUNS_LOCK = threading.Lock()
+_ACTIVE_INPROCESS_RUNS: set[tuple[str, str]] = set()
+_DEFAULT_REPLY_POLL_INTERVAL = 0.25
+
+
+def resolve_effective_allow_ask(
+    task: TaskSpec,
+    config: dict[str, Any] | None = None,
+    *,
+    mode: str = "run",
+) -> bool:
+    """Resolve whether a task may pause execution with a castrun-ask question."""
+    if task.allow_ask is not None:
+        return bool(task.allow_ask)
+    if mode == "cast" or task.read_only:
+        return False
+    cfg = config if isinstance(config, dict) else {}
+    return bool(cfg.get("allow_ask", True))
+
+
+def _reply_poll_interval(config: dict[str, Any] | None) -> float:
+    raw = (config or {}).get("reply_poll_interval_seconds")
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            val = float(raw)
+            if val > 0:
+                return min(val, 5.0)
+        except (TypeError, ValueError):
+            pass
+    return _DEFAULT_REPLY_POLL_INTERVAL
 
 
 def _compute_ancestors(tasks: list[TaskSpec]) -> dict[str, set[str]]:
@@ -1033,6 +1075,10 @@ class DispatcherEngine:
             home_override=self.home_override,
             trust_repo_hooks=self.trust_repo_hooks,
         )
+        prev_res = manifest.results.get(task.id)
+        prev_ask_count = int(prev_res.ask_count) if prev_res is not None else 0
+        prev_ask_history = list(prev_res.ask_history) if prev_res is not None else []
+        effective_allow_ask = resolve_effective_allow_ask(task, config, mode=manifest.mode)
         full_prompt = compose_task_prompt(
             task=task,
             route=route,
@@ -1041,6 +1087,13 @@ class DispatcherEngine:
             execution_read_dirs=exec_read_dirs,
             verify_command=verify_cmd,
         )
+        if effective_allow_ask and task.max_asks > 0 and prev_ask_count < task.max_asks:
+            ask_section = build_ask_prompt_section(
+                max_asks=task.max_asks,
+                ask_count=prev_ask_count,
+            )
+            if ask_section:
+                full_prompt = f"{full_prompt}\n\n{ask_section}"
         self.store.save_task_prompt(run_id, task.id, full_prompt)
 
         tdir = self.store.task_dir(run_id, task.id)
@@ -1366,6 +1419,91 @@ class DispatcherEngine:
 
         self.store.save_task_diff(run_id, task.id, "\n".join(diff_chunks))
 
+        total_usage: dict[str, Any] = {}
+        if attempts:
+            for att in attempts:
+                att_usage = att.get("usage")
+                if isinstance(att_usage, dict) and att_usage:
+                    total_usage = merge_usage(total_usage, att_usage, accumulate=True)
+        else:
+            total_usage = dict(getattr(proc_res, "usage", {}) or {})
+
+        parsed_question: TaskQuestion | None = None
+        if (
+            effective_allow_ask
+            and prev_ask_count < task.max_asks
+            and not proc_res.is_error
+            and proc_res.exit_code == 0
+        ):
+            parsed_question = parse_castrun_ask(
+                proc_res.response_text or "",
+                ask_round=prev_ask_count + 1,
+            )
+
+        if parsed_question is not None:
+            new_ask_count = prev_ask_count + 1
+            suspended = TaskResult(
+                task_id=task.id,
+                status="needs_input",
+                worker=active_worker,
+                model=active_model,
+                session_id=proc_res.session_id,
+                exit_code=proc_res.exit_code,
+                duration_seconds=proc_res.duration_seconds,
+                response_summary=proc_res.response_text[:4000],
+                worktrees=worktrees_created,
+                base_heads=base_heads,
+                changed_files=changed_files,
+                out_of_bounds_files=out_of_bounds,
+                read_repo_violations=read_violations,
+                verify_exit_code=None,
+                verify_output="",
+                verify_error_kind=None,
+                rate_limited=proc_res.rate_limited,
+                fallback_from=fallback_from,
+                error=None,
+                usage=total_usage,
+                attempts=attempts,
+                touched_files=touched_files,
+                read_only_violation=read_only_violation,
+                checkpoints=checkpoints_created,
+                rolled_back=False,
+                pending_question=parsed_question,
+                ask_history=prev_ask_history,
+                ask_count=new_ask_count,
+            )
+            async with manifest_lock:
+                self.store.save_task_summary(run_id, suspended)
+                self.store.save_task_status(
+                    run_id,
+                    task.id,
+                    {
+                        "task_id": task.id,
+                        "status": "needs_input",
+                        "worker": active_worker,
+                        "model": active_model,
+                        "started_at": started_at,
+                        "updated_at": time.time(),
+                        "pending_question": parsed_question.to_dict(),
+                        "ask_count": new_ask_count,
+                    },
+                )
+                self.store.append_task_event(
+                    run_id,
+                    task.id,
+                    {
+                        "type": "needs_input",
+                        "task_id": task.id,
+                        **parsed_question.to_dict(),
+                        "__timestamp": parsed_question.asked_at or utc_now_iso(),
+                    },
+                )
+                manifest.results[task.id] = suspended
+                self.store.save_manifest(manifest)
+            with contextlib.suppress(Exception):
+                notify_run_needs_input(manifest, task.id, parsed_question, config)
+            return suspended
+
         verify_exit_code: int | None = None
         verify_output = ""
         if verify_cmd and not proc_res.is_error:
@@ -1399,15 +1537,6 @@ class DispatcherEngine:
             rb_msg = "Auto-rollback failed: " + "; ".join(rollback_errors)
             task_error = f"{task_error}\n{rb_msg}" if task_error else rb_msg
 
-        total_usage: dict[str, Any] = {}
-        if attempts:
-            for att in attempts:
-                att_usage = att.get("usage")
-                if isinstance(att_usage, dict) and att_usage:
-                    total_usage = merge_usage(total_usage, att_usage, accumulate=True)
-        else:
-            total_usage = dict(getattr(proc_res, "usage", {}) or {})
-
         result = TaskResult(
             task_id=task.id,
             status=status,
@@ -1434,6 +1563,9 @@ class DispatcherEngine:
             read_only_violation=read_only_violation,
             checkpoints=checkpoints_created,
             rolled_back=rolled_back,
+            pending_question=None,
+            ask_history=prev_ask_history,
+            ask_count=prev_ask_count,
         )
 
         async with manifest_lock:
@@ -1556,6 +1688,9 @@ class DispatcherEngine:
 
         manifest: RunManifest | None = None
         running: dict[str, asyncio.Task[TaskResult]] = {}
+        inprocess_key = (str(self.store.runs_root), actual_run_id)
+        with _ACTIVE_INPROCESS_RUNS_LOCK:
+            _ACTIVE_INPROCESS_RUNS.add(inprocess_key)
         try:
             manifest = self.store.init_run(
                 actual_run_id, plan, routes, status="running", origin=self.origin
@@ -1564,12 +1699,41 @@ class DispatcherEngine:
 
             locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
             manifest_lock = asyncio.Lock()
+            poll_interval = _reply_poll_interval(config)
 
             pending = set(task_by_id.keys())
             completed_ok: set[str] = set()
             failed_ids: set[str] = set()
+            needs_input_ids: set[str] = set()
 
-            while pending or running:
+            while True:
+                for tid in sorted(needs_input_ids):
+                    consumed = await self._consume_pending_reply_for_dag(
+                        actual_run_id,
+                        tid,
+                        task_by_id[tid],
+                        manifest,
+                        manifest_lock,
+                    )
+                    if consumed is None:
+                        continue
+                    needs_input_ids.remove(tid)
+                    action_kind, followup_prompt, escalate_flag = consumed
+                    if action_kind == "abort":
+                        failed_ids.add(tid)
+                    else:
+                        running[tid] = asyncio.create_task(
+                            self.resume_task_async(
+                                actual_run_id,
+                                tid,
+                                followup_prompt,
+                                escalate=escalate_flag,
+                                manifest=manifest,
+                                manifest_lock=manifest_lock,
+                                locks=locks,
+                            )
+                        )
+
                 # Propagate skips transitively through dependency chains before checking ready tasks
                 while True:
                     blocked_now = [
@@ -1618,7 +1782,12 @@ class DispatcherEngine:
                 if not running:
                     break
 
-                done, _ = await asyncio.wait(running.values(), return_when=asyncio.FIRST_COMPLETED)
+                wait_timeout = poll_interval if needs_input_ids else None
+                done, _ = await asyncio.wait(
+                    running.values(),
+                    timeout=wait_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
                 for done_task in done:
                     finished_tid = next(k for k, v in running.items() if v is done_task)
                     del running[finished_tid]
@@ -1626,6 +1795,8 @@ class DispatcherEngine:
                         res = done_task.result()
                         if res.status == "completed":
                             completed_ok.add(finished_tid)
+                        elif res.status == "needs_input":
+                            needs_input_ids.add(finished_tid)
                         else:
                             failed_ids.add(finished_tid)
                     except Exception as exc:
@@ -1643,11 +1814,18 @@ class DispatcherEngine:
                             self.store.save_task_summary(actual_run_id, err_res)
                             self.store.save_manifest(manifest)
 
-            still_open = any(
-                manifest.results.get(t.id) is None or manifest.results[t.id].status != "completed"
-                for t in plan.tasks
+            has_needs_input = bool(needs_input_ids) or any(
+                r.status == "needs_input" for r in manifest.results.values()
             )
-            manifest.status = "completed_with_errors" if (failed_ids or still_open) else "completed"
+            if has_needs_input:
+                manifest.status = "needs_input"
+            else:
+                still_open = any(
+                    manifest.results.get(t.id) is None
+                    or manifest.results[t.id].status != "completed"
+                    for t in plan.tasks
+                )
+                manifest.status = "completed_with_errors" if (failed_ids or still_open) else "completed"
             self.store.save_manifest(manifest)
             return manifest
         except (asyncio.CancelledError, KeyboardInterrupt) as exc:
@@ -1669,6 +1847,8 @@ class DispatcherEngine:
                 self._mark_run_interrupted(actual_run_id, manifest, route_by_id, reason)
             raise
         finally:
+            with _ACTIVE_INPROCESS_RUNS_LOCK:
+                _ACTIVE_INPROCESS_RUNS.discard(inprocess_key)
             if workspace_lock is not None:
                 workspace_lock.release()
 
@@ -1745,8 +1925,16 @@ class DispatcherEngine:
                 workspace_lock.acquire()
 
         running: dict[str, asyncio.Task[TaskResult]] = {}
+        inprocess_key = (str(self.store.runs_root), run_id)
+        with _ACTIVE_INPROCESS_RUNS_LOCK:
+            _ACTIVE_INPROCESS_RUNS.add(inprocess_key)
         try:
-            for tid in rerun:
+            initial_needs_input_ids = {
+                t.id
+                for t in plan.tasks
+                if (r := manifest.results.get(t.id)) is not None and r.status == "needs_input"
+            }
+            for tid in rerun - initial_needs_input_ids:
                 manifest.results.pop(tid, None)
                 self.store.clear_task_runtime_state(run_id, tid)
 
@@ -1756,11 +1944,40 @@ class DispatcherEngine:
 
             locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
             manifest_lock = asyncio.Lock()
-            pending = set(rerun)
+            poll_interval = _reply_poll_interval(config)
+            needs_input_ids: set[str] = set(initial_needs_input_ids)
+            pending = set(rerun) - initial_needs_input_ids
             completed_ok: set[str] = {tid for tid in task_by_id if tid not in rerun}
             failed_ids: set[str] = set()
 
-            while pending or running:
+            while True:
+                for tid in sorted(needs_input_ids):
+                    consumed = await self._consume_pending_reply_for_dag(
+                        run_id,
+                        tid,
+                        task_by_id[tid],
+                        manifest,
+                        manifest_lock,
+                    )
+                    if consumed is None:
+                        continue
+                    needs_input_ids.remove(tid)
+                    action_kind, followup_prompt, escalate_flag = consumed
+                    if action_kind == "abort":
+                        failed_ids.add(tid)
+                    else:
+                        running[tid] = asyncio.create_task(
+                            self.resume_task_async(
+                                run_id,
+                                tid,
+                                followup_prompt,
+                                escalate=escalate_flag,
+                                manifest=manifest,
+                                manifest_lock=manifest_lock,
+                                locks=locks,
+                            )
+                        )
+
                 while True:
                     blocked_now = [
                         tid
@@ -1808,7 +2025,12 @@ class DispatcherEngine:
                 if not running:
                     break
 
-                done, _ = await asyncio.wait(running.values(), return_when=asyncio.FIRST_COMPLETED)
+                wait_timeout = poll_interval if needs_input_ids else None
+                done, _ = await asyncio.wait(
+                    running.values(),
+                    timeout=wait_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
                 for done_task in done:
                     finished_tid = next(k for k, v in running.items() if v is done_task)
                     del running[finished_tid]
@@ -1816,6 +2038,8 @@ class DispatcherEngine:
                         res = done_task.result()
                         if res.status == "completed":
                             completed_ok.add(finished_tid)
+                        elif res.status == "needs_input":
+                            needs_input_ids.add(finished_tid)
                         else:
                             failed_ids.add(finished_tid)
                     except Exception as exc:
@@ -1833,13 +2057,21 @@ class DispatcherEngine:
                             self.store.save_task_summary(run_id, err_res)
                             self.store.save_manifest(manifest)
 
-            still_open = any(
-                manifest.results.get(t.id) is None or manifest.results[t.id].status != "completed"
-                for t in plan.tasks
+            has_needs_input = bool(needs_input_ids) or any(
+                r.status == "needs_input" for r in manifest.results.values()
             )
-            manifest.status = "completed_with_errors" if (failed_ids or still_open) else "completed"
-            self.store.save_manifest(manifest)
-            _stamp_manifest_finished_at(self.store, manifest)
+            if has_needs_input:
+                manifest.status = "needs_input"
+                self.store.save_manifest(manifest)
+            else:
+                still_open = any(
+                    manifest.results.get(t.id) is None
+                    or manifest.results[t.id].status != "completed"
+                    for t in plan.tasks
+                )
+                manifest.status = "completed_with_errors" if (failed_ids or still_open) else "completed"
+                self.store.save_manifest(manifest)
+                _stamp_manifest_finished_at(self.store, manifest)
             return manifest
         except (asyncio.CancelledError, KeyboardInterrupt) as exc:
             for active_task in running.values():
@@ -1859,6 +2091,8 @@ class DispatcherEngine:
             self._mark_run_interrupted(run_id, manifest, route_by_id, reason)
             raise
         finally:
+            with _ACTIVE_INPROCESS_RUNS_LOCK:
+                _ACTIVE_INPROCESS_RUNS.discard(inprocess_key)
             if workspace_lock is not None:
                 workspace_lock.release()
 
@@ -1880,6 +2114,426 @@ class DispatcherEngine:
             )
         )
 
+    async def _consume_pending_reply_for_dag(
+        self,
+        run_id: str,
+        task_id: str,
+        task: TaskSpec,
+        manifest: RunManifest,
+        manifest_lock: asyncio.Lock,
+    ) -> tuple[str, str, bool] | None:
+        """Consume reply.json for a needs_input task under manifest_lock."""
+        async with manifest_lock:
+            reply_payload = self.store.load_pending_reply(run_id, task_id)
+            if reply_payload is None:
+                return None
+
+            cur_res = manifest.results.get(task_id)
+            if cur_res is None:
+                self.store.clear_pending_reply(run_id, task_id)
+                return None
+
+            if bool(reply_payload.get("abort", False)):
+                cur_res.status = "cancelled"
+                cur_res.pending_question = None
+                self.store.clear_pending_reply(run_id, task_id)
+                self.store.save_task_summary(run_id, cur_res)
+                prev_live = self.store.load_task_status(run_id, task_id) or {}
+                self.store.save_task_status(
+                    run_id,
+                    task_id,
+                    {
+                        **prev_live,
+                        "task_id": task_id,
+                        "status": "cancelled",
+                        "worker": cur_res.worker,
+                        "model": cur_res.model,
+                        "pending_question": None,
+                        "ask_count": cur_res.ask_count,
+                        "updated_at": time.time(),
+                    },
+                )
+                manifest.results[task_id] = cur_res
+                self.store.save_manifest(manifest)
+                return ("abort", "", False)
+
+            answered_q: TaskQuestion | None = None
+            raw_q = reply_payload.get("question")
+            if isinstance(raw_q, dict) and raw_q.get("ask_id") and raw_q.get("question"):
+                answered_q = TaskQuestion.from_dict(raw_q)
+                history = list(cur_res.ask_history or [])
+                replaced = False
+                for idx_h, item in enumerate(history):
+                    if item.ask_id == answered_q.ask_id:
+                        history[idx_h] = answered_q
+                        replaced = True
+                        break
+                if not replaced:
+                    history.append(answered_q)
+                cur_res.ask_history = history
+                cur_res.pending_question = None
+            elif cur_res.pending_question is not None:
+                resolved_text, selected_opt_id = resolve_reply_payload(
+                    cur_res.pending_question,
+                    answer=reply_payload.get("answer"),
+                    option_id=reply_payload.get("option_id") or reply_payload.get("selected_option"),
+                )
+                replied_at = str(reply_payload.get("replied_at") or utc_now_iso())
+                replied_by = str(reply_payload.get("replied_by") or "cli")
+                answered_q = TaskQuestion.from_dict(cur_res.pending_question.to_dict())
+                answered_q.answer = resolved_text
+                answered_q.selected_option = selected_opt_id
+                answered_q.replied_at = replied_at
+                answered_q.replied_by = replied_by
+                cur_res.ask_history = [*list(cur_res.ask_history or []), answered_q]
+                cur_res.pending_question = None
+                self.store.append_task_event(
+                    run_id,
+                    task_id,
+                    {
+                        "type": "user_reply",
+                        "task_id": task_id,
+                        "ask_id": answered_q.ask_id,
+                        "round": answered_q.round,
+                        "question": answered_q.question,
+                        "answer": resolved_text,
+                        "selected_option": selected_opt_id,
+                        "escalate": bool(reply_payload.get("escalate", False)),
+                        "replied_at": replied_at,
+                        "replied_by": replied_by,
+                        "__timestamp": replied_at,
+                    },
+                )
+            elif cur_res.ask_history:
+                answered_q = cur_res.ask_history[-1]
+
+            self.store.clear_pending_reply(run_id, task_id)
+            self.store.save_task_summary(run_id, cur_res)
+            manifest.results[task_id] = cur_res
+            self.store.save_manifest(manifest)
+
+            if answered_q is not None:
+                remaining_asks = max(0, int(task.max_asks) - int(cur_res.ask_count))
+                followup_prompt = build_reply_followup_prompt(
+                    answered_q,
+                    remaining_asks=remaining_asks,
+                )
+            else:
+                followup_prompt = str(reply_payload.get("answer") or "请继续执行任务。")
+            escalate = bool(reply_payload.get("escalate", False))
+            return ("resume", followup_prompt, escalate)
+
+    def _is_live_runner(self, run_id: str, manifest: RunManifest) -> tuple[bool, int | None]:
+        """Return (is_live, pid) when an active runner process (excluding inactive self) is running."""
+        if manifest.status != "running":
+            return False, None
+        run_key = (str(self.store.runs_root), run_id)
+        with _ACTIVE_INPROCESS_RUNS_LOCK:
+            in_process_active = run_key in _ACTIVE_INPROCESS_RUNS
+        runner_pid = self.store.load_runner_pid(run_id)
+        if in_process_active:
+            return True, runner_pid or os.getpid()
+        if (
+            runner_pid is not None
+            and runner_pid != os.getpid()
+            and platform_utils.pid_alive(runner_pid)
+        ):
+            return True, runner_pid
+        return False, None
+
+    def reply_task(
+        self,
+        run_id: str,
+        task_id: str | None = None,
+        *,
+        answer: str | None = None,
+        option_id: str | None = None,
+        abort: bool = False,
+        escalate: bool = False,
+        replied_by: str = "cli",
+        detach: bool = False,
+    ) -> dict[str, Any]:
+        """Deliver a user reply (or abort) to a task waiting in needs_input state."""
+        config = load_config(self.home_override, origin=self.origin)
+        manifest = self.store.load_manifest(run_id)
+        plan_path = self.store.run_dir(run_id) / "plan.json"
+        if plan_path.is_file():
+            manifest.plan = PlanSpec.from_dict(json.loads(plan_path.read_text(encoding="utf-8")))
+
+        ordered_plan_ids = [t.id for t in manifest.plan.tasks]
+        if task_id is None or not str(task_id).strip():
+            waiting_ids: list[str] = [
+                tid
+                for tid in ordered_plan_ids
+                if (r := manifest.results.get(tid)) is not None and r.status == "needs_input"
+            ]
+            for tid, r in manifest.results.items():
+                if r.status == "needs_input" and tid not in waiting_ids:
+                    waiting_ids.append(tid)
+            if not waiting_ids:
+                raise ValueError(f"Run '{run_id}' has no tasks waiting in 'needs_input' status.")
+            if len(waiting_ids) > 1:
+                raise ValueError(
+                    f"Run '{run_id}' has multiple tasks in 'needs_input' status "
+                    f"({', '.join(waiting_ids)}); specify task_id explicitly."
+                )
+            target_task_id = waiting_ids[0]
+        else:
+            target_task_id = str(task_id).strip()
+            known_ids = set(ordered_plan_ids) | set(manifest.results.keys())
+            if target_task_id not in known_ids:
+                raise ValueError(f"Task '{target_task_id}' not found in run '{run_id}'.")
+            cur = manifest.results.get(target_task_id)
+            if cur is None or cur.status != "needs_input":
+                cur_status = cur.status if cur is not None else "pending"
+                raise ValueError(
+                    f"Task '{target_task_id}' in run '{run_id}' is in status '{cur_status}', "
+                    "expected 'needs_input'."
+                )
+
+        res = manifest.results[target_task_id]
+        orig_task = next((t for t in manifest.plan.tasks if t.id == target_task_id), None)
+        task = apply_role_defaults(orig_task, config)[0] if orig_task is not None else None
+        clean_replied_by = str(replied_by or "cli").strip() or "cli"
+        replied_at = utc_now_iso()
+        is_live, live_pid = self._is_live_runner(run_id, manifest)
+
+        if abort:
+            prev_q = res.pending_question
+            res.status = "cancelled"
+            res.pending_question = None
+            manifest.results[target_task_id] = res
+            self.store.save_task_summary(run_id, res)
+            prev_live = self.store.load_task_status(run_id, target_task_id) or {}
+            self.store.save_task_status(
+                run_id,
+                target_task_id,
+                {
+                    **prev_live,
+                    "task_id": target_task_id,
+                    "status": "cancelled",
+                    "worker": res.worker,
+                    "model": res.model,
+                    "pending_question": None,
+                    "ask_count": res.ask_count,
+                    "updated_at": time.time(),
+                },
+            )
+            self.store.append_task_event(
+                run_id,
+                target_task_id,
+                {
+                    "type": "user_reply",
+                    "task_id": target_task_id,
+                    "ask_id": prev_q.ask_id if prev_q else None,
+                    "round": prev_q.round if prev_q else res.ask_count,
+                    "abort": True,
+                    "replied_at": replied_at,
+                    "replied_by": clean_replied_by,
+                    "__timestamp": replied_at,
+                },
+            )
+            if is_live:
+                self.store.save_pending_reply(
+                    run_id,
+                    target_task_id,
+                    {
+                        "run_id": run_id,
+                        "task_id": target_task_id,
+                        "abort": True,
+                        "replied_at": replied_at,
+                        "replied_by": clean_replied_by,
+                    },
+                )
+            else:
+                self.store.clear_pending_reply(run_id, target_task_id)
+                route_by_id = {r.task_id: r for r in manifest.routes}
+                failed_like = {
+                    tid
+                    for tid, r in manifest.results.items()
+                    if r.status in ("failed", "verify_failed", "skipped", "cancelled")
+                }
+                while True:
+                    progressed = False
+                    for t_item in manifest.plan.tasks:
+                        if t_item.id in manifest.results:
+                            continue
+                        if any(dep in failed_like for dep in t_item.depends_on):
+                            r_dec = route_by_id.get(t_item.id)
+                            skipped_res = TaskResult(
+                                task_id=t_item.id,
+                                status="skipped",
+                                worker=r_dec.worker if r_dec else "-",
+                                model=r_dec.model if r_dec else "-",
+                                error="Skipped because an upstream dependency was aborted",
+                            )
+                            manifest.results[t_item.id] = skipped_res
+                            self.store.save_task_summary(run_id, skipped_res)
+                            failed_like.add(t_item.id)
+                            progressed = True
+                    if not progressed:
+                        break
+                if any(r.status == "needs_input" for r in manifest.results.values()):
+                    manifest.status = "needs_input"
+                else:
+                    all_ok = bool(manifest.plan.tasks) and all(
+                        (r := manifest.results.get(t_item.id)) is not None
+                        and r.status == "completed"
+                        for t_item in manifest.plan.tasks
+                    )
+                    manifest.status = "completed" if all_ok else "completed_with_errors"
+            self.store.save_manifest(manifest)
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "task_id": target_task_id,
+                "action": "aborted",
+                "status": manifest.status,
+            }
+
+        is_read_only = bool(task.read_only) if task is not None else (manifest.mode == "cast")
+        if not is_read_only and security.is_writes_paused(self.home_override):
+            pause_state = security.get_writes_paused_state(self.home_override)
+            reason = pause_state.get("reason") or "pause_writes enabled"
+            raise PermissionError(
+                f"Writes are paused ({reason}); blocked replying to writable task '{target_task_id}'."
+            )
+
+        if res.pending_question is None:
+            raise ValueError(
+                f"Task '{target_task_id}' in run '{run_id}' has no pending question."
+            )
+
+        resolved_text, selected_opt_id = resolve_reply_payload(
+            res.pending_question,
+            answer=answer,
+            option_id=option_id,
+        )
+
+        answered_q = TaskQuestion.from_dict(res.pending_question.to_dict())
+        answered_q.answer = resolved_text
+        answered_q.selected_option = selected_opt_id
+        answered_q.replied_at = replied_at
+        answered_q.replied_by = clean_replied_by
+
+        res.ask_history = [*list(res.ask_history or []), answered_q]
+        res.pending_question = None
+        manifest.results[target_task_id] = res
+
+        reply_payload = {
+            "run_id": run_id,
+            "task_id": target_task_id,
+            "ask_id": answered_q.ask_id,
+            "round": answered_q.round,
+            "question": answered_q.to_dict(),
+            "answer": resolved_text,
+            "selected_option": selected_opt_id,
+            "escalate": bool(escalate),
+            "replied_at": replied_at,
+            "replied_by": clean_replied_by,
+        }
+        self.store.save_pending_reply(run_id, target_task_id, reply_payload)
+        self.store.append_task_event(
+            run_id,
+            target_task_id,
+            {
+                "type": "user_reply",
+                "task_id": target_task_id,
+                "ask_id": answered_q.ask_id,
+                "round": answered_q.round,
+                "question": answered_q.question,
+                "answer": resolved_text,
+                "selected_option": selected_opt_id,
+                "escalate": bool(escalate),
+                "replied_at": replied_at,
+                "replied_by": clean_replied_by,
+                "__timestamp": replied_at,
+            },
+        )
+        self.store.save_task_summary(run_id, res)
+        prev_live = self.store.load_task_status(run_id, target_task_id) or {}
+        self.store.save_task_status(
+            run_id,
+            target_task_id,
+            {
+                **prev_live,
+                "task_id": target_task_id,
+                "status": res.status,
+                "worker": res.worker,
+                "model": res.model,
+                "pending_question": None,
+                "ask_count": res.ask_count,
+                "updated_at": time.time(),
+            },
+        )
+        self.store.save_manifest(manifest)
+
+        if is_live:
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "task_id": target_task_id,
+                "action": "signaled_live_runner",
+                "status": manifest.status,
+                "pid": live_pid,
+                "answer": resolved_text,
+                "selected_option": selected_opt_id,
+            }
+
+        if detach:
+            log_path = self.store.run_dir(run_id) / "runner.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            repo_root = str(Path(__file__).resolve().parent.parent)
+            child_env = os.environ.copy()
+            existing_pp = child_env.get("PYTHONPATH", "")
+            child_env["PYTHONPATH"] = (
+                f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+            )
+            if self.home_override is not None:
+                child_env["CASTRUN_HOME"] = str(Path(self.home_override).expanduser().resolve())
+            cmd = [
+                sys.executable,
+                "-m",
+                "castrun.cli",
+                "resume-run",
+                run_id,
+                "--origin",
+                self.origin,
+            ]
+            if self.trust_repo_hooks:
+                cmd.append("--trust-repo-hooks")
+            with log_path.open("a", encoding="utf-8") as log_f:
+                proc = subprocess.Popen(
+                    cmd,
+                    env=child_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_f,
+                    stderr=log_f,
+                    **platform_utils.subprocess_group_kwargs(detached=True),
+                )
+            self.store.save_runner_pid(run_id, proc.pid)
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "task_id": target_task_id,
+                "action": "spawned_resume_run",
+                "status": manifest.status,
+                "pid": proc.pid,
+                "answer": resolved_text,
+                "selected_option": selected_opt_id,
+            }
+
+        resumed_manifest = self.resume_run(run_id)
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "task_id": target_task_id,
+            "action": "resumed_run",
+            "status": resumed_manifest.status,
+            "answer": resolved_text,
+            "selected_option": selected_opt_id,
+        }
+
     async def resume_task_async(
         self,
         run_id: str,
@@ -1888,17 +2542,30 @@ class DispatcherEngine:
         escalate: bool = False,
         worker: str | None = None,
         model: str | None = None,
+        *,
+        manifest: RunManifest | None = None,
+        manifest_lock: asyncio.Lock | None = None,
+        locks: dict[str, asyncio.Lock] | None = None,
     ) -> TaskResult:
         """Resume an existing task session or escalate to the configured escalation track."""
         config = load_config(self.home_override, origin=self.origin)
-        manifest = self.store.load_manifest(run_id)
-        task = next((t for t in manifest.plan.tasks if t.id == task_id), None)
-        route = next((r for r in manifest.routes if r.task_id == task_id), None)
-        prev_res = manifest.results.get(task_id)
+        own_manifest = manifest is None
+        effective_lock = manifest_lock if manifest_lock is not None else asyncio.Lock()
+        if manifest is None:
+            manifest = self.store.load_manifest(run_id)
+
+        async with effective_lock:
+            task = next((t for t in manifest.plan.tasks if t.id == task_id), None)
+            route = next((r for r in manifest.routes if r.task_id == task_id), None)
+            prev_res = manifest.results.get(task_id)
         if task is None or route is None or prev_res is None:
             raise KeyError(f"Task '{task_id}' not found in run '{run_id}'")
 
         task, _ = apply_role_defaults(task, config)
+        prev_ask_count = int(prev_res.ask_count or 0)
+        prev_ask_history = list(prev_res.ask_history or [])
+        effective_allow_ask = resolve_effective_allow_ask(task, config, mode=manifest.mode)
+
         if not task.read_only and security.is_writes_paused(self.home_override):
             pause_state = security.get_writes_paused_state(self.home_override)
             reason = pause_state.get("reason") or "pause_writes enabled"
@@ -1916,36 +2583,44 @@ class DispatcherEngine:
                 error=err_msg,
                 usage=dict(prev_res.usage or {}),
                 attempts=list(prev_res.attempts or []),
+                pending_question=prev_res.pending_question,
+                ask_history=prev_ask_history,
+                ask_count=prev_ask_count,
             )
-            manifest.results[task_id] = blocked
-            manifest.status = "completed_with_errors"
             now_ts = time.time()
-            self.store.save_task_summary(run_id, blocked)
-            self.store.save_task_status(
-                run_id,
-                task_id,
-                {
-                    "task_id": task_id,
-                    "status": blocked.status,
-                    "worker": blocked.worker,
-                    "model": blocked.model,
-                    "started_at": now_ts,
-                    "updated_at": now_ts,
-                    "error": err_msg,
-                },
-            )
-            self.store.save_manifest(manifest)
+            async with effective_lock:
+                manifest.results[task_id] = blocked
+                if own_manifest:
+                    manifest.status = "completed_with_errors"
+                self.store.save_task_summary(run_id, blocked)
+                self.store.save_task_status(
+                    run_id,
+                    task_id,
+                    {
+                        "task_id": task_id,
+                        "status": blocked.status,
+                        "worker": blocked.worker,
+                        "model": blocked.model,
+                        "started_at": now_ts,
+                        "updated_at": now_ts,
+                        "error": err_msg,
+                    },
+                )
+                self.store.save_manifest(manifest)
             return blocked
 
         ws_info = resolve_target(task.workspace, config)
         write_repo_objs, read_repo_objs = _resolve_task_repos(ws_info, task)
 
         exec_write_dirs: dict[str, str] = {}
+        non_git_snapshots: dict[str, dict[str, tuple[int, int]]] = {}
         for repo in write_repo_objs:
             if repo.name in prev_res.worktrees:
                 exec_write_dirs[repo.name] = prev_res.worktrees[repo.name]
             else:
                 exec_write_dirs[repo.name] = repo.path
+            if not repo.is_git:
+                non_git_snapshots[repo.name] = _snapshot_non_git_dir(exec_write_dirs[repo.name])
 
         exec_read_dirs = {r.name: r.path for r in read_repo_objs}
         primary_exec_dir = (
@@ -2029,16 +2704,33 @@ class DispatcherEngine:
             target_model = esc_route.model
             if target_worker != prev_res.worker:
                 resume_sid = None
+                orig_task_block = (
+                    f"原始任务要求：\n{task.prompt}\n\n" if prev_res.status == "needs_input" else ""
+                )
                 effective_prompt = (
                     f"[Escalated Follow-up for Task {task_id}]\n"
                     f"上一轮由 {prev_res.worker} ({prev_res.model}) 执行，状态：{prev_res.status}。\n"
                     f"已有改动文件：{prev_res.changed_files}\n"
                     f"上一轮报错/验证输出：{prev_res.error or prev_res.verify_output}\n\n"
+                    f"{orig_task_block}"
                     f"本轮修复要求：\n{prompt}"
                 )
         elif worker and worker != prev_res.worker:
             resume_sid = None
             target_model = model or resolve_model_for_worker(worker, task.profile or "fast", None, config)
+
+        if (
+            resume_sid is None
+            and effective_allow_ask
+            and task.max_asks > 0
+            and prev_ask_count < task.max_asks
+        ):
+            ask_section = build_ask_prompt_section(
+                max_asks=task.max_asks,
+                ask_count=prev_ask_count,
+            )
+            if ask_section:
+                effective_prompt = f"{effective_prompt}\n\n{ask_section}"
 
         tdir = self.store.task_dir(run_id, task_id)
         fs_guard_snapshots = (
@@ -2077,26 +2769,42 @@ class DispatcherEngine:
             ),
             title=prompt or task.prompt,
         )
+        ev_path = tdir / "events.resume.jsonl"
+        er_path = tdir / "stderr.resume.log"
+        if ev_path.exists():
+            r_idx = 2
+            while (tdir / f"events.resume{r_idx}.jsonl").exists():
+                r_idx += 1
+            ev_path = tdir / f"events.resume{r_idx}.jsonl"
+            er_path = tdir / f"stderr.resume{r_idx}.log"
+
+        sorted_locks = (
+            [locks[name] for name in sorted(set(task.resource_locks))]
+            if locks is not None
+            else []
+        )
         started_at = time.time()
-        self.store.save_task_status(
-            run_id,
-            task_id,
-            {
-                "task_id": task_id,
-                "status": "running",
-                "worker": target_worker,
-                "model": target_model,
-                "started_at": started_at,
-                "updated_at": started_at,
-            },
-        )
-        proc_res = await execute_process(
-            runner,
-            ctx,
-            tdir / "events.resume.jsonl",
-            tdir / "stderr.resume.log",
-            resume_session_id=resume_sid,
-        )
+        async with _AsyncMultiLock(sorted_locks):
+            async with effective_lock:
+                self.store.save_task_status(
+                    run_id,
+                    task_id,
+                    {
+                        "task_id": task_id,
+                        "status": "running",
+                        "worker": target_worker,
+                        "model": target_model,
+                        "started_at": started_at,
+                        "updated_at": started_at,
+                    },
+                )
+            proc_res = await execute_process(
+                runner,
+                ctx,
+                ev_path,
+                er_path,
+                resume_session_id=resume_sid,
+            )
 
         changed_files: dict[str, list[str]] = {}
         out_of_bounds: dict[str, list[str]] = {}
@@ -2104,11 +2812,23 @@ class DispatcherEngine:
         for repo in write_repo_objs:
             exec_dir = exec_write_dirs[repo.name]
             try:
-                c_files, oob_files, patch = collect_diff_and_audit(
-                    work_path=exec_dir,
-                    base_head=prev_res.base_heads.get(repo.name),
-                    owned_paths=task.owned_paths,
-                )
+                if repo.name in non_git_snapshots:
+                    c_new, oob_new = _diff_non_git_dir(
+                        exec_dir,
+                        non_git_snapshots[repo.name],
+                        task.owned_paths,
+                    )
+                    c_files = sorted(set(prev_res.changed_files.get(repo.name, [])) | set(c_new))
+                    oob_files = sorted(
+                        set(prev_res.out_of_bounds_files.get(repo.name, [])) | set(oob_new)
+                    )
+                    patch = ""
+                else:
+                    c_files, oob_files, patch = collect_diff_and_audit(
+                        work_path=exec_dir,
+                        base_head=prev_res.base_heads.get(repo.name),
+                        owned_paths=task.owned_paths,
+                    )
                 if c_files:
                     changed_files[repo.name] = c_files
                 if oob_files:
@@ -2129,6 +2849,100 @@ class DispatcherEngine:
             )
 
         self.store.save_task_diff(run_id, task_id, "\n".join(diff_chunks))
+
+        resume_usage = dict(getattr(proc_res, "usage", {}) or {})
+        combined_attempts = list(prev_res.attempts or [])
+        combined_attempts.append(
+            {
+                "worker": target_worker,
+                "model": target_model,
+                "duration_seconds": proc_res.duration_seconds,
+                "ok": not proc_res.is_error,
+                "stalled": proc_res.stalled,
+                "error": proc_res.error_message,
+                "resumed": True,
+                "usage": resume_usage,
+            }
+        )
+        combined_usage = merge_usage(prev_res.usage, resume_usage, accumulate=True)
+
+        parsed_question: TaskQuestion | None = None
+        if (
+            effective_allow_ask
+            and prev_ask_count < task.max_asks
+            and not proc_res.is_error
+            and proc_res.exit_code == 0
+        ):
+            parsed_question = parse_castrun_ask(
+                proc_res.response_text or "",
+                ask_round=prev_ask_count + 1,
+            )
+
+        if parsed_question is not None:
+            new_ask_count = prev_ask_count + 1
+            suspended = TaskResult(
+                task_id=task_id,
+                status="needs_input",
+                worker=target_worker,
+                model=target_model,
+                session_id=proc_res.session_id or resume_sid,
+                exit_code=proc_res.exit_code,
+                duration_seconds=proc_res.duration_seconds,
+                response_summary=proc_res.response_text[:4000],
+                worktrees=prev_res.worktrees,
+                base_heads=prev_res.base_heads,
+                changed_files=changed_files,
+                out_of_bounds_files=out_of_bounds,
+                read_repo_violations=prev_res.read_repo_violations,
+                verify_exit_code=None,
+                verify_output="",
+                verify_error_kind=None,
+                rate_limited=proc_res.rate_limited,
+                fallback_from=prev_res.fallback_from,
+                error=None,
+                usage=combined_usage,
+                attempts=combined_attempts,
+                touched_files=touched_files,
+                read_only_violation=read_only_violation,
+                checkpoints=dict(prev_res.checkpoints),
+                rolled_back=False,
+                pending_question=parsed_question,
+                ask_history=prev_ask_history,
+                ask_count=new_ask_count,
+            )
+            async with effective_lock:
+                manifest.results[task_id] = suspended
+                if own_manifest:
+                    manifest.status = "needs_input"
+                self.store.save_task_summary(run_id, suspended)
+                self.store.save_task_status(
+                    run_id,
+                    task_id,
+                    {
+                        "task_id": task_id,
+                        "status": "needs_input",
+                        "worker": target_worker,
+                        "model": target_model,
+                        "started_at": started_at,
+                        "updated_at": time.time(),
+                        "pending_question": parsed_question.to_dict(),
+                        "ask_count": new_ask_count,
+                    },
+                )
+                self.store.append_task_event(
+                    run_id,
+                    task_id,
+                    {
+                        "type": "needs_input",
+                        "task_id": task_id,
+                        **parsed_question.to_dict(),
+                        "__timestamp": parsed_question.asked_at or utc_now_iso(),
+                    },
+                )
+                self.store.save_manifest(manifest)
+            with contextlib.suppress(Exception):
+                notify_run_needs_input(manifest, task_id, parsed_question, config)
+            return suspended
 
         verify_exit_code: int | None = None
         verify_output = ""
@@ -2163,22 +2977,6 @@ class DispatcherEngine:
             rb_msg = "Auto-rollback failed: " + "; ".join(rollback_errors)
             task_error = f"{task_error}\n{rb_msg}" if task_error else rb_msg
 
-        resume_usage = dict(getattr(proc_res, "usage", {}) or {})
-        combined_attempts = list(prev_res.attempts or [])
-        combined_attempts.append(
-            {
-                "worker": target_worker,
-                "model": target_model,
-                "duration_seconds": proc_res.duration_seconds,
-                "ok": not proc_res.is_error,
-                "stalled": proc_res.stalled,
-                "error": proc_res.error_message,
-                "resumed": True,
-                "usage": resume_usage,
-            }
-        )
-        combined_usage = merge_usage(prev_res.usage, resume_usage, accumulate=True)
-
         updated = TaskResult(
             task_id=task_id,
             status=status,
@@ -2205,28 +3003,43 @@ class DispatcherEngine:
             read_only_violation=read_only_violation,
             checkpoints=dict(prev_res.checkpoints),
             rolled_back=rolled_back,
+            pending_question=None,
+            ask_history=prev_ask_history,
+            ask_count=prev_ask_count,
         )
-        manifest.results[task_id] = updated
-        all_plan_ok = all(
-            (res := manifest.results.get(t.id)) is not None and res.status == "completed"
-            for t in manifest.plan.tasks
-        )
-        all_results_ok = all(r.status == "completed" for r in manifest.results.values())
-        manifest.status = "completed" if (all_plan_ok and all_results_ok) else "completed_with_errors"
-        self.store.save_task_summary(run_id, updated)
-        self.store.save_task_status(
-            run_id,
-            task_id,
-            {
-                "task_id": task_id,
-                "status": status,
-                "worker": target_worker,
-                "model": target_model,
-                "started_at": started_at,
-                "updated_at": time.time(),
-            },
-        )
-        self.store.save_manifest(manifest)
+        async with effective_lock:
+            manifest.results[task_id] = updated
+            if own_manifest:
+                if any(r.status == "needs_input" for r in manifest.results.values()):
+                    manifest.status = "needs_input"
+                else:
+                    all_plan_ok = all(
+                        (res := manifest.results.get(t.id)) is not None
+                        and res.status == "completed"
+                        for t in manifest.plan.tasks
+                    )
+                    all_results_ok = all(
+                        r.status == "completed" for r in manifest.results.values()
+                    )
+                    manifest.status = (
+                        "completed"
+                        if (all_plan_ok and all_results_ok)
+                        else "completed_with_errors"
+                    )
+            self.store.save_task_summary(run_id, updated)
+            self.store.save_task_status(
+                run_id,
+                task_id,
+                {
+                    "task_id": task_id,
+                    "status": status,
+                    "worker": target_worker,
+                    "model": target_model,
+                    "started_at": started_at,
+                    "updated_at": time.time(),
+                },
+            )
+            self.store.save_manifest(manifest)
         return updated
 
     def resume_task(
@@ -2359,15 +3172,23 @@ class DispatcherEngine:
             read_only_violation=prev_res.read_only_violation,
             checkpoints=dict(prev_res.checkpoints),
             rolled_back=prev_res.rolled_back,
+            pending_question=prev_res.pending_question,
+            ask_history=list(prev_res.ask_history),
+            ask_count=prev_res.ask_count,
         )
 
         manifest.results[task_id] = updated
-        all_plan_ok = all(
-            (res := manifest.results.get(t.id)) is not None and res.status == "completed"
-            for t in manifest.plan.tasks
-        )
-        all_results_ok = all(r.status == "completed" for r in manifest.results.values())
-        manifest.status = "completed" if (all_plan_ok and all_results_ok) else "completed_with_errors"
+        if any(r.status == "needs_input" for r in manifest.results.values()):
+            manifest.status = "needs_input"
+        else:
+            all_plan_ok = all(
+                (res := manifest.results.get(t.id)) is not None and res.status == "completed"
+                for t in manifest.plan.tasks
+            )
+            all_results_ok = all(r.status == "completed" for r in manifest.results.values())
+            manifest.status = (
+                "completed" if (all_plan_ok and all_results_ok) else "completed_with_errors"
+            )
 
         self.store.save_task_summary(run_id, updated)
         prev_status_payload = self.store.load_task_status(run_id, task_id) or {}
@@ -2463,7 +3284,7 @@ class DispatcherEngine:
             if target_ids and task.id not in target_ids:
                 continue
             res = manifest.results.get(task.id)
-            if not res or not res.worktrees:
+            if not res or not res.worktrees or res.status == "needs_input":
                 continue
             ws_info = resolve_target(task.workspace, config)
             repo_by_name = {r.name: r for r in ws_info.repos}
@@ -2630,7 +3451,7 @@ class DispatcherEngine:
 
         for task in manifest.plan.tasks:
             res = manifest.results.get(task.id)
-            if not res or not res.worktrees:
+            if not res or not res.worktrees or res.status == "needs_input":
                 continue
             ws_info = resolve_target(task.workspace, config)
             repo_by_name = {r.name: r for r in ws_info.repos}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import secrets
 import time
@@ -12,12 +13,14 @@ from pathlib import Path
 from typing import Any
 
 from . import security
+from .ask_protocol import build_ask_prompt_section, parse_castrun_ask
 from .config import is_isolated_track, load_config
 from .diff_collector import CollectedDiff, collect_uncommitted_diff
 from .engine import _collect_external_context_dirs, _watchdog_for
 from .fs_guard import DirSnapshot, capture_snapshot, diff_snapshot
 from .i18n import get_runtime_lang, t
-from .models import PlanSpec, QuotaSnapshot, RouteDecision, TaskResult, TaskSpec
+from .models import PlanSpec, QuotaSnapshot, RouteDecision, TaskQuestion, TaskResult, TaskSpec
+from .notify import notify_run_needs_input
 from .origin import detect_me, resolve_origin
 from .quota import (
     classify_agy_pool,
@@ -35,7 +38,7 @@ from .registry import (
 from .runners import get_runner
 from .runners.base import ProcessResult, RunContext, execute_process
 from .scenes import SceneSpec, get_scene, load_scenes, localized_scene_field
-from .store import RunStore
+from .store import RunStore, utc_now_iso
 from .workspace import resolve_target, resolve_track
 
 _EFFORT_TO_PROFILE: dict[str, str] = {
@@ -624,6 +627,7 @@ def run_cast(
     resume_ref: str | None = None,
     context_files: Sequence[str] | None = None,
     allow_dirty: bool = False,
+    allow_ask: bool = False,
     force: bool = False,
     timeout_seconds: int = 600,
     origin: str | None = None,
@@ -782,6 +786,9 @@ def run_cast(
     run_id = make_cast_run_id(scene.id)
     task_id = scene.id
     role_name = scene.id if scene.id in (config.get("roles") or {}) else None
+    effective_allow_ask = bool(allow_ask)
+    prev_ask_count = int(prev_res.ask_count) if prev_res is not None else 0
+    prev_ask_history = list(prev_res.ask_history) if prev_res is not None else []
     task_spec = TaskSpec(
         id=task_id,
         prompt=task_text,
@@ -798,7 +805,15 @@ def run_cast(
         read_only=True,
         allow_fallback=False,
         effort=effective_effort,
+        allow_ask=effective_allow_ask,
     )
+    if effective_allow_ask and task_spec.max_asks > 0 and prev_ask_count < task_spec.max_asks:
+        ask_section = build_ask_prompt_section(
+            max_asks=task_spec.max_asks,
+            ask_count=prev_ask_count,
+        )
+        if ask_section:
+            full_prompt = f"{full_prompt.rstrip()}\n\n{ask_section}\n"
     plan = PlanSpec(run_name=f"cast-{scene.id}-{ws_info.alias}", tasks=[task_spec])
     route_reason_parts = [track_reason, f"cast:{scene.id} r{current_round}"]
     if track_override:
@@ -892,6 +907,7 @@ def run_cast(
     touched_files = _diff_snapshots(snapshots)
     read_only_violation = bool(touched_files)
 
+    parsed_question: TaskQuestion | None = None
     if exec_exc is not None or proc_res is None:
         err_msg = str(exec_exc) if exec_exc is not None else "Worker execution failed"
         result = TaskResult(
@@ -905,42 +921,89 @@ def run_cast(
             error=err_msg,
             touched_files=touched_files,
             read_only_violation=read_only_violation,
+            ask_history=prev_ask_history,
+            ask_count=prev_ask_count,
         )
     else:
-        status = "failed" if proc_res.is_error else "completed"
-        result = TaskResult(
-            task_id=task_id,
-            status=status,
-            worker=selected_worker,
-            model=effective_model,
-            session_id=proc_res.session_id or resume_session_id,
-            exit_code=proc_res.exit_code,
-            duration_seconds=proc_res.duration_seconds,
-            response_summary=proc_res.response_text[:16000],
-            rate_limited=proc_res.rate_limited,
-            error=proc_res.error_message,
-            usage=dict(proc_res.usage or {}),
-            touched_files=touched_files,
-            read_only_violation=read_only_violation,
-        )
+        if (
+            effective_allow_ask
+            and prev_ask_count < task_spec.max_asks
+            and not proc_res.is_error
+            and proc_res.exit_code == 0
+        ):
+            parsed_question = parse_castrun_ask(
+                proc_res.response_text or "",
+                ask_round=prev_ask_count + 1,
+            )
+        if parsed_question is not None:
+            result = TaskResult(
+                task_id=task_id,
+                status="needs_input",
+                worker=selected_worker,
+                model=effective_model,
+                session_id=proc_res.session_id or resume_session_id,
+                exit_code=proc_res.exit_code,
+                duration_seconds=proc_res.duration_seconds,
+                response_summary=proc_res.response_text[:16000],
+                rate_limited=proc_res.rate_limited,
+                error=None,
+                usage=dict(proc_res.usage or {}),
+                touched_files=touched_files,
+                read_only_violation=read_only_violation,
+                pending_question=parsed_question,
+                ask_history=prev_ask_history,
+                ask_count=prev_ask_count + 1,
+            )
+        else:
+            status = "failed" if proc_res.is_error else "completed"
+            result = TaskResult(
+                task_id=task_id,
+                status=status,
+                worker=selected_worker,
+                model=effective_model,
+                session_id=proc_res.session_id or resume_session_id,
+                exit_code=proc_res.exit_code,
+                duration_seconds=proc_res.duration_seconds,
+                response_summary=proc_res.response_text[:16000],
+                rate_limited=proc_res.rate_limited,
+                error=proc_res.error_message,
+                usage=dict(proc_res.usage or {}),
+                touched_files=touched_files,
+                read_only_violation=read_only_violation,
+                ask_history=prev_ask_history,
+                ask_count=prev_ask_count,
+            )
 
     manifest.results[task_id] = result
     manifest.status = result.status
     store.save_task_summary(run_id, result)
-    store.save_task_status(
-        run_id,
-        task_id,
-        {
-            "status": result.status,
-            "worker": selected_worker,
-            "model": effective_model,
-            "duration_seconds": result.duration_seconds,
-        },
-    )
+    status_payload: dict[str, Any] = {
+        "status": result.status,
+        "worker": selected_worker,
+        "model": effective_model,
+        "duration_seconds": result.duration_seconds,
+    }
+    if parsed_question is not None:
+        status_payload["pending_question"] = parsed_question.to_dict()
+        status_payload["ask_count"] = result.ask_count
+        store.append_task_event(
+            run_id,
+            task_id,
+            {
+                "type": "needs_input",
+                "task_id": task_id,
+                **parsed_question.to_dict(),
+                "__timestamp": parsed_question.asked_at or utc_now_iso(),
+            },
+        )
+    store.save_task_status(run_id, task_id, status_payload)
     store.save_task_diff(run_id, task_id, "")
     store.save_manifest(manifest)
+    if parsed_question is not None:
+        with contextlib.suppress(Exception):
+            notify_run_needs_input(manifest, task_id, parsed_question, config)
 
-    if result.status != "completed":
+    if result.status not in ("completed", "needs_input"):
         reason = (
             result.error
             or (proc_res.stall_reason if proc_res else None)
@@ -999,7 +1062,7 @@ def run_cast(
         )
 
     response_text = proc_res.response_text if proc_res is not None else ""
-    return {
+    payload_out: dict[str, Any] = {
         "run_id": run_id,
         "mode": "cast",
         "scene": scene.id,
@@ -1024,3 +1087,7 @@ def run_cast(
         "after_guidance": localized_after,
         "origin": effective_origin,
     }
+    if result.pending_question is not None:
+        payload_out["pending_question"] = result.pending_question.to_dict()
+        payload_out["ask_count"] = result.ask_count
+    return payload_out

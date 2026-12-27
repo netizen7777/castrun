@@ -39,6 +39,7 @@ export type BubbleKind =
   | 'reply'
   | 'done'
   | 'error'
+  | 'needs_input'
   | 'handoff'
   | 'rescue'
   | 'lock'
@@ -237,6 +238,7 @@ export interface OfficeSummary {
   queued: number;
   idle: number;
   failed: number;
+  needsInput: number;
   total: number;
   hasAlert: boolean;
 }
@@ -387,7 +389,7 @@ const KEYWORD_RULES: readonly {re: RegExp; role: OfficeRole}[] = [
   {re: /search|explore/i, role: 'scout'},
 ];
 
-type StatusBucket = 'running' | 'completed' | 'failed' | 'queued';
+type StatusBucket = 'running' | 'needs_input' | 'completed' | 'failed' | 'queued';
 
 interface RolePlan {
   primary: Map<OfficeRole, OfficeTaskInput>;
@@ -416,9 +418,10 @@ function residentKey(role: OfficeRole): string {
 function taskPriority(status: string): number {
   const bucket = classifyStatus(status);
   if (bucket === 'running') return 0;
-  if (bucket === 'failed') return 1;
-  if (bucket === 'queued') return 2;
-  return 3;
+  if (bucket === 'needs_input') return 1;
+  if (bucket === 'failed') return 2;
+  if (bucket === 'queued') return 3;
+  return 4;
 }
 
 function activityKeyForTag(tag: LoungeInteractionTag): AmbientActivityKey {
@@ -450,6 +453,9 @@ function classifyStatus(status: string): StatusBucket {
   const s = (status || '').toLowerCase();
   if (s === 'running' || s === 'in_progress' || s === 'started' || s === 'active') {
     return 'running';
+  }
+  if (s === 'needs_input') {
+    return 'needs_input';
   }
   if (s === 'completed' || s === 'done' || s === 'succeeded' || s === 'success') {
     return 'completed';
@@ -793,7 +799,7 @@ export class OfficeSimulation {
     for (const other of this.agents.values()) {
       if (other.key === claimantKey || other.seatId !== seatId) continue;
       const bucket = classifyStatus(other.status);
-      if (bucket === 'running' || bucket === 'failed') continue;
+      if (bucket === 'running' || bucket === 'needs_input' || bucket === 'failed') continue;
       if (other.source === 'external' && other.externalSession?.activity_state === 'active') continue;
       if (other.scriptLock === 'social') {
         this.interruptSocialFor(other.key);
@@ -943,7 +949,8 @@ export class OfficeSimulation {
     if (this.deskPropBubbles.size > 0) return true;
     if (this.pets.some((pet) => pet.bubble)) return true;
     for (const agent of this.agents.values()) {
-      if (classifyStatus(agent.status) === 'running') return true;
+      const bucket = classifyStatus(agent.status);
+      if (bucket === 'running' || bucket === 'needs_input') return true;
       if (agent.source === 'external' && agent.externalSession?.activity_state === 'active') return true;
       if (agent.isSelected) return true;
       if (agent.scriptLock !== 'none') return true;
@@ -956,7 +963,8 @@ export class OfficeSimulation {
         agent.action === 'handoff_walk' ||
         agent.action === 'handoff_give' ||
         agent.action === 'rescue_run' ||
-        agent.action === 'wait_lock'
+        agent.action === 'wait_lock' ||
+        agent.action === 'needs_input'
       ) {
         return true;
       }
@@ -1208,7 +1216,10 @@ export class OfficeSimulation {
 
     for (const group of byGroup.values()) {
       if (group.length < 2) continue;
-      const hasRunning = group.some((t) => classifyStatus(t.status) === 'running');
+      const hasRunning = group.some((t) => {
+        const b = classifyStatus(t.status);
+        return b === 'running' || b === 'needs_input';
+      });
       for (const t of group) {
         const bucket = classifyStatus(t.status);
         if (bucket === 'queued' && (hasRunning || group.length >= 2)) {
@@ -1479,6 +1490,9 @@ export class OfficeSimulation {
             agent.scriptLock = 'entrance';
             if (agent.path.length > 0) {
               agent.action = 'walk';
+              if (agent.bubble?.kind === 'needs_input') {
+                agent.bubble = null;
+              }
             } else {
               const working = deriveWorkingBehavior(task.latestKind, task.latestTitle);
               agent.action = working.action;
@@ -1505,6 +1519,37 @@ export class OfficeSimulation {
             agent.bubble = working.bubble;
           }
           if (seat) agent.facing = seat.facing;
+        }
+      } else if (nextBucket === 'needs_input') {
+        this.interruptSocialFor(agent.key);
+        this.animQueue = this.animQueue.filter(
+          (ev) => ev.kind === 'dag_handoff' || ev.kind === 'social_pair' || ev.agentKey !== agent.key,
+        );
+        let seat = this.getSeatById(agent.seatId) ?? this.getSeatById(agent.assignedSeatId);
+        if (seat) this.evictPretenderFromSeat(seat.id, agent.key);
+        if (!seat || this.occupiedSeatIds(agent.key).has(seat.id)) {
+          seat = assignSeat(this.map, agent.role, this.occupiedSeatIds(agent.key));
+        }
+        agent.seatId = seat ? seat.id : null;
+        if (seat) agent.assignedSeatId = seat.id;
+        agent.loungeSpotIndex = null;
+        agent.scriptLock = 'none';
+        agent.carryingPaper = false;
+        agent.opacity = 1;
+        agent.path = [];
+        if (seat) {
+          this.placeOnTile(agent, seat.chairCoord);
+          agent.facing = seat.facing;
+        }
+        agent.action = 'needs_input';
+        agent.bubble = {
+          kind: 'needs_input',
+          text: t('office.bubble.needs_input'),
+          ttl: Infinity,
+          maxTtl: Infinity,
+        };
+        if (prevBucket !== 'needs_input') {
+          this.alertTimer = Math.max(this.alertTimer, ALERT_HIGHLIGHT_SEC);
         }
       } else if (nextBucket === 'failed') {
         this.interruptSocialFor(agent.key);
@@ -1599,6 +1644,7 @@ export class OfficeSimulation {
               agent.bubble = null;
             } else if (
               prevBucket === 'running' ||
+              prevBucket === 'needs_input' ||
               prevBucket === 'failed' ||
               prev?.waitingLock ||
               agent.tileCol !== spot.col ||
@@ -1715,6 +1761,20 @@ export class OfficeSimulation {
         const working = deriveWorkingBehavior(task.latestKind, task.latestTitle);
         agent.action = working.action;
         agent.bubble = working.bubble;
+      } else if (bucket === 'needs_input') {
+        const seat = reservedSeat ?? assignSeat(this.map, role, this.occupiedSeatIds());
+        agent.seatId = seat ? seat.id : null;
+        if (seat) agent.assignedSeatId = seat.id;
+        const coord = seat?.chairCoord ?? {col: this.map.zones.dev.minCol + 1, row: 4};
+        this.placeOnTile(agent, coord);
+        agent.facing = seat?.facing ?? 'down';
+        agent.action = 'needs_input';
+        agent.bubble = {
+          kind: 'needs_input',
+          text: t('office.bubble.needs_input'),
+          ttl: Infinity,
+          maxTtl: Infinity,
+        };
       } else if (bucket === 'failed') {
         const seat = reservedSeat ?? assignSeat(this.map, role, this.occupiedSeatIds());
         agent.seatId = seat ? seat.id : null;
@@ -2088,6 +2148,18 @@ export class OfficeSimulation {
           if (!agent.bubble || agent.bubble.ttl === Infinity) {
             agent.bubble = working.bubble;
           }
+        } else if (bucket === 'needs_input') {
+          const seat = this.getSeatById(agent.seatId);
+          if (seat) agent.facing = seat.facing;
+          agent.action = 'needs_input';
+          if (!agent.bubble || agent.bubble.ttl === Infinity) {
+            agent.bubble = {
+              kind: 'needs_input',
+              text: t('office.bubble.needs_input'),
+              ttl: Infinity,
+              maxTtl: Infinity,
+            };
+          }
         } else if (bucket === 'queued' && agent.bubble?.kind === 'lock') {
           agent.action = 'wait_lock';
           agent.facing = 'left';
@@ -2150,6 +2222,13 @@ export class OfficeSimulation {
         if (classifyStatus(agent.status) === 'running' && agent.scriptLock === 'none') {
           const working = deriveWorkingBehavior(agent.latestKind, agent.latestTitle);
           agent.bubble = working.bubble;
+        } else if (classifyStatus(agent.status) === 'needs_input') {
+          agent.bubble = {
+            kind: 'needs_input',
+            text: t('office.bubble.needs_input'),
+            ttl: Infinity,
+            maxTtl: Infinity,
+          };
         } else if (classifyStatus(agent.status) === 'failed') {
           agent.bubble = {kind: 'error', text: '!', ttl: Infinity, maxTtl: Infinity};
         } else {
@@ -2218,6 +2297,10 @@ export class OfficeSimulation {
       case 'rest':
       case 'wait_lock': {
         agent.frame = 7;
+        break;
+      }
+      case 'needs_input': {
+        agent.frame = agent.seatId !== null ? 7 : 1;
         break;
       }
       case 'error': {
@@ -2759,28 +2842,38 @@ export class OfficeSimulation {
     let queued = 0;
     let idle = 0;
     let failed = 0;
+    let needsInput = 0;
     for (const agent of this.agents.values()) {
       if (agent.source === 'external' && agent.externalSession?.activity_state === 'active') {
         busy += 1;
         continue;
       }
-      if (agent.key.startsWith('resident:') && classifyStatus(agent.status) !== 'failed') {
+      const bucket = classifyStatus(agent.status);
+      if (agent.key.startsWith('resident:') && bucket !== 'failed' && bucket !== 'needs_input') {
         idle += 1;
         continue;
       }
-      const bucket = classifyStatus(agent.status);
-      if (bucket === 'running') busy += 1;
-      else if (bucket === 'queued') queued += 1;
-      else if (bucket === 'failed') failed += 1;
-      else idle += 1;
+      if (bucket === 'running') {
+        busy += 1;
+      } else if (bucket === 'needs_input') {
+        busy += 1;
+        needsInput += 1;
+      } else if (bucket === 'queued') {
+        queued += 1;
+      } else if (bucket === 'failed') {
+        failed += 1;
+      } else {
+        idle += 1;
+      }
     }
     return {
       busy,
       queued,
       idle,
       failed,
+      needsInput,
       total: this.agents.size,
-      hasAlert: this.alertTimer > 0,
+      hasAlert: this.alertTimer > 0 || needsInput > 0,
     };
   }
 
@@ -2834,9 +2927,12 @@ export class OfficeSimulation {
     agent.isResident = plan.residentByKey.get(task.key) ?? false;
     agent.variantIndex = plan.variantByKey.get(task.key) ?? 0;
     const bucket = classifyStatus(task.status);
-    agent.source = bucket === 'running' || bucket === 'failed' ? 'dispatcher' : 'idle';
+    agent.source =
+      bucket === 'running' || bucket === 'needs_input' || bucket === 'failed' ? 'dispatcher' : 'idle';
     agent.externalSession = null;
-    if (bucket === 'running' || bucket === 'failed') setAmbientActivity(agent, null);
+    if (bucket === 'running' || bucket === 'needs_input' || bucket === 'failed') {
+      setAmbientActivity(agent, null);
+    }
   }
 
   private rekeyAgent(oldKey: string, nextKey: string): void {
@@ -3029,7 +3125,7 @@ export class OfficeSimulation {
     for (const agent of this.agents.values()) {
       if (!agent.isResident) continue;
       const bucket = classifyStatus(agent.status);
-      if (bucket === 'running' || bucket === 'failed') busy.add(agent.role);
+      if (bucket === 'running' || bucket === 'needs_input' || bucket === 'failed') busy.add(agent.role);
     }
 
     const assigned = new Map<OfficeRole, OfficeExternalSession>();
@@ -3143,7 +3239,7 @@ export class OfficeSimulation {
     agent.source = 'idle';
     if (agent.scriptLock !== 'none') return;
     const bucket = classifyStatus(agent.status);
-    if (bucket === 'running' || bucket === 'failed') {
+    if (bucket === 'running' || bucket === 'needs_input' || bucket === 'failed') {
       agent.source = 'dispatcher';
       return;
     }
@@ -3166,6 +3262,7 @@ export class OfficeSimulation {
     if (agent.scriptLock !== 'none' || agent.path.length > 0) return false;
     if (
       agent.action === 'wait_lock' ||
+      agent.action === 'needs_input' ||
       agent.action === 'walk' ||
       agent.action === 'handoff_walk' ||
       agent.action === 'rescue_run' ||
@@ -3175,13 +3272,13 @@ export class OfficeSimulation {
     }
     if (agent.source === 'external' && agent.externalSession?.activity_state === 'active') return false;
     const bucket = classifyStatus(agent.status);
-    return bucket !== 'running' && bucket !== 'failed';
+    return bucket !== 'running' && bucket !== 'needs_input' && bucket !== 'failed';
   }
 
   private isIdleStatusAgent(agent: AgentEntity): boolean {
     if (agent.source === 'external' && agent.externalSession?.activity_state === 'active') return false;
     const bucket = classifyStatus(agent.status);
-    if (bucket === 'running' || bucket === 'failed') return false;
+    if (bucket === 'running' || bucket === 'needs_input' || bucket === 'failed') return false;
     if (agent.action === 'wait_lock' || agent.bubble?.kind === 'lock') return false;
     return true;
   }
@@ -3969,6 +4066,7 @@ export class OfficeSimulation {
     const bucket = classifyStatus(agent.status);
     const wasRunning =
       bucket === 'running' ||
+      bucket === 'needs_input' ||
       (agent.source === 'external' && agent.externalSession?.activity_state === 'active');
 
     this.dragState = {
@@ -4044,7 +4142,12 @@ export class OfficeSimulation {
       if (seat) {
         agent.path = findPath(this.map, safe, seat.chairCoord);
         agent.moveSpeed = FAST_WALK_SPEED;
-        agent.action = agent.path.length > 0 ? 'walk' : deriveWorkingBehavior(agent.latestKind, agent.latestTitle).action;
+        agent.action =
+          agent.path.length > 0
+            ? 'walk'
+            : classifyStatus(agent.status) === 'needs_input'
+              ? 'needs_input'
+              : deriveWorkingBehavior(agent.latestKind, agent.latestTitle).action;
         if (agent.path.length === 0) agent.facing = seat.facing;
       }
       agent.bubble = {kind: 'drag', text: t('office.bubble.back_to_work'), ttl: 1.4, maxTtl: 1.4};
@@ -4171,7 +4274,15 @@ export class OfficeSimulation {
     agent.action = drag.originAction;
     agent.dragOffsetY = 0;
     agent.scriptLock = 'none';
-    agent.bubble = null;
+    agent.bubble =
+      classifyStatus(agent.status) === 'needs_input'
+        ? {
+            kind: 'needs_input',
+            text: t('office.bubble.needs_input'),
+            ttl: Infinity,
+            maxTtl: Infinity,
+          }
+        : null;
     this.syncSeatOccupancyState();
   }
 

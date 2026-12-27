@@ -103,6 +103,87 @@ class DevServerSpec:
 
 
 @dataclass
+class QuestionOption:
+    """Selectable option attached to a Worker ask prompt."""
+
+    id: str
+    label: str
+    recommended: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> QuestionOption:
+        return cls(
+            id=str(data["id"]),
+            label=str(data["label"]),
+            recommended=bool(data.get("recommended", False)),
+        )
+
+
+@dataclass
+class TaskQuestion:
+    """Structured blocking question emitted by a Worker via castrun-ask."""
+
+    ask_id: str
+    round: int
+    question: str
+    context: str = ""
+    options: list[QuestionOption] = field(default_factory=list)
+    allow_free_text: bool = True
+    asked_at: str = ""
+    answer: str | None = None
+    selected_option: str | None = None
+    replied_at: str | None = None
+    replied_by: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ask_id": self.ask_id,
+            "round": self.round,
+            "question": self.question,
+            "context": self.context,
+            "options": [o.to_dict() for o in self.options],
+            "allow_free_text": self.allow_free_text,
+            "asked_at": self.asked_at,
+            "answer": self.answer,
+            "selected_option": self.selected_option,
+            "replied_at": self.replied_at,
+            "replied_by": self.replied_by,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TaskQuestion:
+        raw_round = data.get("round")
+        round_num = int(raw_round) if raw_round is not None else 1
+        raw_options = data.get("options") or []
+        options = [
+            o if isinstance(o, QuestionOption) else QuestionOption.from_dict(o)
+            for o in raw_options
+        ]
+        raw_aft = data.get("allow_free_text")
+        allow_free_text = True if raw_aft is None else bool(raw_aft)
+        raw_answer = data.get("answer")
+        raw_selected = data.get("selected_option")
+        raw_replied_at = data.get("replied_at")
+        raw_replied_by = data.get("replied_by")
+        return cls(
+            ask_id=str(data["ask_id"]),
+            round=round_num,
+            question=str(data["question"]),
+            context=str(data.get("context") or ""),
+            options=options,
+            allow_free_text=allow_free_text,
+            asked_at=str(data.get("asked_at") or ""),
+            answer=str(raw_answer) if raw_answer is not None else None,
+            selected_option=str(raw_selected) if raw_selected is not None else None,
+            replied_at=str(raw_replied_at) if raw_replied_at is not None else None,
+            replied_by=str(raw_replied_by) if raw_replied_by is not None else None,
+        )
+
+
+@dataclass
 class TaskSpec:
     """Single executable task inside a dispatch plan."""
 
@@ -133,6 +214,8 @@ class TaskSpec:
     context_window: str | None = None
     effort: str | None = None
     dev_server: DevServerSpec | None = None
+    allow_ask: bool | None = None
+    max_asks: int = 3
 
     def __post_init__(self) -> None:
         self.id = validate_safe_id(self.id, label="task_id")
@@ -157,6 +240,10 @@ class TaskSpec:
             dev_server = DevServerSpec.from_dict(raw_dev_server)
         else:
             raise ValueError("task.dev_server must be a dict, DevServerSpec, or None")
+        raw_allow_ask = data.get("allow_ask")
+        allow_ask = None if raw_allow_ask is None else bool(raw_allow_ask)
+        raw_max_asks = data.get("max_asks")
+        max_asks = 3 if raw_max_asks is None else max(0, int(raw_max_asks))
         return cls(
             id=str(data["id"]),
             prompt=str(data["prompt"]),
@@ -185,6 +272,8 @@ class TaskSpec:
             context_window=ctx_window or None,
             effort=effort or None,
             dev_server=dev_server,
+            allow_ask=allow_ask,
+            max_asks=max_asks,
         )
 
 
@@ -369,6 +458,9 @@ class TaskResult:
     read_only_violation: bool = False
     checkpoints: dict[str, str] = field(default_factory=dict)
     rolled_back: bool = False
+    pending_question: TaskQuestion | None = None
+    ask_history: list[TaskQuestion] = field(default_factory=list)
+    ask_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -379,6 +471,23 @@ class TaskResult:
         verify_error_kind = (
             str(raw_verify_error_kind).strip() if raw_verify_error_kind is not None else ""
         ) or None
+        raw_pending = data.get("pending_question")
+        if raw_pending is None:
+            pending_question = None
+        elif isinstance(raw_pending, TaskQuestion):
+            pending_question = raw_pending
+        elif isinstance(raw_pending, dict):
+            pending_question = TaskQuestion.from_dict(raw_pending)
+        else:
+            pending_question = None
+        raw_history = data.get("ask_history") or []
+        ask_history = [
+            item if isinstance(item, TaskQuestion) else TaskQuestion.from_dict(item)
+            for item in raw_history
+            if isinstance(item, (TaskQuestion, dict))
+        ]
+        raw_ask_count = data.get("ask_count")
+        ask_count = max(0, int(raw_ask_count)) if raw_ask_count is not None else 0
         return cls(
             task_id=str(data["task_id"]),
             status=str(data["status"]),
@@ -405,6 +514,9 @@ class TaskResult:
             read_only_violation=bool(data.get("read_only_violation", False)),
             checkpoints=dict(data.get("checkpoints") or {}),
             rolled_back=bool(data.get("rolled_back", False)),
+            pending_question=pending_question,
+            ask_history=ask_history,
+            ask_count=ask_count,
         )
 
 

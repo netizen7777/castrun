@@ -199,6 +199,43 @@ export interface RollbackRunResult {
   errors: string[];
 }
 
+export interface QuestionOption {
+  id: string;
+  label: string;
+  recommended?: boolean;
+}
+
+export interface TaskQuestion {
+  ask_id: string;
+  round: number;
+  question: string;
+  context?: string;
+  options: QuestionOption[];
+  allow_free_text: boolean;
+  asked_at?: string;
+  answer?: string | null;
+  selected_option?: string | null;
+  replied_at?: string | null;
+  replied_by?: string | null;
+}
+
+export interface ReplyTaskPayload {
+  answer?: string;
+  option_id?: string;
+  abort?: boolean;
+  escalate?: boolean;
+}
+
+export interface ReplyTaskResult {
+  ok: boolean;
+  run_id: string;
+  task_id: string;
+  action: string;
+  status: string;
+  runner_pid?: number | null;
+  error?: string;
+}
+
 export interface AdminStreamSnapshot {
   origin?: string;
   runs?: unknown[];
@@ -363,6 +400,76 @@ export function parseRollbackRunResult(raw: unknown): RollbackRunResult {
   };
 }
 
+export function parseTaskQuestion(raw: unknown): TaskQuestion | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const askId = typeof obj.ask_id === 'string' ? obj.ask_id.trim() : '';
+  const question = typeof obj.question === 'string' ? obj.question.trim() : '';
+  if (!askId || !question) return null;
+  const round =
+    typeof obj.round === 'number' && Number.isFinite(obj.round) && obj.round >= 1
+      ? Math.floor(obj.round)
+      : 1;
+  const context =
+    typeof obj.context === 'string' && obj.context.trim() ? obj.context.trim() : undefined;
+  const rawOptions = Array.isArray(obj.options) ? obj.options : [];
+  const options: QuestionOption[] = [];
+  for (const item of rawOptions) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+    const label = typeof rec.label === 'string' ? rec.label.trim() : '';
+    if (!id || !label) continue;
+    options.push({
+      id,
+      label,
+      recommended: Boolean(rec.recommended),
+    });
+  }
+  const allowFreeText = typeof obj.allow_free_text === 'boolean' ? obj.allow_free_text : true;
+  const askedAt =
+    typeof obj.asked_at === 'string' && obj.asked_at.trim() ? obj.asked_at.trim() : undefined;
+  const answer = typeof obj.answer === 'string' ? obj.answer : null;
+  const selectedOption =
+    typeof obj.selected_option === 'string' && obj.selected_option.trim()
+      ? obj.selected_option.trim()
+      : null;
+  const repliedAt =
+    typeof obj.replied_at === 'string' && obj.replied_at.trim() ? obj.replied_at.trim() : null;
+  const repliedBy =
+    typeof obj.replied_by === 'string' && obj.replied_by.trim() ? obj.replied_by.trim() : null;
+  return {
+    ask_id: askId,
+    round,
+    question,
+    ...(context ? {context} : {}),
+    options,
+    allow_free_text: allowFreeText,
+    ...(askedAt ? {asked_at: askedAt} : {}),
+    answer,
+    selected_option: selectedOption,
+    replied_at: repliedAt,
+    replied_by: repliedBy,
+  };
+}
+
+export function parseReplyTaskResult(raw: unknown): ReplyTaskResult {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const error = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : undefined;
+  const ok = typeof obj.ok === 'boolean' ? obj.ok : !error;
+  const runnerPid =
+    typeof obj.runner_pid === 'number' && Number.isFinite(obj.runner_pid) ? obj.runner_pid : null;
+  return {
+    ok,
+    run_id: typeof obj.run_id === 'string' ? obj.run_id : '',
+    task_id: typeof obj.task_id === 'string' ? obj.task_id : '',
+    action: typeof obj.action === 'string' ? obj.action : '',
+    status: typeof obj.status === 'string' ? obj.status : '',
+    runner_pid: runnerPid,
+    ...(error ? {error} : {}),
+  };
+}
+
 export function canRollbackTask(task: RollbackTaskCandidate | null | undefined): boolean {
   if (!task || isActiveRunOrTaskStatus(task.status) || task.rolled_back) return false;
   return Array.isArray(task.checkpoints) && task.checkpoints.length > 0;
@@ -453,6 +560,7 @@ export interface MonitorHostBridge {
   getControlState?(): Promise<ControlState>;
   setPauseWrites?(paused: boolean, reason?: string): Promise<PauseWritesResult>;
   rollbackRun?(runId: string, taskId?: string, repo?: string): Promise<RollbackRunResult>;
+  replyTask?(runId: string, taskId: string, payload: ReplyTaskPayload): Promise<ReplyTaskResult>;
   getMonitorConfig?(): Promise<MonitorConfig>;
   updateMonitorConfig?(patch: MonitorConfigPatch): Promise<MonitorConfig>;
   resetMonitorConfig?(): Promise<MonitorConfig>;

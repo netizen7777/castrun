@@ -101,6 +101,26 @@ def _summarize_event_line(raw_line: str) -> str | None:
     if typ == "permission_denied":
         label = str(obj.get("title") or obj.get("kind") or "tool")
         return f"permission_denied: {label}"
+    if typ == "needs_input":
+        raw_q = obj.get("question")
+        if isinstance(raw_q, dict):
+            q_text = str(raw_q.get("question") or "")
+        else:
+            q_text = str(raw_q or obj.get("text") or obj.get("message") or "")
+        q_clean = q_text.strip().replace(chr(10), " ")[:80]
+        return f"needs_input: {q_clean}" if q_clean else "needs_input"
+    if typ == "user_reply":
+        if obj.get("abort"):
+            return "user_reply: [aborted]"
+        ans_text = str(
+            obj.get("answer")
+            or obj.get("reply")
+            or obj.get("selected_option")
+            or obj.get("text")
+            or ""
+        )
+        ans_clean = ans_text.strip().replace(chr(10), " ")[:80]
+        return f"user_reply: {ans_clean}" if ans_clean else "user_reply"
     if typ == "result":
         return f"result: {obj.get('subtype', 'done')}"
     if typ == "error":
@@ -281,4 +301,41 @@ class RunStore:
         tdir.mkdir(parents=True, exist_ok=True)
         path = tdir / "prompt.md"
         path.write_text(prompt_text, encoding="utf-8")
+        return path
+
+    def save_pending_reply(self, run_id: str, task_id: str, payload: dict[str, Any]) -> Path:
+        tdir = self.task_dir(run_id, task_id)
+        tdir.mkdir(parents=True, exist_ok=True)
+        path = tdir / "reply.json"
+        atomic_write_json(path, payload)
+        return path
+
+    def load_pending_reply(self, run_id: str, task_id: str) -> dict[str, Any] | None:
+        path = self.task_dir(run_id, task_id) / "reply.json"
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def clear_pending_reply(self, run_id: str, task_id: str) -> None:
+        path = self.task_dir(run_id, task_id) / "reply.json"
+        path.unlink(missing_ok=True)
+
+    def append_task_event(
+        self,
+        run_id: str,
+        task_id: str,
+        event: dict[str, Any],
+        filename: str = "events-ask.jsonl",
+    ) -> Path:
+        tdir = self.task_dir(run_id, task_id)
+        tdir.mkdir(parents=True, exist_ok=True)
+        clean_name = str(filename or "events-ask.jsonl").strip() or "events-ask.jsonl"
+        path = ensure_within_dir(tdir, tdir / clean_name, label="event_file")
+        line = json.dumps(event, ensure_ascii=False) + "\n"
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
         return path

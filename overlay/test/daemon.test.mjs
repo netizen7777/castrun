@@ -1752,3 +1752,87 @@ test('OverlayDaemon falls back to local disk for snapshots and quick actions whe
     fs.rmSync(hostFilesDir, { recursive: true, force: true });
   }
 });
+
+test('OverlayDaemon steps down without unmounting when superseded by another live daemon and remembers standalone promotion', async () => {
+  const homeDir = makeTempDir();
+  const lockPath = path.join(homeDir, 'overlay-daemon.lock');
+
+  try {
+    // Part 1: Superseded daemon exits without calling unmount hook or deleting new daemon lock
+    const alivePids = new Set([5101, 5102, 6101]);
+    atomicWriteJson(lockPath, {
+      pid: null,
+      admin_port: 28891,
+      standalone: false,
+      owners: [{ kind: 'mcp', pid: 6101 }],
+    });
+
+    const evals = [];
+    let closed = false;
+    const fakeClient = {
+      connected: true,
+      async evaluate(expr) {
+        evals.push(expr);
+        return { result: { value: true } };
+      },
+      close() {
+        closed = true;
+        this.connected = false;
+      },
+    };
+
+    const exits = [];
+    const daemon = new OverlayDaemon({
+      homeDir,
+      pid: 5101,
+      isPidAlive: (pid) => alivePids.has(pid),
+      onExit: (code, reason) => exits.push({ code, reason }),
+    });
+    assert.equal(daemon.acquireLock().acquired, true);
+    daemon.sessions.set('cursor:t1', {
+      key: 'cursor:t1',
+      hostId: 'cursor',
+      origin: 'cursor',
+      targetId: 't1',
+      wsUrl: 'ws://127.0.0.1:9222/devtools/page/t1',
+      port: 9222,
+      client: fakeClient,
+    });
+
+    // Another live daemon (5102) now owns the lock
+    atomicWriteJson(lockPath, {
+      pid: 5102,
+      admin_port: 28891,
+      standalone: true,
+      owners: [],
+    });
+
+    const leaseRes = await daemon.checkLease();
+    assert.equal(leaseRes.action, 'shutdown');
+    assert.equal(leaseRes.reason, 'superseded');
+    assert.equal(leaseRes.ownerPid, 5102);
+    assert.equal(closed, true);
+    assert.equal(evals.length, 0);
+    assert.deepEqual(exits, [{ code: 0, reason: 'superseded' }]);
+    assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, 5102);
+
+    // Part 2: Standalone flag observed from lock is latched in memory
+    const daemon2 = new OverlayDaemon({
+      homeDir,
+      pid: 5102,
+      standalone: false,
+      isPidAlive: (pid) => alivePids.has(pid),
+    });
+    const keep1 = await daemon2.checkLease();
+    assert.equal(keep1.action, 'keep_alive');
+    assert.equal(keep1.standalone, true);
+    assert.equal(daemon2.standalone, true);
+
+    fs.unlinkSync(lockPath);
+    const keep2 = await daemon2.checkLease();
+    assert.equal(keep2.action, 'keep_alive');
+    assert.equal(keep2.standalone, true);
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});

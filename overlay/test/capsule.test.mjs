@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import {
   CAPSULE_MESSAGES,
@@ -12,6 +15,11 @@ import {
   resolveAnchorPlacement,
   resolveOverlayLocale,
 } from '../capsule-state.mjs';
+import {
+  buildLocalHandoff,
+  clearLocalManifestCache,
+  collectLocalCapsuleSnapshot,
+} from '../local-store.mjs';
 import {
   PORTAL_ELEMENT_ID,
   REVEAL_HOOK_NAME,
@@ -1417,4 +1425,349 @@ test('portal host keeps popover/menu on document.body outside titlebar, syncs th
 
   assert.equal(doc.getElementById(ROOT_ELEMENT_ID), null);
   assert.equal(doc.getElementById(PORTAL_ELEMENT_ID), null);
+});
+
+test('computeCapsuleViewModel enforces priority paused > needs_input > failed > running > idle and idle_mode visibility', () => {
+  // 1. paused > needs_input > failed > running
+  const pausedWins = computeCapsuleViewModel(
+    {
+      active_count: 1,
+      failed_tasks: 2,
+      has_unread_failure: true,
+      pause_writes: { paused: true, reason: 'hold' },
+      needs_input_count: 2,
+      needs_input_tasks: [
+        { run_id: 'r1', run_name: 'Run 1', task_id: 't1', question: 'Proceed?', asked_at: '2026-01-01T00:00:00Z' },
+      ],
+    },
+    { enabled: true, language: 'zh-CN' }
+  );
+  assert.equal(pausedWins.tone, 'paused');
+  assert.equal(pausedWins.badgeTone, 'warn');
+  assert.equal(pausedWins.needsInputCount, 2);
+  assert.equal(pausedWins.needsInputTasks.length, 1);
+
+  // 2. needs_input > failed > running (and caps needsInputTasks to 3 + truncates first line)
+  const longLine = 'A'.repeat(120);
+  const needsInputWins = computeCapsuleViewModel(
+    {
+      active_count: 1,
+      failed_tasks: 1,
+      has_unread_failure: true,
+      needs_input_count: 4,
+      needs_input_tasks: [
+        { run_id: 'r1', run_name: 'Run 1', task_id: 't1', question: '\n  First line question\nSecond line detail', asked_at: '2026-01-01T00:01:00Z' },
+        { run_id: 'r1', run_name: 'Run 1', task_id: 't2', question: longLine, asked_at: '2026-01-01T00:02:00Z' },
+        { run_id: 'r2', run_name: 'Run 2', task_id: 't3', question: 'Pick strategy?', asked_at: '2026-01-01T00:03:00Z' },
+        { run_id: 'r2', run_name: 'Run 2', task_id: 't4', question: 'Fourth question', asked_at: '2026-01-01T00:04:00Z' },
+      ],
+    },
+    { enabled: true, idle_mode: 'hidden', language: 'zh-CN' }
+  );
+  assert.equal(needsInputWins.tone, 'needs_input');
+  assert.equal(needsInputWins.badgeTone, 'needs_input');
+  assert.equal(needsInputWins.visible, true);
+  assert.equal(needsInputWins.collapsed, false);
+  assert.equal(needsInputWins.label, '❓ 4 待回复');
+  assert.equal(needsInputWins.tooltip, 'CastRun · 4 待回复');
+  assert.equal(needsInputWins.needsInputCount, 4);
+  assert.equal(needsInputWins.needsInputTasks.length, 3);
+  assert.equal(needsInputWins.needsInputTasks[0].question, 'First line question');
+  assert.ok(needsInputWins.needsInputTasks[1].question.length <= 80);
+  assert.ok(needsInputWins.needsInputTasks[1].question.endsWith('…'));
+
+  // 2b. idle_mode 'alert' and 'hide' stay visible when needs_input > 0
+  for (const idleMode of ['alert', 'hide', 'hidden']) {
+    const vm = computeCapsuleViewModel(
+      {
+        active_count: 0,
+        needs_input_count: 1,
+        needs_input_tasks: [{ run_id: 'r1', run_name: 'R1', task_id: 't1', question: 'Confirm?' }],
+      },
+      { enabled: true, idle_mode: idleMode, language: 'en' }
+    );
+    assert.equal(vm.visible, true, `idle_mode=${idleMode} must stay visible for needs_input`);
+    assert.equal(vm.tone, 'needs_input');
+    assert.equal(vm.label, '❓ 1 needs you');
+    assert.equal(vm.tooltip, 'CastRun · 1 needs you');
+  }
+
+  // 2c. Legacy snapshot fallback: derives needs_input from snapshot.runs
+  const legacyVm = computeCapsuleViewModel(
+    {
+      active_count: 0,
+      runs: [
+        { run_id: 'r-legacy', run_name: 'Legacy Run', status: 'needs_input' },
+        { run_id: 'r-count', run_name: 'Count Run', status: 'running', needs_input_count: 2 },
+      ],
+    },
+    { enabled: true, idle_mode: 'hide', language: 'zh-CN' }
+  );
+  assert.equal(legacyVm.tone, 'needs_input');
+  assert.equal(legacyVm.visible, true);
+  assert.equal(legacyVm.needsInputCount, 3);
+  assert.equal(legacyVm.label, '❓ 3 待回复');
+
+  // 3. failed > running
+  const failedWins = computeCapsuleViewModel(
+    { active_count: 1, failed_tasks: 2, has_unread_failure: true },
+    { enabled: true, language: 'zh-CN' }
+  );
+  assert.equal(failedWins.tone, 'failed');
+  assert.equal(failedWins.badgeTone, 'bad');
+
+  // 4. running > idle
+  const runningWins = computeCapsuleViewModel(
+    { active_count: 1 },
+    { enabled: true, language: 'zh-CN' }
+  );
+  assert.equal(runningWins.tone, 'running');
+  assert.equal(runningWins.badgeTone, 'active');
+
+  // 5. idle
+  const idleVm = computeCapsuleViewModel(
+    { active_count: 0 },
+    { enabled: true, language: 'zh-CN' }
+  );
+  assert.equal(idleVm.tone, 'idle');
+  assert.equal(idleVm.badgeTone, 'none');
+});
+
+test('CAPSULE_MESSAGES and mapTaskStatusBubble support needs_input in zh-CN and en', () => {
+  assert.equal(CAPSULE_MESSAGES['zh-CN'].status_needs_input, '待回复');
+  assert.equal(CAPSULE_MESSAGES.en.status_needs_input, 'Needs you');
+  assert.equal(CAPSULE_MESSAGES['zh-CN'].needs_input_short, '❓ {count} 待回复');
+  assert.equal(CAPSULE_MESSAGES.en.needs_input_short, '❓ {count} needs you');
+  assert.equal(CAPSULE_MESSAGES['zh-CN'].tooltip_needs_input, 'CastRun · {count} 待回复');
+  assert.equal(CAPSULE_MESSAGES.en.tooltip_needs_input, 'CastRun · {count} needs you');
+  assert.equal(CAPSULE_MESSAGES['zh-CN'].needs_input_section, '需要你拍板');
+  assert.equal(CAPSULE_MESSAGES.en.needs_input_section, 'Needs you');
+  assert.equal(CAPSULE_MESSAGES['zh-CN'].reply_in_panel, '去回复 ↗');
+  assert.equal(CAPSULE_MESSAGES.en.reply_in_panel, 'Reply ↗');
+
+  assert.deepEqual(mapTaskStatusBubble('needs_input', 'zh-CN'), {
+    statusKey: 'needs_input',
+    statusBubble: '待回复',
+  });
+  assert.deepEqual(mapTaskStatusBubble('needs_input', 'en'), {
+    statusKey: 'needs_input',
+    statusBubble: 'Needs you',
+  });
+});
+
+test('collectLocalCapsuleSnapshot extracts needs_input_count and redacted needs_input_tasks without treating needs_input as failed or terminal', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'castrun-local-ni-'));
+  try {
+    clearLocalManifestCache();
+    const runDir = path.join(tmpHome, 'runs', 'cursor', 'run-ni-1');
+    fs.mkdirSync(path.join(runDir, 'tasks', 't-confirm'), { recursive: true });
+    fs.mkdirSync(path.join(runDir, 'tasks', 't-live'), { recursive: true });
+
+    const manifest = {
+      run_id: 'run-ni-1',
+      run_name: 'Deploy Flow',
+      origin: 'cursor',
+      status: 'needs_input',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:02:00Z',
+      plan: {
+        tasks: [
+          { id: 't-confirm', role: 'builder' },
+          { id: 't-live', role: 'qa' },
+        ],
+      },
+      routes: [
+        { task_id: 't-confirm', worker: 'cursor', model: 'm1', role: 'builder' },
+        { task_id: 't-live', worker: 'antigravity', model: 'm2', role: 'qa' },
+      ],
+      results: {
+        't-confirm': {
+          task_id: 't-confirm',
+          status: 'needs_input',
+          worker: 'cursor',
+          pending_question: {
+            question: 'Use token sk-abcdefghijklmnopqrstuvwxyz123456 for prod?',
+            asked_at: '2026-01-01T00:01:30Z',
+          },
+        },
+      },
+    };
+    fs.writeFileSync(path.join(runDir, 'manifest.json'), JSON.stringify(manifest), 'utf8');
+    fs.writeFileSync(
+      path.join(runDir, 'tasks', 't-live', 'status.json'),
+      JSON.stringify({
+        status: 'needs_input',
+        worker: 'antigravity',
+        pending_question: {
+          question: 'Confirm migration with Bearer secret_token_1234567890?',
+          asked_at: '2026-01-01T00:01:45Z',
+        },
+      }),
+      'utf8'
+    );
+
+    const snap = collectLocalCapsuleSnapshot({
+      homeDir: tmpHome,
+      origin: 'cursor',
+      nowMs: Date.parse('2026-01-01T00:03:00Z'),
+    });
+
+    assert.equal(snap.needs_input_count, 2);
+    assert.equal(snap.needs_input_tasks.length, 2);
+    assert.equal(snap.failed_tasks, 0);
+    assert.equal(snap.has_unread_failure, false);
+
+    assert.equal(snap.needs_input_tasks[0].run_id, 'run-ni-1');
+    assert.equal(snap.needs_input_tasks[0].run_name, 'Deploy Flow');
+    assert.equal(snap.needs_input_tasks[0].task_id, 't-confirm');
+    assert.equal(snap.needs_input_tasks[0].asked_at, '2026-01-01T00:01:30Z');
+    assert.equal(snap.needs_input_tasks[0].question.includes('sk-abcdefghijklmnopqrstuvwxyz123456'), false);
+    assert.match(snap.needs_input_tasks[0].question, /\[REDACTED\]/);
+
+    assert.equal(snap.needs_input_tasks[1].task_id, 't-live');
+    assert.equal(snap.needs_input_tasks[1].asked_at, '2026-01-01T00:01:45Z');
+    assert.equal(snap.needs_input_tasks[1].question.includes('secret_token_1234567890'), false);
+    assert.match(snap.needs_input_tasks[1].question, /\[REDACTED\]/);
+
+    // Verify needs_input is not treated as terminal in local handoff
+    const handoff = buildLocalHandoff({ homeDir: tmpHome, origin: 'cursor', runId: 'run-ni-1' });
+    assert.match(handoff.handoff_prompt, /Wait for completion/);
+  } finally {
+    clearLocalManifestCache();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('buildInjectScript renders amber breathing dot, respects reduced_motion, avoids innerHTML, and routes Hover needs_input click to openPanel focus', () => {
+  const snapshot = {
+    origin: 'cursor',
+    active_count: 0,
+    needs_input_count: 2,
+    needs_input_tasks: [
+      {
+        run_id: 'run-ni-focus',
+        run_name: 'Refactor API',
+        task_id: 't-arch',
+        question: 'Choose Option A or Option B?\nMore context here',
+        asked_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        run_id: 'run-ni-focus',
+        run_name: 'Refactor API',
+        task_id: 't-db',
+        question: 'Run destructive migration?',
+        asked_at: '2026-01-01T00:01:00Z',
+      },
+    ],
+    runs: [
+      { run_id: 'run-ni-focus', run_name: 'Refactor API', status: 'needs_input', completed_count: 1, task_count: 3 },
+    ],
+  };
+
+  const script = buildInjectScript({
+    origin: 'cursor',
+    snapshot,
+    config: { enabled: true, idle_mode: 'hidden', appearance: { language: 'zh-CN', reduced_motion: 'never' } },
+  });
+
+  assert.equal(script.includes('.innerHTML'), false, 'must keep zero innerHTML for Trusted Types CSP');
+
+  const { MockNode, doc, win } = createMiniDom();
+  doc.createElementNS = (_ns, tag) => new MockNode(tag);
+  const origCreate = doc.createElement;
+  doc.createElement = (tag) => {
+    const node = origCreate(tag);
+    Object.defineProperty(node, 'innerHTML', {
+      set() {
+        throw new TypeError("This document requires 'TrustedHTML' assignment.");
+      },
+      get() {
+        return '';
+      },
+    });
+    return node;
+  };
+
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const timers = createFakeTimerHarness();
+  globalThis.setTimeout = timers.setTimer;
+  globalThis.clearTimeout = timers.clearTimer;
+
+  const rpcCalls = [];
+  win[RPC_BINDING_NAME] = (raw) => rpcCalls.push(JSON.parse(raw));
+
+  const collectTexts = (node) => {
+    const out = [];
+    if (node._textContent) out.push(node._textContent);
+    for (const ch of node.children || []) out.push(...collectTexts(ch));
+    return out;
+  };
+  const findAllByClass = (root, cls, acc = []) => {
+    if (root.className && root.className.split(/\s+/).includes(cls)) acc.push(root);
+    for (const ch of root.children || []) findAllByClass(ch, cls, acc);
+    return acc;
+  };
+
+  try {
+    new Function('window', 'document', script)(win, doc);
+
+    const host = doc.getElementById(ROOT_ELEMENT_ID);
+    const portalHost = doc.getElementById(PORTAL_ELEMENT_ID);
+    const triggerBtn = findAllByClass(host.shadowRoot, 'cr-capsule')[0];
+    const popoverEl = findAllByClass(portalHost.shadowRoot, 'cr-popover')[0];
+
+    // Capsule trigger is visible even under idle_mode=hidden, with amber pulsing dot & short text
+    assert.equal(host.style.display, 'inline-flex');
+    assert.ok(triggerBtn.classList.contains('tone-needs-input'));
+    assert.equal(triggerBtn.title, 'CastRun · 2 待回复');
+    assert.ok(collectTexts(triggerBtn).includes('❓ 2 待回复'));
+
+    const dot = findAllByClass(triggerBtn, 'cr-dot')[0];
+    assert.ok(dot, 'amber dot should exist');
+    assert.ok(dot.classList.contains('tone-needs-input'));
+    assert.ok(dot.classList.contains('is-pulsing'), 'dot should pulse when reduced_motion is not active');
+
+    // Hover opens popover with top needs-input summary section
+    triggerBtn.dispatch('mouseenter');
+    timers.advanceBy(180);
+    assert.ok(popoverEl.classList.contains('is-open'));
+
+    const niSection = findAllByClass(popoverEl, 'cr-needs-input-section')[0];
+    assert.ok(niSection, 'needs-input summary section should render in popover');
+    // Section is placed right after header (index 1 in popoverEl.children)
+    assert.equal(popoverEl.children[1], niSection);
+    const niTexts = collectTexts(niSection);
+    assert.ok(niTexts.includes('需要你拍板'));
+    assert.ok(niTexts.includes('Choose Option A or Option B?'));
+    assert.ok(niTexts.includes('去回复 ↗'));
+
+    // Click first needs-input item -> emits openPanel with runId + taskId
+    const items = findAllByClass(niSection, 'cr-needs-input-item');
+    assert.equal(items.length, 2);
+    items[0].dispatch('click');
+    assert.equal(rpcCalls.length, 1);
+    assert.deepEqual(rpcCalls[0], {
+      action: 'openPanel',
+      origin: 'cursor',
+      runId: 'run-ni-focus',
+      taskId: 't-arch',
+    });
+
+    // Update with reduced_motion: 'always' -> dot stops pulsing
+    win[UPDATE_HOOK_NAME]({
+      snapshot,
+      config: { enabled: true, idle_mode: 'hidden', appearance: { language: 'en', reduced_motion: 'always' } },
+    });
+    const dotStatic = findAllByClass(triggerBtn, 'cr-dot')[0];
+    assert.ok(dotStatic.classList.contains('tone-needs-input'));
+    assert.equal(dotStatic.classList.contains('is-pulsing'), false, 'reduced_motion=always must disable pulse');
+    assert.ok(collectTexts(triggerBtn).includes('❓ 2 needs you'));
+    assert.equal(triggerBtn.title, 'CastRun · 2 needs you');
+
+    win[UNMOUNT_HOOK_NAME]();
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
 });

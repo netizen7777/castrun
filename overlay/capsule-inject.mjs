@@ -139,6 +139,12 @@ const STYLESHEET = `
 .cr-capsule.tone-warn:hover {
   background: rgba(245, 158, 11, 0.24);
 }
+.cr-capsule.tone-needs-input {
+  background: rgba(245, 158, 11, 0.18);
+}
+.cr-capsule.tone-needs-input:hover {
+  background: rgba(245, 158, 11, 0.26);
+}
 .cr-capsule.tone-bad {
   background: rgba(239, 68, 68, 0.16);
 }
@@ -164,6 +170,8 @@ const STYLESHEET = `
   animation: cr-pulse 1.8s ease-in-out infinite;
 }
 .cr-dot.tone-warn { background: #f59e0b; animation: none; }
+.cr-dot.tone-needs-input { background: #f59e0b; }
+.cr-dot.tone-needs-input.is-pulsing { animation: cr-pulse 1.5s ease-in-out infinite; }
 .cr-dot.tone-bad { background: #ef4444; animation: none; }
 .cr-badge {
   position: absolute;
@@ -176,6 +184,8 @@ const STYLESHEET = `
   pointer-events: none;
 }
 .cr-badge.tone-warn { background: #f59e0b; }
+.cr-badge.tone-needs-input { background: #f59e0b; }
+.cr-badge.tone-needs-input.is-pulsing { animation: cr-pulse 1.5s ease-in-out infinite; }
 .cr-badge.tone-bad { background: #ef4444; }
 .cr-segments {
   display: inline-flex;
@@ -186,6 +196,7 @@ const STYLESHEET = `
   opacity: 0.45;
 }
 .cr-seg-warn { color: #f59e0b; }
+.cr-seg-needs-input { color: #f59e0b; font-weight: 600; }
 .cr-seg-bad { color: #ef4444; }
 .cr-seg-info { color: #38bdf8; }
 
@@ -369,8 +380,96 @@ const STYLESHEET = `
   white-space: nowrap;
 }
 .cr-agent[data-status="running"] .cr-bubble { color: #60a5fa; border-color: rgba(59, 130, 246, 0.35); }
+.cr-agent[data-status="needs_input"] .cr-bubble { color: #f59e0b; border-color: rgba(245, 158, 11, 0.5); }
 .cr-agent[data-status="failed"] .cr-bubble { color: #f87171; border-color: rgba(239, 68, 68, 0.45); }
 .cr-agent[data-status="queued"] .cr-bubble { color: #fbbf24; border-color: rgba(245, 158, 11, 0.35); }
+
+.cr-needs-input-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 11px;
+  background: rgba(245, 158, 11, 0.1);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.28);
+}
+.cr-needs-input-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.cr-needs-input-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #f59e0b;
+}
+.cr-needs-input-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.2);
+  color: #f59e0b;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.cr-needs-input-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cr-needs-input-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  background: var(--cr-popover-bg);
+  color: var(--cr-fg);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.cr-needs-input-item:hover {
+  background: var(--cr-surface-hover);
+  border-color: rgba(245, 158, 11, 0.6);
+}
+.cr-needs-input-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cr-needs-input-item-label {
+  font-size: 11px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cr-needs-input-cta {
+  font-size: 10px;
+  font-weight: 600;
+  color: #f59e0b;
+  flex-shrink: 0;
+}
+.cr-needs-input-question {
+  font-size: 11px;
+  color: var(--cr-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .cr-runs {
   display: flex;
@@ -1249,9 +1348,26 @@ export function buildInjectScript(initialOptions = {}) {
     }
     if (vm.badgeTone === 'active') triggerBtn.classList.add('tone-active');
     if (vm.badgeTone === 'warn') triggerBtn.classList.add('tone-warn');
+    if (vm.badgeTone === 'needs_input') triggerBtn.classList.add('tone-needs-input');
     if (vm.badgeTone === 'bad') triggerBtn.classList.add('tone-bad');
 
     triggerBtn.textContent = '';
+
+    if (vm.mode === 'needs_input') {
+      const dot = document.createElement('span');
+      dot.className = 'cr-dot tone-needs-input';
+      if (motionMode !== 'static') {
+        dot.classList.add('is-pulsing');
+      }
+      triggerBtn.appendChild(dot);
+
+      const textEl = document.createElement('span');
+      textEl.className = 'cr-seg-needs-input';
+      textEl.textContent = vm.label || t('needs_input_short', { count: vm.needsInputCount });
+      triggerBtn.appendChild(textEl);
+      triggerBtn.title = vm.tooltip || t('tooltip_needs_input', { count: vm.needsInputCount });
+      return;
+    }
 
     if (vm.mode === 'icon') {
       triggerBtn.appendChild(createLogoSvg());
@@ -1390,6 +1506,87 @@ export function buildInjectScript(initialOptions = {}) {
     header.appendChild(headerRight);
     popoverEl.appendChild(header);
 
+    // 1.5. Needs-Input Summary Section
+    if (Array.isArray(vm.needsInputTasks) && vm.needsInputTasks.length > 0) {
+      const motionMode = resolveMotionMode(vm);
+      const niSection = document.createElement('div');
+      niSection.className = 'cr-needs-input-section';
+
+      const niHeader = document.createElement('div');
+      niHeader.className = 'cr-needs-input-header';
+
+      const niTitleWrap = document.createElement('span');
+      niTitleWrap.className = 'cr-needs-input-title';
+      const niDot = document.createElement('span');
+      niDot.className = 'cr-dot tone-needs-input';
+      if (motionMode !== 'static') {
+        niDot.classList.add('is-pulsing');
+      }
+      const niTitleText = document.createElement('span');
+      niTitleText.textContent = t('needs_input_section');
+      niTitleWrap.appendChild(niDot);
+      niTitleWrap.appendChild(niTitleText);
+
+      const niCount = document.createElement('span');
+      niCount.className = 'cr-needs-input-count';
+      niCount.textContent = String(vm.needsInputCount || vm.needsInputTasks.length);
+
+      niHeader.appendChild(niTitleWrap);
+      niHeader.appendChild(niCount);
+      niSection.appendChild(niHeader);
+
+      const niList = document.createElement('div');
+      niList.className = 'cr-needs-input-list';
+      for (const item of vm.needsInputTasks.slice(0, 3)) {
+        const itemBtn = document.createElement('button');
+        itemBtn.type = 'button';
+        itemBtn.className = 'cr-needs-input-item';
+        if (item.run_id) itemBtn.setAttribute('data-run-id', item.run_id);
+        if (item.task_id) itemBtn.setAttribute('data-task-id', item.task_id);
+
+        const topRow = document.createElement('div');
+        topRow.className = 'cr-needs-input-item-top';
+
+        const labelEl = document.createElement('span');
+        labelEl.className = 'cr-needs-input-item-label';
+        const taskName = item.task_id || item.run_name || t('unnamed_run');
+        labelEl.textContent =
+          item.run_name && item.task_id && item.run_name !== item.task_id
+            ? item.task_id + ' · ' + item.run_name
+            : taskName;
+
+        const ctaEl = document.createElement('span');
+        ctaEl.className = 'cr-needs-input-cta';
+        ctaEl.textContent = t('reply_in_panel');
+
+        topRow.appendChild(labelEl);
+        topRow.appendChild(ctaEl);
+        itemBtn.appendChild(topRow);
+
+        if (item.question) {
+          const qEl = document.createElement('div');
+          qEl.className = 'cr-needs-input-question';
+          qEl.textContent = item.question;
+          itemBtn.appendChild(qEl);
+        }
+
+        itemBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          hoverCtrl.closeImmediate();
+          callRpc({
+            action: 'openPanel',
+            origin: vm.origin,
+            runId: item.run_id || null,
+            taskId: item.task_id || null,
+            ...readHostWorkspaceHint(),
+          });
+        });
+        niList.appendChild(itemBtn);
+      }
+      niSection.appendChild(niList);
+      popoverEl.appendChild(niSection);
+    }
+
     // 2. 38px Mini Pixel Office Bar
     if (vm.hover.showMiniOffice) {
       const miniBar = document.createElement('div');
@@ -1462,11 +1659,13 @@ export function buildInjectScript(initialOptions = {}) {
         nameWrap.className = 'cr-run-name';
         const statusDot = document.createElement('span');
         statusDot.className = 'cr-worker-dot';
-        statusDot.style.background = run.isActive
-          ? '#3b82f6'
-          : run.isFailed
-            ? '#ef4444'
-            : '#22c55e';
+        statusDot.style.background = run.isNeedsInput
+          ? '#f59e0b'
+          : run.isActive
+            ? '#3b82f6'
+            : run.isFailed
+              ? '#ef4444'
+              : '#22c55e';
         const nameText = document.createElement('span');
         nameText.textContent = run.runName;
         nameWrap.appendChild(statusDot);

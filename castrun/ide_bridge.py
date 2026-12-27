@@ -28,8 +28,9 @@ from .monitor_config import (
     reset_monitor_config,
     save_monitor_config,
 )
-from .origin import resolve_origin
+from .origin import normalize_origin, resolve_origin
 from .overlay_hosts import (
+    OverlayOwnerLeaseKeeper,
     authorize_overlay_host,
     get_overlay_diagnostics,
     get_overlay_lock_path,
@@ -56,6 +57,7 @@ _REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     "app_get_handoff": ("run_id",),
     "app_kill_run": ("run_id",),
     "app_rollback_run": ("run_id",),
+    "app_reply_task": ("run_id", "task_id"),
     "app_authorize_overlay_host": ("host",),
 }
 
@@ -546,6 +548,44 @@ def handle_request(
                 task_id=task_id,
                 repo=repo,
             )
+        elif method == "app_reply_task":
+            _require_params(params, _REQUIRED_PARAMS[method])
+            run_id = security.validate_safe_id(str(params["run_id"]), label="run_id")
+            task_id = security.validate_safe_id(str(params["task_id"]), label="task_id")
+            raw_answer = params.get("answer")
+            if raw_answer is not None and not isinstance(raw_answer, str):
+                raise ValueError("answer must be a string")
+            raw_option_id = params.get("option_id")
+            if raw_option_id is not None:
+                if isinstance(raw_option_id, bool) or not isinstance(raw_option_id, (str, int)):
+                    raise ValueError("option_id must be a string")
+                option_id: str | None = str(raw_option_id)
+            else:
+                option_id = None
+            raw_origin = params.get("origin")
+            if raw_origin is not None:
+                if not isinstance(raw_origin, str):
+                    raise ValueError(f"Invalid origin identifier: {raw_origin!r}")
+                target_origin = (
+                    normalize_origin(raw_origin, strict=True)
+                    if raw_origin.strip()
+                    else resolved_origin
+                )
+            else:
+                target_origin = resolved_origin
+            data = DispatcherEngine(
+                home_override=home_override,
+                origin=target_origin,
+            ).reply_task(
+                run_id,
+                task_id,
+                answer=raw_answer,
+                option_id=option_id,
+                abort=bool(params.get("abort", False)),
+                escalate=bool(params.get("escalate", False)),
+                replied_by="ide",
+                detach=True,
+            )
         elif method == "app_get_monitor_config":
             data = load_monitor_config(home_override=home_override)
         elif method == "app_update_monitor_config":
@@ -581,18 +621,15 @@ def serve_stdio(
 ) -> int:
     """Read NDJSON requests until EOF. Blank lines are ignored. Always returns 0 on EOF."""
     resolved_origin = resolve_origin(origin)
-    owner_registered = False
-    if os.environ.get("CASTRUN_DISABLE_OVERLAY_AUTOSTART") != "1":
-        try:
-            register_overlay_owner(
-                "ide_bridge",
-                os.getpid(),
-                home_override=home_override,
-                spawn_if_needed=True,
-            )
-            owner_registered = True
-        except Exception:
-            pass
+    lease_keeper = OverlayOwnerLeaseKeeper(
+        "ide_bridge",
+        os.getpid(),
+        home_override=home_override,
+        spawn_if_needed=True,
+        register_fn=register_overlay_owner,
+        unregister_fn=unregister_overlay_owner,
+    )
+    lease_keeper.start()
     try:
         for raw in stdin:
             line = raw.strip()
@@ -611,11 +648,7 @@ def serve_stdio(
             stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
             stdout.flush()
     finally:
-        if owner_registered:
-            try:
-                unregister_overlay_owner("ide_bridge", os.getpid(), home_override=home_override)
-            except Exception:
-                pass
+        lease_keeper.stop()
     return 0
 
 

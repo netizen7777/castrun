@@ -9,6 +9,7 @@ import {
   isLocalAdminLocation,
   parseControlState,
   parsePauseWritesResult,
+  parseReplyTaskResult,
   parseRollbackRunResult,
   parseWorkspaceContext,
   workspaceContextFromInput,
@@ -26,6 +27,8 @@ import {
   type OverlayHostId,
   type PauseWritesResult,
   type PersistedViewState,
+  type ReplyTaskPayload,
+  type ReplyTaskResult,
   type RollbackRunResult,
 } from './bridge.ts';
 import {detectHost} from './helpers.ts';
@@ -293,6 +296,16 @@ export function createAdminHttpBridge(originOverride?: string | null): MonitorHo
         const runId = encodeURIComponent(String(args.run_id ?? ''));
         return apiPostJson<T>(`/api/runs/${runId}/kill`, {});
       }
+      if (name === 'app_reply_task') {
+        const runId = encodeURIComponent(String(args.run_id ?? ''));
+        const taskId = encodeURIComponent(String(args.task_id ?? ''));
+        const body: Record<string, unknown> = {};
+        if (typeof args.answer === 'string') body.answer = args.answer;
+        if (typeof args.option_id === 'string') body.option_id = args.option_id;
+        if (args.abort !== undefined) body.abort = Boolean(args.abort);
+        if (args.escalate !== undefined) body.escalate = Boolean(args.escalate);
+        return apiPostJson<T>(`/api/runs/${runId}/tasks/${taskId}/reply`, body);
+      }
       if (name === 'app_get_control_state') {
         return apiGetJson<T>('/api/state?limit=1');
       }
@@ -353,6 +366,17 @@ export function createAdminHttpBridge(originOverride?: string | null): MonitorHo
         ...(repo && repo.trim() ? {repo: repo.trim()} : {}),
       });
       return parseRollbackRunResult(payload);
+    },
+    async replyTask(
+      runId: string,
+      taskId: string,
+      payload: ReplyTaskPayload,
+    ): Promise<ReplyTaskResult> {
+      const raw = await apiPostJson<Record<string, unknown>>(
+        `/api/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/reply`,
+        payload as unknown as Record<string, unknown>,
+      );
+      return parseReplyTaskResult(raw);
     },
     async getMonitorConfig(): Promise<MonitorConfig> {
       const payload = await apiGetJson<unknown>('/api/monitor/config');
@@ -568,6 +592,18 @@ export function createMcpBridge(): MonitorHostBridge {
       if (repo && repo.trim()) args.repo = repo.trim();
       const raw = await callToolRaw<Record<string, unknown>>('app_rollback_run', args);
       return parseRollbackRunResult(raw);
+    },
+    async replyTask(
+      runId: string,
+      taskId: string,
+      payload: ReplyTaskPayload,
+    ): Promise<ReplyTaskResult> {
+      const raw = await callToolRaw<Record<string, unknown>>('app_reply_task', {
+        run_id: runId,
+        task_id: taskId,
+        ...payload,
+      });
+      return parseReplyTaskResult(raw);
     },
     async getMonitorConfig(): Promise<MonitorConfig> {
       const raw = await callToolRaw<unknown>('app_get_monitor_config', {});

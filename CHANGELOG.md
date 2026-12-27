@@ -1,5 +1,64 @@
 # Changelog
 
+## [1.1.0] - 2026-12-27
+
+> **CastRun (`castrun`) v1.1.0 — introduces interactive worker Q&A (`needs_input` / `castrun-ask`) across CLI, MCP, Monitor UI, Pixel Office, and Topbar Capsule, plus copy-on-write worktree dependency cloning, `castrun doctor` environment diagnostics, and hardened overlay daemon locking.**
+>
+> **CastRun（`castrun`）v1.1.0 —— 新增跨 CLI、MCP、Monitor UI、像素办公室与顶栏胶囊的 Worker 交互提问与决策闭环（`needs_input` / `castrun-ask`），同时带来 Worktree CoW 零拷贝依赖克隆、`castrun doctor` 全栈只读环境诊断与 Overlay 守护进程并发锁加固。**
+
+### Highlights / 核心亮点
+
+- **Interactive Worker Q&A & Decision Loop (`needs_input` / `castrun-ask`) / Worker 交互式提问与全端决策闭环**
+  Added the pure-stdlib `castrun-ask` protocol (`castrun/ask_protocol.py`) so Workers (and read-only `castrun cast --allow-ask`) can pause on genuine blockers with a structured question card (context, up to 6 options, and recommended choice) and enter `needs_input` state instead of guessing. Replies flow end-to-end through `castrun reply` (supporting `--option`, `--answer`, `--abort`, `--escalate`, and `--detach`), live in-flight delivery or offline resume in `DispatcherEngine`, Admin HTTP API, MCP (`reply_task` / `app_reply_task` with a strict no-impersonation guardrail), IDE Bridge, desktop notifications, timeline records, Monitor UI decision cards, Pixel Office status bubbles, and Topbar Capsule amber breathing alerts.
+  新增纯标准库 `castrun-ask` 提问协议（`castrun/ask_protocol.py`），Worker 与只读 `castrun cast --allow-ask` 遇到关键阻塞时可输出结构化提问单（含上下文、最多 6 个候选项与推荐标记）并暂停进入 `needs_input` 状态；打通 `castrun reply`（支持选项、自由回复、中止、升档续跑与后台恢复）、运行中实时投递与离线续跑、Admin HTTP API、MCP 工具（`reply_task` / `app_reply_task`，内置禁止代答红线）、IDE Bridge、系统通知、时间线，以及 Monitor UI 决策卡片、像素办公室气泡与顶栏胶囊琥珀呼吸提醒。
+- **Copy-on-Write Worktree Dependency Cloning / Worktree CoW 零拷贝依赖克隆与 Monorepo 支持**
+  Added pure-stdlib CoW capability detection and strict cloning primitives in `castrun/platform_utils.py` (macOS APFS `clonefile` and Linux `cp --reflink=always`). `castrun/worktree.py` now discovers monorepo workspace package `node_modules`, supports configurable `cow_dirs`, and falls back safely when CoW is unavailable.
+  在 `castrun/platform_utils.py` 新增纯标准库 CoW 探测与严格克隆原语（支持 macOS APFS 与 Linux reflink）；`castrun/worktree.py` 支持 monorepo 子包 `node_modules` 自动发现、`cow_dirs` 策略与不可用时的安全回退，大幅降低隔离工作区依赖准备耗时与磁盘占用。
+- **Read-Only Environment Diagnostics (`castrun doctor`) / 全栈只读环境诊断命令**
+  Added `castrun doctor [--live] [--json]` to audit runtime prerequisites, CoW support, network/proxy settings (including PAC detection), config validity, installed Agents, IDE/Overlay/Skills integrations, and workspace readiness with full `zh-CN` / `en` localization and Windows `cp1252`-safe output.
+  新增 `castrun doctor [--live] [--json]` 只读诊断命令，覆盖运行环境、CoW 能力、网络与代理（含 PAC 提示）、配置、Agent 工具链、IDE/Overlay/Skills 集成与工作区健康度，提供完整中英双语文案并兼容 Windows `cp1252` 控制台输出。
+- **Hardened Overlay Daemon Locking & Owner Lifecycle / Overlay 守护进程并发锁与租约硬化**
+  Introduced a cross-platform sidecar mutex (`_overlay_lock_guard`) and owner merging for `overlay-daemon.lock` in `castrun/overlay_hosts.py` alongside daemon/local-store updates, preventing concurrent read-modify-write races and orphaned zero-owner daemon exits.
+  为 `overlay-daemon.lock` 新增跨平台边车互斥锁与 owner 合并保护，并优化 Overlay 守护进程与本地状态读取逻辑，避免并发启停导致 owner 丢失或无主误退出。
+
+### Quick Install / 快速安装
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://github.com/netizen7777/castrun/releases/download/v1.1.0/install.sh | bash
+```
+
+**Windows (PowerShell 5.1+ / 7+):**
+
+```powershell
+irm https://github.com/netizen7777/castrun/releases/download/v1.1.0/install.ps1 | iex
+```
+
+**Direct Python Wheel / 直接安装 `.whl`（已内含预构建监控 UI）：**
+
+```bash
+pip install "https://github.com/netizen7777/castrun/releases/download/v1.1.0/castrun-1.1.0-py3-none-any.whl[all]"
+```
+
+### Release Assets / 发布产物说明
+
+| Artifact / 产物 | Purpose / 用途 |
+| :--- | :--- |
+| `install.sh` | One-line installer for macOS & Linux / macOS 与 Linux 一键安装脚本 |
+| `install.ps1` | One-line installer for Windows PowerShell / Windows 一键安装脚本 |
+| `castrun-v1.1.0.tar.gz` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for macOS & Linux / 完整离线包（Unix） |
+| `castrun-v1.1.0.zip` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for Windows / 完整离线包（Windows） |
+| `castrun-1.1.0-py3-none-any.whl` | Prebuilt Python wheel with bundled Monitor UI & locales / 含监控 UI 与双语包的 Python Wheel 包 |
+| `castrun-ide-1.1.0.vsix` | IDE extension for VS Code, Cursor, Antigravity & CodeBuddy / 编辑器扩展安装包 |
+| `SHA256SUMS.txt` | SHA-256 checksums for all release artifacts / 全部发行产物 SHA-256 校验清单 |
+
+### Requirements / 运行环境
+
+- **Python**: `3.11+` (core CLI has zero third-party dependencies; `mcp` / `admin` extras are optional)
+- **Platforms**: macOS, Linux, Windows (verified by automated smoke tests on Ubuntu, macOS, and Windows)
+- **Docs / 文档**: [README (English)](https://github.com/netizen7777/castrun/blob/v1.1.0/README.md) · [简体中文文档](https://github.com/netizen7777/castrun/blob/v1.1.0/README.zh-CN.md)
+
 ## [1.0.2] - 2026-12-26
 
 > **CastRun (`castrun`) v1.0.2 — adds repository toolchain probing, hard verify-command preflight & zero-cost re-verification, cross-process direct-write locks with zombie-timer freezing, and unified run-level token usage reporting.**

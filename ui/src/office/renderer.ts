@@ -41,6 +41,8 @@ export interface OfficeViewState {
   height?: number;
   /** Device pixel ratio (defaults to 1). */
   dpr?: number;
+  /** Respect user reduced-motion preference when rendering dynamic overlays. */
+  reducedMotion?: boolean;
 }
 
 export interface OfficeTransform {
@@ -1268,13 +1270,17 @@ function isRunningStatus(status: string): boolean {
   return s === 'running' || s === 'in_progress' || s === 'started' || s === 'active';
 }
 
+function isNeedsInputStatus(status: string): boolean {
+  return (status || '').toLowerCase() === 'needs_input';
+}
+
 function isWallMounted(item: FurniturePlacement): boolean {
   return WALL_MOUNTED_ASSETS.has(item.asset);
 }
 
 function seatMonitorActive(agent: AgentEntity | null): boolean {
   if (!agent) return false;
-  if (isRunningStatus(agent.status)) return true;
+  if (isRunningStatus(agent.status) || isNeedsInputStatus(agent.status)) return true;
   return agent.source === 'external' && agent.externalSession?.activity_state === 'active';
 }
 
@@ -1592,11 +1598,12 @@ function ensureStaticNightGlows(map: OfficeMap): HTMLCanvasElement | null {
   return canvas;
 }
 
-type StatusBucket = 'running' | 'completed' | 'failed' | 'queued';
+type StatusBucket = 'running' | 'needs_input' | 'completed' | 'failed' | 'queued';
 
 function agentStatusBucket(status: string): StatusBucket {
   const s = (status || '').toLowerCase();
   if (s === 'running' || s === 'in_progress' || s === 'started' || s === 'active') return 'running';
+  if (s === 'needs_input') return 'needs_input';
   if (s === 'completed' || s === 'done' || s === 'succeeded' || s === 'success') return 'completed';
   if (
     s === 'failed' ||
@@ -1625,6 +1632,7 @@ function isScriptSpotlight(agent: AgentEntity): boolean {
 /** Full bubble + nameplate. Lounge queued/completed stay compact until hover, select, or active social/drag. */
 function agentShowsFullChrome(agent: AgentEntity, isSelected: boolean, isHovered: boolean): boolean {
   if (isSelected || isHovered) return true;
+  if (agent.action === 'needs_input' || agent.bubble?.kind === 'needs_input') return true;
   if (agent.source === 'external' && agent.externalSession?.activity_state === 'active') return true;
   if (agent.action === 'dragged' || agent.action === 'social_chat' || agent.action === 'social_rps') return true;
   if (
@@ -1637,7 +1645,7 @@ function agentShowsFullChrome(agent: AgentEntity, isSelected: boolean, isHovered
     return true;
   }
   const bucket = agentStatusBucket(agent.status);
-  if (bucket === 'running' || bucket === 'failed') return true;
+  if (bucket === 'running' || bucket === 'needs_input' || bucket === 'failed') return true;
   return isScriptSpotlight(agent);
 }
 
@@ -3093,7 +3101,7 @@ function drawNightLightingLayer(
   ctx.restore();
 }
 
-function bubbleColors(
+export function bubbleColors(
   kind: AgentBubble['kind'],
   theme: OfficeTheme,
 ): {bg: string; border: string; fg: string} {
@@ -3101,6 +3109,12 @@ function bubbleColors(
   switch (kind) {
     case 'error':
       return {bg: '#ef4444', border: '#991b1b', fg: '#ffffff'};
+    case 'needs_input':
+      return {
+        bg: dark ? '#92400e' : '#fde68a',
+        border: dark ? '#fbbf24' : '#d97706',
+        fg: dark ? '#fffbeb' : '#78350f',
+      };
     case 'rescue':
       return {bg: dark ? '#7c2d12' : '#ffedd5', border: '#f97316', fg: dark ? '#fed7aa' : '#9a3412'};
     case 'handoff':
@@ -3124,6 +3138,29 @@ function bubbleColors(
         ? {bg: 'rgba(15, 23, 42, 0.92)', border: '#475569', fg: '#f1f5f9'}
         : {bg: 'rgba(255, 255, 255, 0.94)', border: '#64748b', fg: '#0f172a'};
   }
+}
+
+export function computeNeedsInputBubbleBobY(
+  simTime: number,
+  zoom: number,
+  reducedMotion: boolean,
+): number {
+  if (reducedMotion) return 0;
+  const amplitude = Math.max(1.5, Math.min(3, zoom * 1.25));
+  return Math.round(Math.sin(simTime * 5) * amplitude);
+}
+
+function isReducedMotionActive(view: Pick<OfficeViewState, 'reducedMotion'>): boolean {
+  if (typeof view.reducedMotion === 'boolean') return view.reducedMotion;
+  if (typeof document !== 'undefined') {
+    const attr = document.documentElement?.dataset?.reducedMotion;
+    if (attr === 'true') return true;
+    if (attr === 'false') return false;
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return Boolean(window.matchMedia('(prefers-reduced-motion: reduce)')?.matches);
+  }
+  return false;
 }
 
 function drawPixelBubble(
@@ -4178,6 +4215,7 @@ export function renderOfficeCanvas(
     );
   }
 
+  const reducedMotion = isReducedMotionActive(view);
   const agentsByY = Array.from(sim.agents.values())
     .map((agent) => ({
       agent,
@@ -4191,6 +4229,8 @@ export function renderOfficeCanvas(
     const isSelected =
       agent.isSelected || (view.selectedKey != null && agent.key === view.selectedKey);
     const isHovered = view.hoveredKey != null && agent.key === view.hoveredKey;
+    const isNeedsInputBubble =
+      agent.action === 'needs_input' || agent.bubble?.kind === 'needs_input';
     const fullChrome = agentShowsFullChrome(agent, isSelected, isHovered);
     const syLabel = resolveAgentLabelScreenY(
       agent,
@@ -4214,8 +4254,21 @@ export function renderOfficeCanvas(
       !fullChrome,
       mixedRuns,
     );
-    if (fullChrome && agent.bubble) {
-      drawPixelBubble(ctx, sx, syHead, agent.bubble, view.theme, tf.zoom);
+    const bubbleToDraw: AgentBubble | null =
+      agent.bubble ??
+      (agent.action === 'needs_input'
+        ? {
+            kind: 'needs_input',
+            text: t('office.bubble.needs_input'),
+            ttl: Infinity,
+            maxTtl: Infinity,
+          }
+        : null);
+    if (fullChrome && bubbleToDraw) {
+      const bobY = isNeedsInputBubble
+        ? computeNeedsInputBubbleBobY(sim.simTime, tf.zoom, reducedMotion)
+        : 0;
+      drawPixelBubble(ctx, sx, syHead + bobY, bubbleToDraw, view.theme, tf.zoom);
     }
   }
 

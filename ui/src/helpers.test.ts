@@ -5,6 +5,8 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import esbuild from 'esbuild';
 import {initUiI18n, setUiLocale} from './i18n/index.ts';
+import enMessages from './i18n/locales/en.json' with {type: 'json'};
+import zhCnMessages from './i18n/locales/zh-CN.json' with {type: 'json'};
 import {normalizeMonitorConfig} from './monitor-config.ts';
 import {
   canRollbackRun,
@@ -19,11 +21,14 @@ import {
   parseControlState,
   parsePauseWritesResult,
   parsePauseWritesState,
+  parseReplyTaskResult,
   parseRollbackRunResult,
+  parseTaskQuestion,
   parseWorkspaceContext,
   resolveVsCodeTheme,
   workspaceContextFromInput,
 } from './bridge.ts';
+import {createAdminHttpBridge} from './bridge-mcp.ts';
 import {
   buildTaskMetaDescriptors,
   countChangedFiles,
@@ -883,6 +888,221 @@ describe('helpers i18n localization (en)', () => {
       );
     } finally {
       setUiLocale('zh-CN');
+    }
+  });
+});
+
+describe('needs_input bridge contracts & i18n symmetry', () => {
+  it('parses TaskQuestion safely with defaults and option filtering', () => {
+    assert.equal(parseTaskQuestion(null), null);
+    assert.equal(parseTaskQuestion([]), null);
+    assert.equal(parseTaskQuestion({ask_id: '  ', question: 'Q'}), null);
+    assert.equal(parseTaskQuestion({ask_id: 'a1', question: '   '}), null);
+
+    assert.deepEqual(
+      parseTaskQuestion({
+        ask_id: ' ask-1 ',
+        round: 2,
+        question: ' Which strategy should we use? ',
+        context: ' Two schemas conflict. ',
+        options: [
+          {id: 'opt-a', label: 'Keep A', recommended: true},
+          {id: 'opt-b', label: 'Keep B'},
+          {id: '', label: 'Invalid'},
+          null,
+        ],
+        allow_free_text: false,
+        asked_at: ' 2026-12-27T06:00:00Z ',
+        answer: 'Keep A',
+        selected_option: ' opt-a ',
+        replied_at: '2026-12-27T06:01:00Z',
+        replied_by: 'web',
+      }),
+      {
+        ask_id: 'ask-1',
+        round: 2,
+        question: 'Which strategy should we use?',
+        context: 'Two schemas conflict.',
+        options: [
+          {id: 'opt-a', label: 'Keep A', recommended: true},
+          {id: 'opt-b', label: 'Keep B', recommended: false},
+        ],
+        allow_free_text: false,
+        asked_at: '2026-12-27T06:00:00Z',
+        answer: 'Keep A',
+        selected_option: 'opt-a',
+        replied_at: '2026-12-27T06:01:00Z',
+        replied_by: 'web',
+      },
+    );
+
+    assert.deepEqual(
+      parseTaskQuestion({ask_id: 'ask-2', question: 'Proceed?', round: 0}),
+      {
+        ask_id: 'ask-2',
+        round: 1,
+        question: 'Proceed?',
+        options: [],
+        allow_free_text: true,
+        answer: null,
+        selected_option: null,
+        replied_at: null,
+        replied_by: null,
+      },
+    );
+  });
+
+  it('parses ReplyTaskResult for ok, aborted, and error payloads', () => {
+    assert.deepEqual(
+      parseReplyTaskResult({
+        ok: true,
+        run_id: 'run-1',
+        task_id: 'task-1',
+        action: 'resumed',
+        status: 'running',
+        runner_pid: 4242,
+      }),
+      {
+        ok: true,
+        run_id: 'run-1',
+        task_id: 'task-1',
+        action: 'resumed',
+        status: 'running',
+        runner_pid: 4242,
+      },
+    );
+
+    assert.deepEqual(
+      parseReplyTaskResult({
+        run_id: 'run-1',
+        task_id: 'task-1',
+        action: 'failed',
+        status: 'needs_input',
+        error: '  reply blocked  ',
+      }),
+      {
+        ok: false,
+        run_id: 'run-1',
+        task_id: 'task-1',
+        action: 'failed',
+        status: 'needs_input',
+        runner_pid: null,
+        error: 'reply blocked',
+      },
+    );
+  });
+
+  it('sends POST /api/runs/<id>/tasks/<tid>/reply with CSRF token and refreshes on 403', async () => {
+    const origFetch = globalThis.fetch;
+    const calls: Array<{url: string; method: string; csrf: string | null; body: unknown}> = [];
+    let replyAttempt = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      const csrf = headers.get('X-CSRF-Token');
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+      calls.push({url, method, csrf, body});
+
+      if (url.startsWith('/api/state')) {
+        const token = replyAttempt === 0 ? 'csrf-1' : 'csrf-2';
+        return new Response(JSON.stringify({csrf_token: token}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      replyAttempt += 1;
+      if (replyAttempt === 1) {
+        return new Response(JSON.stringify({error: 'csrf expired'}), {
+          status: 403,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          run_id: 'run/1',
+          task_id: 'task 2',
+          action: 'resumed',
+          status: 'running',
+          runner_pid: 9001,
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }) as typeof fetch;
+
+    try {
+      const bridge = createAdminHttpBridge('cursor');
+      assert.equal(typeof bridge.replyTask, 'function');
+      const result = await bridge.replyTask!('run/1', 'task 2', {
+        option_id: 'opt-a',
+        answer: 'Use option A',
+      });
+      assert.deepEqual(result, {
+        ok: true,
+        run_id: 'run/1',
+        task_id: 'task 2',
+        action: 'resumed',
+        status: 'running',
+        runner_pid: 9001,
+      });
+      assert.deepEqual(calls, [
+        {url: '/api/state?limit=1&origin=cursor', method: 'GET', csrf: null, body: null},
+        {
+          url: '/api/runs/run%2F1/tasks/task%202/reply?origin=cursor',
+          method: 'POST',
+          csrf: 'csrf-1',
+          body: {option_id: 'opt-a', answer: 'Use option A'},
+        },
+        {url: '/api/state?limit=1&origin=cursor', method: 'GET', csrf: null, body: null},
+        {
+          url: '/api/runs/run%2F1/tasks/task%202/reply?origin=cursor',
+          method: 'POST',
+          csrf: 'csrf-2',
+          body: {option_id: 'opt-a', answer: 'Use option A'},
+        },
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('keeps zh-CN.json and en.json symmetric with required needs_input keys and placeholders', () => {
+    const enRecord = enMessages as Record<string, string>;
+    const zhRecord = zhCnMessages as Record<string, string>;
+    const enKeys = Object.keys(enRecord).sort();
+    const zhKeys = Object.keys(zhRecord).sort();
+    assert.deepEqual(zhKeys, enKeys);
+
+    const requiredKeys = [
+      'status.needs_input',
+      'needs_input.badge',
+      'needs_input.banner_title',
+      'needs_input.banner_summary',
+      'needs_input.card_title',
+      'needs_input.round',
+      'needs_input.recommended',
+      'needs_input.placeholder',
+      'needs_input.send_continue',
+      'needs_input.sending',
+      'needs_input.abort',
+      'needs_input.abort_confirm',
+      'needs_input.replied_ok',
+      'needs_input.reply_failed',
+      'needs_input.select_or_type',
+      'needs_input.free_text_disabled',
+      'needs_input.history_title',
+      'office.bubble.needs_input',
+      'office.status.needs_input',
+    ];
+    const extractVars = (text: string) =>
+      [...text.matchAll(/\{\{\s*(\w+)\s*\}\}/g)].map((m) => m[1]).sort();
+
+    for (const key of requiredKeys) {
+      assert.ok(key in enRecord, `Missing en key: ${key}`);
+      assert.ok(key in zhRecord, `Missing zh-CN key: ${key}`);
+      assert.deepEqual(extractVars(zhRecord[key]), extractVars(enRecord[key]), `Placeholder mismatch for ${key}`);
     }
   });
 });

@@ -7,10 +7,12 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Collection, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,6 +30,9 @@ from .monitor_config import (
 DEFAULT_DEBUG_PORT_KEY = "remote-debugging-port"
 DEFAULT_DEBUG_PORT_VALUE = "0"
 DEFAULT_HTTP_PROBE_TIMEOUT = 0.4
+DEFAULT_OVERLAY_LEASE_INTERVAL_SECONDS = 30.0
+_OVERLAY_LOCK_MUTEX_STALE_SECONDS = 5.0
+_OVERLAY_LOCK_MUTEX_WAIT_SECONDS = 1.5
 
 
 @dataclass(frozen=True)
@@ -690,6 +695,59 @@ def _extract_live_daemon_pid(data: Mapping[str, Any]) -> int | None:
     return raw_pid if platform_utils.pid_alive(raw_pid) else None
 
 
+@contextmanager
+def _overlay_lock_guard(lock_path: Path):
+    """Best-effort cross-platform sidecar mutex for overlay-daemon.lock read-modify-write."""
+    mutex_path = lock_path.parent / f".{lock_path.name}.mutex"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        yield
+        return
+
+    acquired = False
+    deadline = time.monotonic() + _OVERLAY_LOCK_MUTEX_WAIT_SECONDS
+    while True:
+        try:
+            fd = os.open(str(mutex_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, f"{os.getpid()}\n".encode("ascii", errors="ignore"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - mutex_path.stat().st_mtime
+                if age > _OVERLAY_LOCK_MUTEX_STALE_SECONDS:
+                    mutex_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        except OSError:
+            break
+
+    try:
+        yield
+    finally:
+        if acquired:
+            try:
+                mutex_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _merge_owners(*owner_lists: Any) -> list[dict[str, Any]]:
+    combined: list[Any] = []
+    for items in owner_lists:
+        if isinstance(items, list):
+            combined.extend(items)
+    return _prune_owners(combined)
+
+
 def _spawn_overlay_daemon(
     home_dir: Path,
     admin_port: int,
@@ -742,45 +800,53 @@ def register_overlay_owner(
 
     home_dir = get_home_dir(home_override)
     lock_path = get_overlay_lock_path(home_override)
-    raw = _read_json_dict(lock_path)
-    cfg = load_monitor_config(home_override=home_override)
-    admin_port = int(raw.get("admin_port") or cfg["service"]["admin_port"])
-
-    daemon_pid = _extract_live_daemon_pid(raw)
-    owners = _prune_owners(raw.get("owners"))
     clean_kind = kind.strip()
-    now_iso = _utc_now_iso()
 
-    owners = [o for o in owners if not (o["kind"] == clean_kind and o["pid"] == pid)]
-    if platform_utils.pid_alive(pid):
-        owners.append({"kind": clean_kind, "pid": pid, "registered_at": now_iso})
+    with _overlay_lock_guard(lock_path):
+        raw = _read_json_dict(lock_path)
+        cfg = load_monitor_config(home_override=home_override)
+        admin_port = int(raw.get("admin_port") or cfg["service"]["admin_port"])
 
-    lock_payload: dict[str, Any] = {
-        "pid": daemon_pid,
-        "admin_port": admin_port,
-        "standalone": bool(raw.get("standalone", False)),
-        "updated_at": now_iso,
-        "owners": owners,
-    }
-    atomic_write_json(lock_path, lock_payload)
+        daemon_pid = _extract_live_daemon_pid(raw)
+        owners = _prune_owners(raw.get("owners"))
+        now_iso = _utc_now_iso()
 
-    spawned = False
-    spawn_error: str | None = None
-    if (
-        spawn_if_needed
-        and daemon_pid is None
-        and os.environ.get("CASTRUN_DISABLE_OVERLAY_AUTOSTART") != "1"
-        and bool(cfg.get("capsule", {}).get("enabled", True))
-    ):
-        new_pid, err = _spawn_overlay_daemon(home_dir, admin_port, standalone=False)
-        if new_pid is not None:
-            daemon_pid = new_pid
-            spawned = True
-            lock_payload["pid"] = daemon_pid
-            lock_payload["updated_at"] = _utc_now_iso()
-            atomic_write_json(lock_path, lock_payload)
-        else:
-            spawn_error = err
+        owners = [o for o in owners if not (o["kind"] == clean_kind and o["pid"] == pid)]
+        if platform_utils.pid_alive(pid):
+            owners.append({"kind": clean_kind, "pid": pid, "registered_at": now_iso})
+
+        lock_payload: dict[str, Any] = {
+            "pid": daemon_pid,
+            "admin_port": admin_port,
+            "standalone": bool(raw.get("standalone", False)),
+            "updated_at": now_iso,
+            "owners": owners,
+        }
+        atomic_write_json(lock_path, lock_payload)
+
+        spawned = False
+        spawn_error: str | None = None
+        if (
+            spawn_if_needed
+            and daemon_pid is None
+            and os.environ.get("CASTRUN_DISABLE_OVERLAY_AUTOSTART") != "1"
+            and bool(cfg.get("capsule", {}).get("enabled", True))
+        ):
+            new_pid, err = _spawn_overlay_daemon(home_dir, admin_port, standalone=False)
+            if new_pid is not None:
+                daemon_pid = new_pid
+                spawned = True
+                latest_raw = _read_json_dict(lock_path)
+                owners = _merge_owners(latest_raw.get("owners"), owners)
+                lock_payload["pid"] = daemon_pid
+                lock_payload["standalone"] = bool(
+                    lock_payload["standalone"] or latest_raw.get("standalone", False)
+                )
+                lock_payload["owners"] = owners
+                lock_payload["updated_at"] = _utc_now_iso()
+                atomic_write_json(lock_path, lock_payload)
+            else:
+                spawn_error = err
 
     return {
         "lock_path": str(lock_path),
@@ -792,6 +858,163 @@ def register_overlay_owner(
     }
 
 
+def ensure_overlay_owner_lease(
+    kind: str,
+    pid: int,
+    home_override: Path | str | None = None,
+    *,
+    spawn_if_needed: bool = True,
+    register_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Check if `{kind, pid}` is still registered with a live daemon; repair/respawn if not."""
+    if not isinstance(kind, str) or not kind.strip():
+        raise ValueError("owner kind must be a non-empty string")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise ValueError(f"owner pid must be a positive integer, got {pid!r}")
+
+    clean_kind = kind.strip()
+    lock_path = get_overlay_lock_path(home_override)
+    raw = _read_json_dict(lock_path)
+    daemon_pid = _extract_live_daemon_pid(raw)
+    raw_owners = raw.get("owners") if isinstance(raw.get("owners"), list) else []
+    has_self = any(
+        isinstance(item, dict)
+        and str(item.get("kind") or "").strip() == clean_kind
+        and not isinstance(item.get("pid"), bool)
+        and item.get("pid") == pid
+        for item in raw_owners
+    )
+
+    needs_spawn = False
+    if spawn_if_needed and daemon_pid is None:
+        if os.environ.get("CASTRUN_DISABLE_OVERLAY_AUTOSTART") != "1":
+            cfg = load_monitor_config(home_override=home_override)
+            needs_spawn = bool(cfg.get("capsule", {}).get("enabled", True))
+
+    if lock_path.is_file() and has_self and not needs_spawn:
+        return {
+            "lock_path": str(lock_path),
+            "daemon_pid": daemon_pid,
+            "daemon_running": daemon_pid is not None,
+            "owners": raw_owners,
+            "spawned": False,
+            "spawn_error": None,
+            "repaired": False,
+        }
+
+    reg = register_overlay_owner if register_fn is None else register_fn
+    res = reg(
+        clean_kind,
+        pid,
+        home_override=home_override,
+        spawn_if_needed=spawn_if_needed,
+    )
+    if isinstance(res, dict):
+        repaired_res = dict(res)
+        repaired_res["repaired"] = True
+        return repaired_res
+    return {"repaired": True}
+
+
+def resolve_overlay_lease_interval(default: float = DEFAULT_OVERLAY_LEASE_INTERVAL_SECONDS) -> float:
+    """Resolve background overlay owner lease heartbeat interval from env or default."""
+    raw = os.environ.get("CASTRUN_OVERLAY_LEASE_INTERVAL_SECONDS", "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return default
+    if parsed <= 0:
+        return default
+    return max(0.05, parsed)
+
+
+class OverlayOwnerLeaseKeeper:
+    """Register an overlay owner and keep its lease/daemon self-healed in a daemon thread."""
+
+    def __init__(
+        self,
+        kind: str,
+        pid: int,
+        *,
+        home_override: Path | str | None = None,
+        spawn_if_needed: bool = True,
+        interval_seconds: float | None = None,
+        register_fn: Callable[..., dict[str, Any]] | None = None,
+        unregister_fn: Callable[..., dict[str, Any]] | None = None,
+    ) -> None:
+        self.kind = kind
+        self.pid = pid
+        self.home_override = home_override
+        self.spawn_if_needed = spawn_if_needed
+        self.interval_seconds = (
+            resolve_overlay_lease_interval()
+            if interval_seconds is None
+            else max(0.05, float(interval_seconds))
+        )
+        self._register_fn = register_overlay_owner if register_fn is None else register_fn
+        self._unregister_fn = unregister_overlay_owner if unregister_fn is None else unregister_fn
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._registered = False
+
+    def start(self) -> bool:
+        if os.environ.get("CASTRUN_DISABLE_OVERLAY_AUTOSTART") == "1":
+            return False
+        try:
+            self._register_fn(
+                self.kind,
+                self.pid,
+                home_override=self.home_override,
+                spawn_if_needed=self.spawn_if_needed,
+            )
+            self._registered = True
+        except Exception:
+            return False
+
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"castrun-overlay-lease-{self.kind}",
+            daemon=True,
+        )
+        self._thread.start()
+        return True
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.wait(self.interval_seconds):
+            if os.environ.get("CASTRUN_DISABLE_OVERLAY_AUTOSTART") == "1":
+                continue
+            try:
+                ensure_overlay_owner_lease(
+                    self.kind,
+                    self.pid,
+                    home_override=self.home_override,
+                    spawn_if_needed=self.spawn_if_needed,
+                    register_fn=self._register_fn,
+                )
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.2)
+        if self._registered:
+            self._registered = False
+            try:
+                self._unregister_fn(
+                    self.kind,
+                    self.pid,
+                    home_override=self.home_override,
+                )
+            except Exception:
+                pass
+
+
 def unregister_overlay_owner(
     kind: str,
     pid: int,
@@ -799,22 +1022,26 @@ def unregister_overlay_owner(
 ) -> dict[str, Any]:
     """Prune dead PIDs and remove `{kind, pid}` from the overlay daemon lease lock."""
     lock_path = get_overlay_lock_path(home_override)
-    raw = _read_json_dict(lock_path)
-    daemon_pid = _extract_live_daemon_pid(raw)
-    owners_before = _prune_owners(raw.get("owners"))
     clean_kind = str(kind).strip()
-    owners_after = [o for o in owners_before if not (o["kind"] == clean_kind and o["pid"] == pid)]
-    removed = len(owners_after) != len(owners_before)
 
-    if lock_path.is_file():
-        lock_payload = {
-            "pid": daemon_pid,
-            "admin_port": int(raw.get("admin_port") or load_monitor_config(home_override)["service"]["admin_port"]),
-            "standalone": bool(raw.get("standalone", False)),
-            "updated_at": _utc_now_iso(),
-            "owners": owners_after,
-        }
-        atomic_write_json(lock_path, lock_payload)
+    with _overlay_lock_guard(lock_path):
+        raw = _read_json_dict(lock_path)
+        daemon_pid = _extract_live_daemon_pid(raw)
+        owners_before = _prune_owners(raw.get("owners"))
+        owners_after = [o for o in owners_before if not (o["kind"] == clean_kind and o["pid"] == pid)]
+        removed = len(owners_after) != len(owners_before)
+
+        if lock_path.is_file():
+            lock_payload = {
+                "pid": daemon_pid,
+                "admin_port": int(
+                    raw.get("admin_port") or load_monitor_config(home_override)["service"]["admin_port"]
+                ),
+                "standalone": bool(raw.get("standalone", False)),
+                "updated_at": _utc_now_iso(),
+                "owners": owners_after,
+            }
+            atomic_write_json(lock_path, lock_payload)
 
     return {
         "lock_path": str(lock_path),
@@ -834,97 +1061,128 @@ def start_overlay_daemon(
     """Start the singleton overlay daemon if not already running."""
     home_dir = get_home_dir(home_override)
     lock_path = get_overlay_lock_path(home_override)
-    raw = _read_json_dict(lock_path)
-    cfg = load_monitor_config(home_override=home_override)
 
-    port = int(admin_port) if admin_port is not None else int(cfg["service"]["admin_port"])
-    daemon_pid = _extract_live_daemon_pid(raw)
-    owners = _prune_owners(raw.get("owners"))
+    with _overlay_lock_guard(lock_path):
+        raw = _read_json_dict(lock_path)
+        cfg = load_monitor_config(home_override=home_override)
 
-    if daemon_pid is not None:
-        effective_standalone = bool(raw.get("standalone", False) or standalone)
-        effective_port = int(raw.get("admin_port") or port)
-        if effective_standalone != bool(raw.get("standalone", False)):
-            atomic_write_json(
-                lock_path,
-                {
-                    "pid": daemon_pid,
-                    "admin_port": effective_port,
-                    "standalone": effective_standalone,
-                    "updated_at": _utc_now_iso(),
-                    "owners": owners,
-                },
-            )
+        port = int(admin_port) if admin_port is not None else int(cfg["service"]["admin_port"])
+        daemon_pid = _extract_live_daemon_pid(raw)
+        owners = _prune_owners(raw.get("owners"))
+
+        if daemon_pid is not None:
+            effective_standalone = bool(raw.get("standalone", False) or standalone or (not owners))
+            effective_port = int(raw.get("admin_port") or port)
+            if effective_standalone != bool(raw.get("standalone", False)):
+                atomic_write_json(
+                    lock_path,
+                    {
+                        "pid": daemon_pid,
+                        "admin_port": effective_port,
+                        "standalone": effective_standalone,
+                        "updated_at": _utc_now_iso(),
+                        "owners": owners,
+                    },
+                )
+            return {
+                "ok": True,
+                "already_running": True,
+                "started": False,
+                "pid": daemon_pid,
+                "admin_port": effective_port,
+                "standalone": effective_standalone,
+                "lock_path": str(lock_path),
+                "error": None,
+            }
+
+        # Avoid spawning a non-standalone daemon with zero owners (which would self-exit after grace period)
+        effective_standalone = bool(standalone or (not owners))
+        new_pid, err = _spawn_overlay_daemon(home_dir, port, standalone=effective_standalone)
+        if new_pid is None:
+            return {
+                "ok": False,
+                "already_running": False,
+                "started": False,
+                "pid": None,
+                "admin_port": port,
+                "standalone": effective_standalone,
+                "lock_path": str(lock_path),
+                "error": err or t("overlay.daemon.spawn_failed"),
+            }
+
+        latest_raw = _read_json_dict(lock_path)
+        merged_owners = _merge_owners(latest_raw.get("owners"), owners)
+        atomic_write_json(
+            lock_path,
+            {
+                "pid": new_pid,
+                "admin_port": port,
+                "standalone": effective_standalone,
+                "updated_at": _utc_now_iso(),
+                "owners": merged_owners,
+            },
+        )
         return {
             "ok": True,
-            "already_running": True,
-            "started": False,
-            "pid": daemon_pid,
-            "admin_port": effective_port,
+            "already_running": False,
+            "started": True,
+            "pid": new_pid,
+            "admin_port": port,
             "standalone": effective_standalone,
             "lock_path": str(lock_path),
             "error": None,
         }
 
-    new_pid, err = _spawn_overlay_daemon(home_dir, port, standalone=standalone)
-    if new_pid is None:
-        return {
-            "ok": False,
-            "already_running": False,
-            "started": False,
-            "pid": None,
-            "admin_port": port,
-            "standalone": standalone,
-            "lock_path": str(lock_path),
-            "error": err or t("overlay.daemon.spawn_failed"),
-        }
-
-    atomic_write_json(
-        lock_path,
-        {
-            "pid": new_pid,
-            "admin_port": port,
-            "standalone": bool(standalone),
-            "updated_at": _utc_now_iso(),
-            "owners": owners,
-        },
-    )
-    return {
-        "ok": True,
-        "already_running": False,
-        "started": True,
-        "pid": new_pid,
-        "admin_port": port,
-        "standalone": bool(standalone),
-        "lock_path": str(lock_path),
-        "error": None,
-    }
-
 
 def stop_overlay_daemon(home_override: Path | str | None = None) -> dict[str, Any]:
-    """Terminate the running overlay daemon (if any) and clean lock/status files."""
+    """Terminate the running overlay daemon (if any) while preserving still-alive lease owners."""
     lock_path = get_overlay_lock_path(home_override)
     status_path = get_overlay_status_path(home_override)
-    lock_data = _read_json_dict(lock_path)
-    status_data = _read_json_dict(status_path)
 
-    pid = _extract_live_daemon_pid(lock_data) or _extract_live_daemon_pid(status_data)
-    stopped = False
-    if pid is not None:
-        platform_utils.terminate_pid_tree(pid, force=False)
-        deadline = time.monotonic() + 1.0
-        while platform_utils.pid_alive(pid) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        if platform_utils.pid_alive(pid):
-            platform_utils.terminate_pid_tree(pid, force=True)
-        stopped = not platform_utils.pid_alive(pid)
+    with _overlay_lock_guard(lock_path):
+        lock_data = _read_json_dict(lock_path)
+        status_data = _read_json_dict(status_path)
 
-    for p in (lock_path, status_path):
+        pid = _extract_live_daemon_pid(lock_data) or _extract_live_daemon_pid(status_data)
+        stopped = False
+        if pid is not None:
+            platform_utils.terminate_pid_tree(pid, force=False)
+            deadline = time.monotonic() + 1.0
+            while platform_utils.pid_alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if platform_utils.pid_alive(pid):
+                platform_utils.terminate_pid_tree(pid, force=True)
+            stopped = not platform_utils.pid_alive(pid)
+
+        live_owners = _prune_owners(lock_data.get("owners"))
         try:
-            if p.exists():
-                p.unlink()
+            if status_path.exists():
+                status_path.unlink()
         except OSError:
             pass
+
+        if live_owners:
+            admin_port = int(
+                lock_data.get("admin_port")
+                or status_data.get("admin_port")
+                or load_monitor_config(home_override)["service"]["admin_port"]
+            )
+            atomic_write_json(
+                lock_path,
+                {
+                    "pid": None,
+                    "admin_port": admin_port,
+                    "standalone": False,
+                    "updated_at": _utc_now_iso(),
+                    "owners": live_owners,
+                },
+            )
+        else:
+            try:
+                if lock_path.exists():
+                    lock_path.unlink()
+            except OSError:
+                pass
 
     return {
         "ok": True,

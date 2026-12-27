@@ -29,8 +29,9 @@ from .monitor_config import (
     reset_monitor_config,
     save_monitor_config,
 )
-from .origin import resolve_origin
+from .origin import normalize_origin, resolve_origin
 from .overlay_hosts import (
+    OverlayOwnerLeaseKeeper,
     authorize_overlay_host,
     get_overlay_diagnostics,
     register_overlay_owner,
@@ -196,6 +197,32 @@ def _tool_definitions() -> list[Any]:
                 "required": ["run_id"],
             },
         ),
+        types.Tool(
+            name="reply_task",
+            title="Reply to Waiting Task",
+            description=(
+                "Deliver a user reply (or abort/escalate) to a task paused in needs_input state. "
+                "CRITICAL: Only call this tool AFTER presenting the pending question verbatim to the user "
+                "and obtaining explicit confirmation; NEVER answer on the user's behalf. "
+                "（重要：仅可在将问题单原样展示给用户并获得明确确认后调用，严禁擅自代答。）"
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "Target dispatch run ID."},
+                    "task_id": {
+                        "type": "string",
+                        "description": "Optional task ID (auto-selected only when exactly one task is waiting).",
+                    },
+                    "answer": {"type": "string", "description": "Free-text answer or supplemental note."},
+                    "option_id": {"type": "string", "description": "Selected option ID from pending_question.options."},
+                    "abort": {"type": "boolean", "description": "True to cancel the waiting task."},
+                    "escalate": {"type": "boolean", "description": "True to escalate this task on resume."},
+                    "origin": {"type": "string", "description": "Optional client origin override."},
+                },
+                "required": ["run_id"],
+            },
+        ),
         # App-only tools (hidden from model, zero token cost for live UI polling)
         types.Tool(
             name="app_list_runs",
@@ -309,6 +336,25 @@ def _tool_definitions() -> list[Any]:
                     "repo": {"type": "string"},
                 },
                 "required": ["run_id"],
+            },
+            _meta=app_only_meta,
+        ),
+        types.Tool(
+            name="app_reply_task",
+            title="App Reply Task",
+            description="Internal UI tool to deliver a user reply (or abort/escalate) to a needs_input task.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string"},
+                    "task_id": {"type": "string"},
+                    "answer": {"type": "string"},
+                    "option_id": {"type": "string"},
+                    "abort": {"type": "boolean"},
+                    "escalate": {"type": "boolean"},
+                    "origin": {"type": "string"},
+                },
+                "required": ["run_id", "task_id"],
             },
             _meta=app_only_meta,
         ),
@@ -947,23 +993,27 @@ def build_mcp_server(
                 detail = security.redact_deep(
                     get_run_live_detail(run_id, home_override=home_override, origin=resolved_origin)
                 )
+                lite_tasks: list[dict[str, Any]] = []
+                for t in detail["tasks"]:
+                    task_entry: dict[str, Any] = {
+                        "task_id": t["task_id"],
+                        "status": t["status"],
+                        "worker": t["worker"],
+                        "model": t["model"],
+                        "elapsed_seconds": t["elapsed_seconds"],
+                        "latest_step": t["timeline"][-1] if t["timeline"] else None,
+                    }
+                    if t.get("pending_question") is not None:
+                        task_entry["pending_question"] = t["pending_question"]
+                    lite_tasks.append(task_entry)
                 lite = {
                     "run_id": detail["run_id"],
                     "run_name": detail["run_name"],
                     "status": detail["status"],
                     "runner_pid": detail["runner_pid"],
                     "runner_alive": detail["runner_alive"],
-                    "tasks": [
-                        {
-                            "task_id": t["task_id"],
-                            "status": t["status"],
-                            "worker": t["worker"],
-                            "model": t["model"],
-                            "elapsed_seconds": t["elapsed_seconds"],
-                            "latest_step": t["timeline"][-1] if t["timeline"] else None,
-                        }
-                        for t in detail["tasks"]
-                    ],
+                    "needs_input_count": int(detail.get("needs_input_count") or 0),
+                    "tasks": lite_tasks,
                 }
                 return _ok_result(json.dumps(lite, ensure_ascii=False, indent=2), lite)
 
@@ -974,6 +1024,64 @@ def build_mcp_server(
                     run_id, task_id=str(task_id) if task_id else None
                 )
                 redacted = security.redact_deep(payload)
+                return _ok_result(json.dumps(redacted, ensure_ascii=False, indent=2), redacted)
+
+            if name in ("reply_task", "app_reply_task"):
+                raw_run_id = args.get("run_id")
+                if not isinstance(raw_run_id, str) or not raw_run_id.strip():
+                    raise ValueError(f"{name} requires non-empty string 'run_id'")
+                run_id = security.validate_safe_id(raw_run_id.strip(), label="run_id")
+
+                raw_task_id = args.get("task_id")
+                if name == "app_reply_task":
+                    if not isinstance(raw_task_id, str) or not raw_task_id.strip():
+                        raise ValueError("app_reply_task requires non-empty string 'task_id'")
+                    task_id: str | None = security.validate_safe_id(raw_task_id.strip(), label="task_id")
+                elif raw_task_id is None or (isinstance(raw_task_id, str) and not raw_task_id.strip()):
+                    task_id = None
+                elif isinstance(raw_task_id, str):
+                    task_id = security.validate_safe_id(raw_task_id.strip(), label="task_id")
+                else:
+                    raise ValueError("task_id must be a string")
+
+                raw_answer = args.get("answer")
+                if raw_answer is not None and not isinstance(raw_answer, str):
+                    raise ValueError("answer must be a string")
+
+                raw_option_id = args.get("option_id")
+                if raw_option_id is not None:
+                    if isinstance(raw_option_id, bool) or not isinstance(raw_option_id, (str, int)):
+                        raise ValueError("option_id must be a string")
+                    option_id: str | None = str(raw_option_id)
+                else:
+                    option_id = None
+
+                raw_origin = args.get("origin")
+                if raw_origin is not None:
+                    if not isinstance(raw_origin, str):
+                        raise ValueError(f"Invalid origin identifier: {raw_origin!r}")
+                    target_origin = (
+                        normalize_origin(raw_origin, strict=True)
+                        if raw_origin.strip()
+                        else resolved_origin
+                    )
+                else:
+                    target_origin = resolved_origin
+
+                res = DispatcherEngine(
+                    home_override=home_override,
+                    origin=target_origin,
+                ).reply_task(
+                    run_id,
+                    task_id,
+                    answer=raw_answer,
+                    option_id=option_id,
+                    abort=bool(args.get("abort", False)),
+                    escalate=bool(args.get("escalate", False)),
+                    replied_by="mcp",
+                    detach=True,
+                )
+                redacted = security.redact_deep(res)
                 return _ok_result(json.dumps(redacted, ensure_ascii=False, indent=2), redacted)
 
             if name == "app_list_runs":
@@ -1221,18 +1329,15 @@ async def _serve_stdio(
 ) -> None:
     resolved_origin = resolve_origin(origin)
     server = build_mcp_server(home_override=home_override, origin=resolved_origin)
-    owner_registered = False
-    if os.environ.get("CASTRUN_DISABLE_OVERLAY_AUTOSTART") != "1":
-        try:
-            register_overlay_owner(
-                "mcp",
-                os.getpid(),
-                home_override=home_override,
-                spawn_if_needed=True,
-            )
-            owner_registered = True
-        except Exception:
-            pass
+    lease_keeper = OverlayOwnerLeaseKeeper(
+        "mcp",
+        os.getpid(),
+        home_override=home_override,
+        spawn_if_needed=True,
+        register_fn=register_overlay_owner,
+        unregister_fn=unregister_overlay_owner,
+    )
+    lease_keeper.start()
     try:
         async with stdio_server() as (read_stream, write_stream):
             await server.run(
@@ -1241,11 +1346,7 @@ async def _serve_stdio(
                 server.create_initialization_options(),
             )
     finally:
-        if owner_registered:
-            try:
-                unregister_overlay_owner("mcp", os.getpid(), home_override=home_override)
-            except Exception:
-                pass
+        lease_keeper.stop()
 
 
 def main(argv: list[str] | None = None) -> None:

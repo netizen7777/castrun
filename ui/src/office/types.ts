@@ -43,6 +43,7 @@ export type CharacterAction =
   | 'handoff_give'
   | 'rescue_run'
   | 'wait_lock'
+  | 'needs_input'
   | 'error';
 
 export type SocialKind = 'chat' | 'rps' | 'whiteboard' | 'coffee_toast';

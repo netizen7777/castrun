@@ -1,39 +1,32 @@
 ---
 name: castrun
 description: >-
-  跨客户端多 Agent 调度与认知协作技能（Antigravity / Cursor / Claude / Codex / CodeBuddy / Gemini CLI）。
-  覆盖重型工程拆解派发（run）、可选浏览器/E2E QA 验收，以及轻量只读多模型协作（cast：独立方案、顾问挑刺、审改动、随便问、摸底）。
+  跨客户端多 Agent 调度与认知协作技能（Antigravity / Cursor / Claude / Codex / CodeBuddy / Gemini CLI），覆盖重型工程派发（run）、可选 QA 验收及轻量只读协作（cast）。
 ---
 
 # castrun
 
-跨客户端平权调度入口：按任务类型选择 **重型工程 `run`**、**QA 补测** 或 **轻量只读 `cast`**。
+跨客户端平权调度入口：按任务选择 **重型工程 `run`**、**QA 补测** 或 **轻量只读 `cast`**。
 
 ## 触发范围
 
-- **重型工程 `run`**：多文件/跨模块实现、修复或重构（支持需求口径、设计计划与 QA 报告修复产物）。
-- **浏览器/E2E QA 验收**：对已完成任务补测，或在 `direct` 串行链末尾按需挂载。
-- **轻量只读 `cast`**：独立盲出方案（`plan`）、顾问挑刺（`check`）、审改动（`review`）、随便问（`ask`）、只读摸底（`scout`）。
+- **重型工程 `run`**：多文件/跨模块实现、修复或重构。
+- **浏览器/E2E QA 验收**：已完成任务补测，或 `direct` 串行链末尾按需挂载。
+- **轻量只读 `cast`**：盲出方案（`plan`）、挑刺（`check`）、审改动（`review`）、提问（`ask`）、摸底（`scout`）。
 
-## 两条不可违背红线
+## 三条不可违背红线
 
-1. **读写分离门禁**：
-   - 只读 `cast` 场景在用户点名或同意后直接执行；
-   - 任何写任务（`run`、QA 补测、缺陷修复）必须先 `castrun probe <workspace>` 探测环境，再 `castrun preview <plan.json> --refresh-quota` 展示分配表（缺失命令/路径/script 会拦截返回 `2`），**等用户明确回复「开跑」**后再 `run`；验收命令报错可先 `castrun verify` 零成本复验。
-2. **赛道红线**：
-   - 尊重工作区配置的赛道（可通过 `castrun preview` / `castrun cast show` 查看）；受控/隔离赛道（`isolated: true` 或 `allow_auto_escalate: false`）默认仅在其配置的 worker 池内调度；
-   - 仅当用户显式指定 `--to <worker>` 时，才允许当次跨赛道破例。
+1. **读写分离门禁**：只读 `cast` 经用户点名或同意后直接执行；写任务（`run`/QA/修复）须先 `castrun probe <workspace>` 再 `castrun preview <plan.json> --refresh-quota`（缺失环境将拦截返回 `2`），**等用户回复「开跑」**再 `run`；验收报错可先 `castrun verify` 复验。
+2. **赛道红线**：尊重工作区赛道（`castrun preview` / `castrun cast show`）；受控/隔离赛道默认仅在其 worker 池调度，仅用户显式传 `--to <worker>` 时允许当次跨赛道破例。
+3. **问答门禁禁止代答**：当 `get_run_status` / `inspect_run` / `watch` 返回 `needs_input` 任务时，宿主 Agent **必须**将 `pending_question`（问题、上下文与候选项）原样转达给用户，**严禁未经用户明确回复擅自调用 `reply_task` 或 `castrun reply` 代答**。
 
 ## 轻量认知协作（`cast`）
-
-调用前先看可用工具与默认路由：
 
 ```bash
 castrun cast show [--me <client>] [--cwd <dir>]
 ```
 
-按返回指引执行 `castrun cast <scene> <workspace_or_dir> [task_or_file] [--to <worker>] [--diff [BASE]] [--resume <run_id>]`。
-拿到结果后**严格遵循输出末尾 `after` 核实纪律**：逐项核对真实代码与行号，明确标出一致点与分歧点，**不要盲信外援结论**。
+按返回指引执行 `castrun cast <scene> <workspace_or_dir> [task_or_file] [--to <worker>] [--diff [BASE]] [--resume <run_id>]`。拿到结果后严格按输出末尾 `after` 核实代码与行号，标出一致与分歧，不盲信外援。
 
 ## 按需参考文档
 

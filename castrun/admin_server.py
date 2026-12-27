@@ -428,6 +428,29 @@ def create_admin_app(
                 return normalize_origin(body_origin, strict=True)
         return resolved_origin
 
+    def _aggregate_needs_input(
+        runs: list[dict[str, Any]],
+    ) -> tuple[int, list[dict[str, Any]]]:
+        aggregated: list[dict[str, Any]] = []
+        for r in runs:
+            if not isinstance(r, dict):
+                continue
+            rid = str(r.get("run_id") or "")
+            rname = str(r.get("run_name") or "")
+            for item in r.get("needs_input_tasks") or []:
+                if not isinstance(item, dict):
+                    continue
+                aggregated.append(
+                    {
+                        "run_id": rid,
+                        "run_name": rname,
+                        "task_id": str(item.get("task_id") or ""),
+                        "question": str(item.get("question") or ""),
+                        "asked_at": str(item.get("asked_at") or ""),
+                    }
+                )
+        return len(aggregated), aggregated
+
     def _collect_state_snapshot(
         *,
         req_origin: str,
@@ -444,9 +467,12 @@ def create_admin_app(
         active_locks = security.redact_deep(
             get_active_resource_locks(home_override=home_override, origin=req_origin)
         )
+        needs_input_count, needs_input_tasks = _aggregate_needs_input(runs)
         snapshot: dict[str, Any] = {
             "origin": req_origin,
             "runs": runs,
+            "needs_input_count": needs_input_count,
+            "needs_input_tasks": needs_input_tasks,
             "pause_writes": pause_state,
             "active_locks": active_locks,
             "resource_locks": active_locks,
@@ -500,12 +526,15 @@ def create_admin_app(
             st = str(item.get("status") or "")
             if st == "running":
                 return 0
-            if st in _ACTIVE_RUN_STATUSES:
+            if st == "needs_input":
                 return 1
-            return 2
+            if st in _ACTIVE_RUN_STATUSES:
+                return 2
+            return 3
 
         ordered_runs = sorted(all_runs, key=_run_sort_rank)
         active_runs = [r for r in ordered_runs if str(r.get("status") or "") in _ACTIVE_RUN_STATUSES]
+        needs_input_count, needs_input_tasks = _aggregate_needs_input(ordered_runs)
 
         active_count = len(active_runs)
         running_tasks = 0
@@ -648,6 +677,8 @@ def create_admin_app(
             "completed_tasks": completed_tasks,
             "failed_tasks": failed_tasks,
             "total_tasks": total_tasks,
+            "needs_input_count": needs_input_count,
+            "needs_input_tasks": needs_input_tasks,
             "elapsed_seconds": elapsed_seconds,
             "has_unread_failure": has_unread_failure,
             "pause_writes": pause_state,
@@ -833,6 +864,80 @@ def create_admin_app(
             return JSONResponse({"error": str(exc)}, status_code=400)
         except FileNotFoundError:
             return JSONResponse({"error": f"Run not found: {run_id}"}, status_code=404)
+        broadcaster.notify()
+        return JSONResponse(security.redact_deep(result))
+
+    async def api_reply_task(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object body is required"}, status_code=400)
+        try:
+            req_origin = _resolve_request_origin(request, body_origin=body.get("origin"))
+        except ValueError as exc:
+            return JSONResponse({"error": security.redact_secrets(str(exc))}, status_code=400)
+
+        run_id = str(request.path_params["run_id"])
+        task_id = str(request.path_params["task_id"])
+        try:
+            security.validate_safe_id(run_id, label="run_id")
+            security.validate_safe_id(task_id, label="task_id")
+        except ValueError as exc:
+            return JSONResponse({"error": security.redact_secrets(str(exc))}, status_code=400)
+
+        raw_answer = body.get("answer")
+        if raw_answer is not None and not isinstance(raw_answer, str):
+            return JSONResponse({"error": "Field 'answer' must be a string"}, status_code=400)
+
+        raw_option_id = body.get("option_id")
+        if raw_option_id is not None:
+            if isinstance(raw_option_id, bool) or not isinstance(raw_option_id, (str, int)):
+                return JSONResponse({"error": "Field 'option_id' must be a string"}, status_code=400)
+            option_id: str | None = str(raw_option_id)
+        else:
+            option_id = None
+
+        try:
+            result = DispatcherEngine(
+                home_override=home_override,
+                origin=req_origin,
+            ).reply_task(
+                run_id,
+                task_id,
+                answer=raw_answer,
+                option_id=option_id,
+                abort=bool(body.get("abort", False)),
+                escalate=bool(body.get("escalate", False)),
+                replied_by="web",
+                detach=True,
+            )
+        except (FileNotFoundError, KeyError) as exc:
+            return JSONResponse({"error": security.redact_secrets(str(exc))}, status_code=404)
+        except PermissionError as exc:
+            return JSONResponse({"error": security.redact_secrets(str(exc))}, status_code=409)
+        except ValueError as exc:
+            msg = str(exc)
+            msg_lower = msg.lower()
+            if (
+                "not found in run" in msg_lower
+                or "run not found" in msg_lower
+                or "task not found" in msg_lower
+            ):
+                status_code = 404
+            elif (
+                "expected 'needs_input'" in msg_lower
+                or "has no pending question" in msg_lower
+                or "no tasks waiting in 'needs_input'" in msg_lower
+                or "not in 'needs_input'" in msg_lower
+                or "not in needs_input" in msg_lower
+            ):
+                status_code = 409
+            else:
+                status_code = 400
+            return JSONResponse({"error": security.redact_secrets(msg)}, status_code=status_code)
+
         broadcaster.notify()
         return JSONResponse(security.redact_deep(result))
 
@@ -1116,6 +1221,7 @@ def create_admin_app(
         Route("/api/pause", api_pause, methods=["POST"]),
         Route("/api/rollback", api_rollback, methods=["POST"]),
         Route("/api/runs/{run_id}/kill", api_kill_run, methods=["POST"]),
+        Route("/api/runs/{run_id}/tasks/{task_id}/reply", api_reply_task, methods=["POST"]),
         Route("/api/monitor/config", api_monitor_config_get, methods=["GET"]),
         Route("/api/monitor/config", api_monitor_config_patch, methods=["PATCH"]),
         Route("/api/monitor/config/reset", api_monitor_config_reset, methods=["POST"]),

@@ -4,7 +4,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import * as esbuild from 'esbuild';
 import {parseHTML} from 'linkedom';
-import {setUiLocale} from '../i18n/index.ts';
+import {setUiLocale, t} from '../i18n/index.ts';
 import {
   assignSeat,
   autoHeightForWidth,
@@ -22,9 +22,11 @@ import {
 } from './layout.ts';
 import {
   ARCHITECTURAL_PALETTES,
+  bubbleColors,
   CARPET_FALLBACK,
   CARPET_RUG_PALETTES,
   computeEdgeFeatherParams,
+  computeNeedsInputBubbleBobY,
   drawLiveClockHands,
   FLOOR_FALLBACK,
   FLOOR_WOOD_PALETTES,
@@ -3678,6 +3680,403 @@ describe('office i18n and ambientActivityKey state machine', () => {
       assert.ok(textDraws.includes('规划'), `expected 规划 compact label in zh-CN, got ${JSON.stringify(textDraws)}`);
     } finally {
       setUiLocale('zh-CN', null);
+      if (prevDocument === undefined) delete (globalThis as Record<string, unknown>).document;
+      else Object.defineProperty(globalThis, 'document', {value: prevDocument, configurable: true, writable: true});
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else Object.defineProperty(globalThis, 'window', {value: prevWindow, configurable: true, writable: true});
+      if (prevRAF === undefined) delete (globalThis as Record<string, unknown>).requestAnimationFrame;
+      else Object.defineProperty(globalThis, 'requestAnimationFrame', {value: prevRAF, configurable: true, writable: true});
+      if (prevCAF === undefined) delete (globalThis as Record<string, unknown>).cancelAnimationFrame;
+      else Object.defineProperty(globalThis, 'cancelAnimationFrame', {value: prevCAF, configurable: true, writable: true});
+    }
+  });
+});
+
+describe('needs_input office status, amber bubble, and click-to-focus', () => {
+  it('keeps needs_input tasks seated at their desk with permanent needs_input bubble and active summary', () => {
+    const sim = new OfficeSimulation(6, 2026);
+    const task = officeTask({
+      key: 'run-ni::T1',
+      runId: 'run-ni',
+      taskId: 'T1',
+      status: 'needs_input',
+      role: 'builder',
+      worker: 'antigravity',
+    });
+
+    sim.syncTasks([task], {resetAnimations: true});
+
+    const agent = sim.agents.get('run-ni::T1');
+    assert.ok(agent);
+    assert.equal(agent.action, 'needs_input');
+    assert.equal(agent.source, 'dispatcher');
+    assert.equal(agent.seatId, 'builder');
+    assert.equal(agent.loungeSpotIndex, null);
+    assert.equal(agent.bubble?.kind, 'needs_input');
+    assert.equal(agent.bubble?.ttl, Infinity);
+    assert.equal(agent.bubble?.text, t('office.bubble.needs_input'));
+
+    const builderSeat = sim.map.seats.find((seat) => seat.id === 'builder');
+    assert.ok(builderSeat);
+    assert.equal(agent.tileCol, builderSeat.chairCoord.col);
+    assert.equal(agent.tileRow, builderSeat.chairCoord.row);
+    assert.equal(sim.hasActiveMotion(), true);
+
+    const summary = sim.getSummary();
+    assert.equal(summary.busy, 1);
+    assert.equal(summary.needsInput, 1);
+    assert.equal(summary.failed, 0);
+    assert.equal(summary.idle, summary.total - 1);
+    assert.equal(summary.hasAlert, true);
+
+    // Remains seated at desk across long idle ticks and resists external session takeover.
+    sim.syncExternalSessions(
+      [externalSession({session_id: 'ext-steal', activity_state: 'active', title: 'external work'})],
+      {scope: 'global'},
+    );
+    for (let i = 0; i < 600; i++) {
+      sim.tick(0.1);
+    }
+    assert.equal(agent.source, 'dispatcher');
+    assert.equal(agent.externalSession, null);
+    assert.equal(agent.action, 'needs_input');
+    assert.equal(agent.seatId, 'builder');
+    assert.equal(agent.loungeSpotIndex, null);
+    assert.equal(agent.tileCol, builderSeat.chairCoord.col);
+    assert.equal(agent.tileRow, builderSeat.chairCoord.row);
+    assert.equal(agent.bubble?.kind, 'needs_input');
+    assert.equal(agent.bubble?.ttl, Infinity);
+  });
+
+  it('transitions cleanly between running, needs_input, running, and completed', () => {
+    const sim = new OfficeSimulation(6, 77);
+    const base = officeTask({
+      key: 'run-2::T2',
+      runId: 'run-2',
+      taskId: 'T2',
+      status: 'running',
+      role: 'planner',
+      latestKind: 'tool',
+      latestTitle: 'edit_file',
+    });
+
+    sim.syncTasks([base], {resetAnimations: false});
+    const agent = sim.agents.get('run-2::T2');
+    assert.ok(agent);
+    assert.equal(agent.seatId, 'planner');
+
+    // running -> needs_input
+    sim.syncTasks([{...base, status: 'needs_input'}], {resetAnimations: false});
+    assert.equal(agent.action, 'needs_input');
+    assert.equal(agent.bubble?.kind, 'needs_input');
+    assert.equal(agent.bubble?.ttl, Infinity);
+    assert.equal(agent.seatId, 'planner');
+    assert.equal(sim.getSummary().needsInput, 1);
+
+    // needs_input -> running
+    sim.syncTasks(
+      [{...base, status: 'running', latestKind: 'tool', latestTitle: 'write_file'}],
+      {resetAnimations: false},
+    );
+    assert.notEqual(agent.action, 'needs_input');
+    assert.equal(agent.action, 'type');
+    assert.equal(agent.bubble?.kind, 'tool');
+    assert.equal(agent.seatId, 'planner');
+    assert.equal(sim.getSummary().needsInput, 0);
+
+    // running -> needs_input -> completed
+    sim.syncTasks([{...base, status: 'needs_input'}], {resetAnimations: false});
+    assert.equal(agent.action, 'needs_input');
+    assert.equal(agent.bubble?.kind, 'needs_input');
+
+    sim.syncTasks([{...base, status: 'completed'}], {resetAnimations: false});
+    assert.notEqual(agent.action, 'needs_input');
+    assert.equal(agent.bubble?.kind, 'done');
+    assert.equal(agent.bubble?.text, '✓');
+    assert.equal(sim.getSummary().needsInput, 0);
+    assert.equal(sim.getSummary().busy, 0);
+  });
+
+  it('renders high-contrast amber needs_input bubble with sine bobbing that stops under reducedMotion', () => {
+    const light = bubbleColors('needs_input', 'light');
+    const dark = bubbleColors('needs_input', 'dark');
+    assert.notEqual(light.bg, dark.bg);
+    assert.notEqual(light.fg, light.bg);
+    assert.notEqual(dark.fg, dark.bg);
+    assert.equal(light.border, '#d97706');
+    assert.equal(dark.border, '#fbbf24');
+
+    const peakTime = Math.PI / 10; // sin(5 * t) === 1
+    assert.ok(computeNeedsInputBubbleBobY(peakTime, 2, false) > 0);
+    assert.equal(computeNeedsInputBubbleBobY(peakTime, 2, true), 0);
+
+    const sim = new OfficeSimulation(6, 88);
+    sim.syncTasks(
+      [
+        officeTask({
+          key: 'run-r::T3',
+          runId: 'run-r',
+          taskId: 'T3',
+          status: 'needs_input',
+          role: 'qa',
+          isSelected: false,
+        }),
+      ],
+      {resetAnimations: true},
+    );
+    const expectedText = t('office.bubble.needs_input');
+    const atlas: OfficeImageAtlas = {
+      floors: {} as OfficeImageAtlas['floors'],
+      wall: null,
+      carpet: null,
+      carpets: {} as OfficeImageAtlas['carpets'],
+      characters: {} as OfficeImageAtlas['characters'],
+      characterVariants: {} as OfficeImageAtlas['characterVariants'],
+      pet: null,
+      pets: {} as OfficeImageAtlas['pets'],
+      paper: null,
+      furniture: {} as OfficeImageAtlas['furniture'],
+      animatedProps: {coffeeMachine: [], arcade: [], serverRack: [], glassPartition: null},
+    };
+
+    const drawAndCaptureBubble = (
+      simTime: number,
+      theme: 'light' | 'dark',
+      reducedMotion?: boolean,
+    ) => {
+      sim.simTime = simTime;
+      const calls: Array<{text: string; x: number; y: number; fillStyle: string}> = [];
+      const noop = () => undefined;
+      const mockCtx = {
+        canvas: {width: 800, height: 256, parentElement: null},
+        save: noop,
+        restore: noop,
+        setTransform: noop,
+        scale: noop,
+        translate: noop,
+        clearRect: noop,
+        fillRect: noop,
+        strokeRect: noop,
+        beginPath: noop,
+        closePath: noop,
+        moveTo: noop,
+        lineTo: noop,
+        arc: noop,
+        ellipse: noop,
+        rect: noop,
+        clip: noop,
+        fill: noop,
+        stroke: noop,
+        setLineDash: noop,
+        drawImage: noop,
+        createLinearGradient: () => ({addColorStop: noop}),
+        createRadialGradient: () => ({addColorStop: noop}),
+        measureText: (txt: string) => ({width: txt.length * 6}),
+        fillText(this: {fillStyle: string}, text: string, x: number, y: number) {
+          calls.push({text, x, y, fillStyle: String(this.fillStyle)});
+        },
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        globalAlpha: 1,
+        globalCompositeOperation: 'source-over',
+        imageSmoothingEnabled: false,
+      } as unknown as CanvasRenderingContext2D;
+
+      renderOfficeCanvas(mockCtx, sim, atlas, {
+        zoom: 2,
+        panX: 0,
+        theme,
+        width: 800,
+        height: 256,
+        dpr: 1,
+        reducedMotion,
+      });
+      return calls.find((call) => call.text === expectedText) ?? null;
+    };
+
+    const atZero = drawAndCaptureBubble(0, 'light', false);
+    const atPeak = drawAndCaptureBubble(peakTime, 'light', false);
+    const atPeakDark = drawAndCaptureBubble(peakTime, 'dark', false);
+    assert.ok(atZero, 'needs_input bubble should always render even when unselected/unhovered');
+    assert.ok(atPeak);
+    assert.ok(atPeakDark);
+    assert.equal(atZero.fillStyle, light.fg);
+    assert.equal(atPeakDark.fillStyle, dark.fg);
+    assert.notEqual(atPeak.y, atZero.y, 'bubble should bob vertically when reducedMotion is false');
+
+    const atZeroReduced = drawAndCaptureBubble(0, 'light', true);
+    const atPeakReduced = drawAndCaptureBubble(peakTime, 'light', true);
+    assert.ok(atZeroReduced && atPeakReduced);
+    assert.equal(
+      atPeakReduced.y,
+      atZeroReduced.y,
+      'bubble must stay stationary when reducedMotion is true',
+    );
+
+    // Also respects document.documentElement.dataset.reducedMotion when view.reducedMotion is omitted.
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const dom = parseHTML('<!doctype html><html data-reduced-motion="true"><body></body></html>');
+    try {
+      Object.defineProperty(globalThis, 'document', {
+        value: dom.document,
+        configurable: true,
+        writable: true,
+      });
+      const domZero = drawAndCaptureBubble(0, 'dark', undefined);
+      const domPeak = drawAndCaptureBubble(peakTime, 'dark', undefined);
+      assert.ok(domZero && domPeak);
+      assert.equal(
+        domPeak.y,
+        domZero.y,
+        'bubble must stay stationary when documentElement.dataset.reducedMotion is true',
+      );
+    } finally {
+      if (prevDocument === undefined) delete (globalThis as Record<string, unknown>).document;
+      else Object.defineProperty(globalThis, 'document', {value: prevDocument, configurable: true, writable: true});
+    }
+  });
+
+  it('hits a needs_input character and invokes onSelectTask(runId, taskId) on click', async () => {
+    const sim = new OfficeSimulation(6, 55);
+    const task = officeTask({
+      key: 'run-focus::T9',
+      runId: 'run-focus',
+      taskId: 'T9',
+      status: 'needs_input',
+      role: 'chief',
+    });
+    sim.syncTasks([task], {resetAnimations: true});
+    const agent = sim.agents.get('run-focus::T9');
+    assert.ok(agent);
+    const vx = getAgentVisualX(agent, sim.map);
+    const vy = getAgentVisualY(agent, sim.map);
+    const directHit = sim.hitTestDetailed(vx, vy - 12);
+    assert.ok(directHit && directHit.kind === 'agent');
+    assert.equal(directHit.agent.runId, 'run-focus');
+    assert.equal(directHit.agent.taskId, 'T9');
+
+    // End-to-end pointer click through createOfficeDrawer triggers onSelectTask(runId, taskId).
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevRAF = (globalThis as Record<string, unknown>).requestAnimationFrame;
+    const prevCAF = (globalThis as Record<string, unknown>).cancelAnimationFrame;
+    const dom = parseHTML('<!doctype html><html><body></body></html>');
+    const doc = dom.document as unknown as Document;
+    const win = dom.window as unknown as Window & typeof globalThis;
+
+    const officeDir = path.dirname(fileURLToPath(import.meta.url));
+    const built = await esbuild.build({
+      stdin: {
+        contents: `
+          export {createOfficeDrawer} from './drawer.ts';
+        `,
+        resolveDir: officeDir,
+        loader: 'ts',
+      },
+      bundle: true,
+      write: false,
+      format: 'esm',
+      loader: {'.png': 'text'},
+      treeShaking: true,
+      logLevel: 'silent',
+    });
+    const modUrl = `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, 'utf8').toString('base64')}`;
+    const drawerMod = (await import(modUrl)) as {
+      createOfficeDrawer: typeof import('./drawer.ts').createOfficeDrawer;
+    };
+
+    try {
+      Object.defineProperty(globalThis, 'document', {value: doc, configurable: true, writable: true});
+      Object.defineProperty(globalThis, 'window', {value: win, configurable: true, writable: true});
+      Object.defineProperty(globalThis, 'requestAnimationFrame', {
+        value: (cb: FrameRequestCallback) => {
+          cb(0);
+          return 0;
+        },
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+        value: () => undefined,
+        configurable: true,
+        writable: true,
+      });
+
+      const selected: Array<{runId: string; taskId: string}> = [];
+      const drawer = drawerMod.createOfficeDrawer({
+        open: true,
+        dock: 'top',
+        height: 220,
+        scope: 'run',
+        showExternal: false,
+        theme: 'dark',
+        fpsMode: 'static',
+        onPrefsChange: () => undefined,
+        onSelectTask: (runId, taskId) => {
+          selected.push({runId, taskId});
+        },
+      });
+      doc.body.appendChild(drawer.element);
+
+      const wrap = drawer.element.querySelector('.office-canvas-wrap') as HTMLElement & {
+        setPointerCapture?: (id: number) => void;
+      };
+      const canvas = drawer.element.querySelector('canvas') as HTMLCanvasElement;
+      assert.ok(wrap && canvas);
+
+      const rect = {
+        left: 0,
+        top: 0,
+        width: 960,
+        height: 200,
+        right: 960,
+        bottom: 200,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect;
+      drawer.element.getBoundingClientRect = () => rect;
+      wrap.getBoundingClientRect = () => rect;
+      canvas.getBoundingClientRect = () => rect;
+      wrap.setPointerCapture = () => undefined;
+
+      // Sync task and re-open to run layoutCanvas with mocked dimensions.
+      drawer.update([task], {resetAnimations: true});
+      drawer.setPrefs({open: false});
+      drawer.setPrefs({open: true});
+
+      // Compute the exact screen coordinate of the chief seat in the laid-out map.
+      const layoutSim = new OfficeSimulation(6, 55);
+      layoutSim.syncTasks([task], {resetAnimations: true});
+      const zoom = Math.max(1, Math.min(3, Math.floor(rect.height / (layoutSim.map.rows * 16))));
+      layoutSim.setTargetCols(targetColsForWidth(rect.width, zoom, layoutSim.map.tileSize));
+      const layoutAgent = layoutSim.agents.get('run-focus::T9')!;
+      const tf = getOfficeTransform(rect.width, rect.height, layoutSim.map, zoom, 0, 0);
+      const clickX = tf.offsetX + getAgentVisualX(layoutAgent, layoutSim.map) * tf.zoom;
+      const clickY = tf.offsetY + (getAgentVisualY(layoutAgent, layoutSim.map) - 12) * tf.zoom;
+
+      const makePointerEvent = (type: string) => {
+        const ev = new win.Event(type, {bubbles: true, cancelable: true}) as unknown as PointerEvent;
+        Object.defineProperties(ev, {
+          button: {value: 0},
+          pointerId: {value: 1},
+          clientX: {value: clickX},
+          clientY: {value: clickY},
+        });
+        return ev;
+      };
+
+      wrap.dispatchEvent(makePointerEvent('pointerdown'));
+      wrap.dispatchEvent(makePointerEvent('pointerup'));
+
+      assert.deepEqual(selected, [{runId: 'run-focus', taskId: 'T9'}]);
+      drawer.setPrefs({open: false});
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    } finally {
       if (prevDocument === undefined) delete (globalThis as Record<string, unknown>).document;
       else Object.defineProperty(globalThis, 'document', {value: prevDocument, configurable: true, writable: true});
       if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;

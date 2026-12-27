@@ -1,6 +1,7 @@
 import {
   parseControlState,
   parsePauseWritesResult,
+  parseReplyTaskResult,
   parseRollbackRunResult,
   parseWorkspaceContext,
   resolveVsCodeTheme,
@@ -16,6 +17,8 @@ import {
   type OverlayHostId,
   type PauseWritesResult,
   type PersistedViewState,
+  type ReplyTaskPayload,
+  type ReplyTaskResult,
   type RollbackRunResult,
 } from './bridge.ts';
 import {t} from './i18n/index.ts';
@@ -179,6 +182,18 @@ export function createVsCodeBridge(): MonitorHostBridge {
       if (repo && repo.trim()) args.repo = repo.trim();
       const raw = await callToolRpc<Record<string, unknown>>('app_rollback_run', args);
       return parseRollbackRunResult(raw);
+    },
+    async replyTask(
+      runId: string,
+      taskId: string,
+      payload: ReplyTaskPayload,
+    ): Promise<ReplyTaskResult> {
+      const raw = await callToolRpc<Record<string, unknown>>('app_reply_task', {
+        run_id: runId,
+        task_id: taskId,
+        ...payload,
+      });
+      return parseReplyTaskResult(raw);
     },
     async getMonitorConfig(): Promise<MonitorConfig> {
       const raw = await callToolRpc<unknown>('app_get_monitor_config', {});

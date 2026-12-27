@@ -7,6 +7,8 @@ import {
   hasWorkspaceContext,
   mergeActiveResourceLocks,
   parseControlState,
+  parseReplyTaskResult,
+  parseTaskQuestion,
   parseWorkspaceContext,
   resolveVsCodeTheme,
   type ActiveResourceLock,
@@ -19,8 +21,10 @@ import {
   type MonitorHostBridge,
   type OverlayDiagnostics,
   type PauseWritesState,
+  type ReplyTaskPayload,
   type ScopeMode,
   type TaskCheckpointLike,
+  type TaskQuestion,
   type WorkspaceContext,
 } from './bridge.ts';
 import {clearCopyStore, copyTextToClipboard, getCopyText, registerCopyText} from './clipboard.ts';
@@ -123,6 +127,9 @@ interface TaskDetail {
   has_diff: boolean;
   checkpoints?: TaskCheckpointLike[];
   rolled_back?: boolean;
+  pending_question?: unknown;
+  ask_history?: unknown[];
+  ask_count?: number;
   timeline: TimelineItem[];
 }
 
@@ -181,6 +188,8 @@ interface RunSummary {
   task_count: number;
   completed_count: number;
   failed_count: number;
+  needs_input_count?: number;
+  needs_input_tasks?: Array<{task_id: string; question?: string; asked_at?: string}>;
   workers: string[];
   project_key?: string;
   project_label?: string;
@@ -198,6 +207,7 @@ interface RunDetail {
   status: string;
   runner_pid: number | null;
   runner_alive: boolean;
+  needs_input_count?: number;
   notifications?: Record<string, unknown> | null;
   runner_log_tail?: string;
   project_key?: string;
@@ -224,6 +234,12 @@ interface ProjectGroup {
   path: string;
   runs: RunSummary[];
   hasActive: boolean;
+  hasNeedsInput: boolean;
+}
+
+interface NeedsInputDraft {
+  optionId: string;
+  answer: string;
 }
 
 interface LogSectionItem {
@@ -247,6 +263,7 @@ const GLOBAL_OTHER_RUN_VISIBLE_STATUSES = new Set([
   'queued',
   'pending',
   'waiting',
+  'needs_input',
   'failed',
   'error',
   'timeout',
@@ -433,6 +450,12 @@ const state = {
   rawModeKeys: new Set<string>(),
   mermaidRawKeys: new Set<string>(),
   collapsedDiffFiles: new Set<string>(),
+  needsInputDrafts: new Map<string, NeedsInputDraft>(),
+  needsInputSubmitting: new Set<string>(),
+  needsInputAbortConfirmKey: '' as string,
+  needsInputErrors: new Map<string, string>(),
+  needsInputHistoryOpen: new Set<string>(),
+  pendingFocusQuestionCard: false,
   activeTargetKey: '' as string,
   lastThemeSig: '' as string,
 };
@@ -447,7 +470,9 @@ const dom = {
   lastSidebarFilterHtml: '',
   lastSidebarHtml: '',
   lastHeaderHtml: '',
+  lastNeedsInputBannerHtml: '',
   lastTaskStripHtml: '',
+  lastNeedsInputCardSig: '',
   lastTaskMetaSig: '',
   lastTabsHtml: '',
   lastTabKind: '',
@@ -465,7 +490,9 @@ const dom = {
   sidebarListEl: null as HTMLElement | null,
   mainPaneEl: null as HTMLElement | null,
   runHeaderSlot: null as HTMLElement | null,
+  needsInputBannerSlot: null as HTMLElement | null,
   taskStripSlot: null as HTMLElement | null,
+  needsInputCardSlot: null as HTMLElement | null,
   taskMetaSlot: null as HTMLElement | null,
   tabsSlot: null as HTMLElement | null,
   tabContentEl: null as HTMLElement | null,
@@ -693,7 +720,9 @@ function invalidateDomCachesForLocaleChange(): void {
   dom.lastSidebarFilterHtml = '';
   dom.lastSidebarHtml = '';
   dom.lastHeaderHtml = '';
+  dom.lastNeedsInputBannerHtml = '';
   dom.lastTaskStripHtml = '';
+  dom.lastNeedsInputCardSig = '';
   dom.lastTaskMetaSig = '';
   dom.lastTabsHtml = '';
   dom.lastEmptyHtml = '';
@@ -1015,7 +1044,22 @@ function isActiveStatus(s: string): boolean {
   return s === 'queued' || s === 'running' || s === 'pending';
 }
 
+function isNeedsInputStatus(s: string): boolean {
+  return s === 'needs_input';
+}
+
+function getRunNeedsInputCount(run: Pick<RunSummary, 'status' | 'needs_input_count' | 'needs_input_tasks'>): number {
+  if (typeof run.needs_input_count === 'number' && Number.isFinite(run.needs_input_count) && run.needs_input_count > 0) {
+    return Math.floor(run.needs_input_count);
+  }
+  if (Array.isArray(run.needs_input_tasks) && run.needs_input_tasks.length > 0) {
+    return run.needs_input_tasks.length;
+  }
+  return isNeedsInputStatus(run.status) ? 1 : 0;
+}
+
 function statusTone(status: string): string {
+  if (isNeedsInputStatus(status)) return 'is-needs-input';
   if (isActiveStatus(status)) return 'is-info';
   if (status === 'completed') return 'is-ok';
   if (status === 'failed' || status === 'verify_failed' || status === 'completed_with_errors') return 'is-bad';
@@ -1024,9 +1068,39 @@ function statusTone(status: string): string {
 
 function statusMark(status: string): string {
   const tone = statusTone(status);
-  const live = isActiveStatus(status) ? ' live' : '';
+  const live = isActiveStatus(status) || isNeedsInputStatus(status) ? ' live' : '';
   const toneCls = tone ? ` ${tone}` : '';
-  return `<span class="status-inline"><span class="status-dot${toneCls}${live}"></span><span class="status-text">${esc(status)}</span></span>`;
+  const label = isNeedsInputStatus(status) ? t('status.needs_input') : status;
+  const inlineCls = isNeedsInputStatus(status) ? 'status-inline is-needs-input' : 'status-inline';
+  return `<span class="${inlineCls}"><span class="status-dot${toneCls}${live}"></span><span class="status-text">${esc(label)}</span></span>`;
+}
+
+function parseTaskAskHistory(raw: unknown): TaskQuestion[] {
+  if (!Array.isArray(raw)) return [];
+  const items: TaskQuestion[] = [];
+  for (const entry of raw) {
+    const parsed = parseTaskQuestion(entry);
+    if (parsed) items.push(parsed);
+  }
+  return items;
+}
+
+function needsInputDraftKey(runId: string, taskId: string, askId: string): string {
+  return `${runId}:${taskId}:${askId}`;
+}
+
+function getNeedsInputDraft(key: string): NeedsInputDraft {
+  return state.needsInputDrafts.get(key) ?? {optionId: '', answer: ''};
+}
+
+function updateNeedsInputDraft(key: string, patch: Partial<NeedsInputDraft>): NeedsInputDraft {
+  const prev = getNeedsInputDraft(key);
+  const next: NeedsInputDraft = {
+    optionId: patch.optionId !== undefined ? patch.optionId : prev.optionId,
+    answer: patch.answer !== undefined ? patch.answer : prev.answer,
+  };
+  state.needsInputDrafts.set(key, next);
+  return next;
 }
 
 function formatClock(item: TimelineItem): string {
@@ -1049,11 +1123,12 @@ function groupRunsByProject(runs: RunSummary[]): ProjectGroup[] {
     const path = r.project_path || '';
     let group = map.get(key);
     if (!group) {
-      group = {key, label, path, runs: [], hasActive: false};
+      group = {key, label, path, runs: [], hasActive: false, hasNeedsInput: false};
       map.set(key, group);
     }
     group.runs.push(r);
     if (isActiveStatus(r.status)) group.hasActive = true;
+    if (getRunNeedsInputCount(r) > 0) group.hasNeedsInput = true;
   }
   return Array.from(map.values());
 }
@@ -2125,9 +2200,14 @@ function renderPickerMenu(): void {
         .map((r) => {
           const selected = r.run_id === state.selectedRunId;
           const repoTag = formatRepoTag(r.repos, g.label);
+          const needsInputCount = getRunNeedsInputCount(r);
+          const needsBadge =
+            needsInputCount > 0
+              ? `<span class="needs-input-count-badge" title="${esc(t('needs_input.banner_summary', {count: needsInputCount}))}">${esc(t('needs_input.badge'))} ${needsInputCount}</span>`
+              : '';
           return `
             <button
-              class="picker-option ${selected ? 'selected' : ''}"
+              class="picker-option ${selected ? 'selected' : ''}${needsInputCount > 0 ? ' is-needs-input' : ''}"
               type="button"
               role="option"
               aria-selected="${selected ? 'true' : 'false'}"
@@ -2138,6 +2218,7 @@ function renderPickerMenu(): void {
                 ${repoTag ? `<span class="picker-option-repo">${esc(repoTag)}</span>` : ''}
               </div>
               <div class="picker-option-right">
+                ${needsBadge}
                 ${statusMark(r.status)}
                 <span class="picker-option-count">${r.completed_count}/${r.task_count}</span>
                 <span class="picker-check">${selected ? svgIcon('check') : ''}</span>
@@ -2146,10 +2227,15 @@ function renderPickerMenu(): void {
         })
         .join('');
 
+      const groupDot = g.hasNeedsInput
+        ? '<span class="status-dot is-needs-input live"></span>'
+        : g.hasActive
+          ? '<span class="status-dot is-info live"></span>'
+          : '';
       return `
         <div class="picker-group">
           <div class="picker-group-header" title="${esc(g.path)}">
-            <span class="picker-group-name">${g.hasActive ? '<span class="status-dot is-info live"></span>' : ''}${esc(g.label)}</span>
+            <span class="picker-group-name">${groupDot}${esc(g.label)}</span>
             <span class="picker-group-count">${g.runs.length}</span>
           </div>
           ${optionsHtml}
@@ -2202,18 +2288,28 @@ function buildSidebarHtml(): string {
         : g.runs
             .map((r) => {
               const repoTag = formatRepoTag(r.repos, g.label);
+              const needsInputCount = getRunNeedsInputCount(r);
+              const needsBadge =
+                needsInputCount > 0
+                  ? `<span class="needs-input-count-badge" title="${esc(t('needs_input.banner_summary', {count: needsInputCount}))}">${esc(t('needs_input.badge'))} ${needsInputCount}</span>`
+                  : '';
               return `
-                <div class="run-item ${r.run_id === state.selectedRunId ? 'active' : ''}" data-run-id="${esc(r.run_id)}">
+                <div class="run-item ${r.run_id === state.selectedRunId ? 'active' : ''}${needsInputCount > 0 ? ' is-needs-input' : ''}" data-run-id="${esc(r.run_id)}">
                   <div class="run-item-title">${esc(r.run_name)}</div>
                   ${repoTag ? `<div class="run-item-repo">${esc(repoTag)}</div>` : ''}
                   <div class="run-item-meta">
-                    ${statusMark(r.status)}
+                    <span class="run-item-status-group">${statusMark(r.status)}${needsBadge}</span>
                     <span>${r.completed_count}/${r.task_count}</span>
                   </div>
                 </div>`;
             })
             .join('');
 
+      const groupDot = g.hasNeedsInput
+        ? '<span class="status-dot is-needs-input live"></span>'
+        : g.hasActive
+          ? '<span class="status-dot is-info live"></span>'
+          : '';
       return `
         <div class="project-group ${collapsed ? 'collapsed' : ''}">
           <button
@@ -2225,7 +2321,7 @@ function buildSidebarHtml(): string {
           >
             <span class="project-group-left">
               <span class="project-chevron">${svgIcon(collapsed ? 'chevron-right' : 'chevron-down')}</span>
-              ${g.hasActive ? '<span class="status-dot is-info live"></span>' : ''}
+              ${groupDot}
               <span class="project-group-name">${esc(g.label)}</span>
             </span>
             <span class="project-group-count">${g.runs.length}</span>
@@ -3098,14 +3194,20 @@ function buildRunHeaderHtml(det: RunDetail, selectedTask: TaskDetail | null): st
   const killBtn = canKill
     ? `<button class="btn btn-danger" type="button" id="btn-kill">${svgIcon('stop')}<span>${esc(killLabel)}</span></button>`
     : '';
+  const needsInputCount = det.tasks.filter((task) => isNeedsInputStatus(task.status)).length;
+  const headerNeedsBadge =
+    needsInputCount > 0
+      ? `<span class="needs-input-count-badge is-header" title="${esc(t('needs_input.banner_summary', {count: needsInputCount}))}">${esc(t('needs_input.badge'))} ${needsInputCount}</span>`
+      : '';
 
   return `
-    <div class="run-header">
+    <div class="run-header${needsInputCount > 0 || isNeedsInputStatus(det.status) ? ' has-needs-input' : ''}">
       <div class="run-header-identity">
         ${originPillHtml}
         ${projLabel ? `<span class="project-pill">${esc(projLabel)}</span>` : ''}
         <span class="run-name">${esc(det.run_name)}</span>
         ${statusMark(det.status)}
+        ${headerNeedsBadge}
       </div>
       <div class="run-header-meta-group">
         ${roleBadgeHtml}
@@ -3118,6 +3220,411 @@ function buildRunHeaderHtml(det: RunDetail, selectedTask: TaskDetail | null): st
         ${acceptBtn}
       </div>
     </div>`;
+}
+
+function buildNeedsInputBannerHtml(det: RunDetail, selectedTask: TaskDetail | null): string {
+  const waitingTasks = det.tasks.filter((task) => isNeedsInputStatus(task.status));
+  if (waitingTasks.length === 0) return '';
+  const buttonsHtml = waitingTasks
+    .map((task) => {
+      const pq = parseTaskQuestion(task.pending_question);
+      const isCurrent = task.task_id === selectedTask?.task_id;
+      const roundTag = pq ? `<span class="needs-input-banner-round">${esc(t('needs_input.round', {round: pq.round}))}</span>` : '';
+      const tip = pq ? `${task.task_id}: ${pq.question}` : task.task_id;
+      return `
+        <button
+          class="needs-input-banner-task-btn${isCurrent ? ' is-current' : ''}"
+          type="button"
+          data-focus-needs-input-task="${esc(task.task_id)}"
+          aria-pressed="${isCurrent ? 'true' : 'false'}"
+          title="${esc(tip)}"
+        >
+          <span class="status-dot is-needs-input live"></span>
+          <span class="needs-input-banner-task-id">${esc(task.task_id)}</span>
+          ${roundTag}
+        </button>`;
+    })
+    .join('');
+
+  return `
+    <div class="needs-input-banner" role="region" aria-label="${esc(t('needs_input.banner_title'))}">
+      <div class="needs-input-banner-main">
+        <span class="needs-input-banner-icon">${svgIcon('alert')}</span>
+        <span class="needs-input-banner-badge">${esc(t('needs_input.badge'))}</span>
+        <span class="needs-input-banner-title">${esc(t('needs_input.banner_title'))}</span>
+        <span class="needs-input-banner-summary">${esc(t('needs_input.banner_summary', {count: waitingTasks.length}))}</span>
+      </div>
+      <div class="needs-input-banner-tasks">${buttonsHtml}</div>
+    </div>`;
+}
+
+function renderAskHistoryHtml(runId: string, taskId: string, history: readonly TaskQuestion[]): string {
+  if (history.length === 0) return '';
+  const historyKey = `${runId}:${taskId}`;
+  const isOpen = state.needsInputHistoryOpen.has(historyKey);
+  const itemsHtml = isOpen
+    ? `<div class="needs-input-history-list">${history
+        .map((item) => {
+          const optLabel =
+            item.selected_option
+              ? item.options.find((o) => o.id === item.selected_option)?.label || item.selected_option
+              : '';
+          const replyParts: string[] = [];
+          if (optLabel) replyParts.push(optLabel);
+          if (item.answer && item.answer.trim()) replyParts.push(item.answer.trim());
+          const replyText = replyParts.join(' · ');
+          return `
+            <div class="needs-input-history-item" data-ask-id="${esc(item.ask_id)}">
+              <div class="needs-input-history-item-head">
+                <span class="needs-input-round-badge">${esc(t('needs_input.round', {round: item.round}))}</span>
+                <span class="needs-input-history-q">${esc(item.question)}</span>
+              </div>
+              ${replyText ? `<div class="needs-input-history-a">${esc(replyText)}</div>` : ''}
+            </div>`;
+        })
+        .join('')}</div>`
+    : '';
+  return `
+    <div class="needs-input-history${isOpen ? ' is-open' : ''}">
+      <button
+        class="needs-input-history-toggle"
+        type="button"
+        data-toggle-needs-input-history="${esc(historyKey)}"
+        aria-expanded="${isOpen ? 'true' : 'false'}"
+      >
+        ${svgIcon(isOpen ? 'chevron-down' : 'chevron-right')}
+        <span>${esc(t('needs_input.history_title'))} (${history.length})</span>
+      </button>
+      ${itemsHtml}
+    </div>`;
+}
+
+function renderNeedsInputCard(det: RunDetail, task: TaskDetail | null): void {
+  if (!dom.needsInputCardSlot) return;
+  if (!task) {
+    if (!dom.needsInputCardSlot.hidden || dom.lastNeedsInputCardSig !== '') {
+      dom.needsInputCardSlot.hidden = true;
+      dom.needsInputCardSlot.innerHTML = '';
+      dom.lastNeedsInputCardSig = '';
+    }
+    return;
+  }
+
+  const pendingQuestion = isNeedsInputStatus(task.status) ? parseTaskQuestion(task.pending_question) : null;
+  const askHistory = parseTaskAskHistory(task.ask_history);
+  if (!pendingQuestion && askHistory.length === 0) {
+    if (!dom.needsInputCardSlot.hidden || dom.lastNeedsInputCardSig !== '') {
+      dom.needsInputCardSlot.hidden = true;
+      dom.needsInputCardSlot.innerHTML = '';
+      dom.lastNeedsInputCardSig = '';
+    }
+    return;
+  }
+
+  const historyKey = `${det.run_id}:${task.task_id}`;
+  const historyOpen = state.needsInputHistoryOpen.has(historyKey);
+
+  if (!pendingQuestion) {
+    const historyOnlySig = hashString(
+      JSON.stringify({
+        l: getUiLocale(),
+        mode: 'history-only',
+        r: det.run_id,
+        t: task.task_id,
+        ho: historyOpen,
+        h: askHistory,
+      }),
+    );
+    if (historyOnlySig !== dom.lastNeedsInputCardSig || dom.needsInputCardSlot.hidden) {
+      dom.needsInputCardSlot.innerHTML = `<div class="needs-input-history-card">${renderAskHistoryHtml(det.run_id, task.task_id, askHistory)}</div>`;
+      dom.needsInputCardSlot.hidden = false;
+      dom.lastNeedsInputCardSig = historyOnlySig;
+    }
+    return;
+  }
+
+  const draftKey = needsInputDraftKey(det.run_id, task.task_id, pendingQuestion.ask_id);
+  const draft = getNeedsInputDraft(draftKey);
+  const isSubmitting = state.needsInputSubmitting.has(draftKey);
+  const abortArmed = state.needsInputAbortConfirmKey === draftKey;
+  const errorMsg = state.needsInputErrors.get(draftKey) || '';
+
+  const sig = hashString(
+    JSON.stringify({
+      l: getUiLocale(),
+      mode: 'pending',
+      r: det.run_id,
+      t: task.task_id,
+      q: pendingQuestion,
+      opt: draft.optionId,
+      sub: isSubmitting,
+      arm: abortArmed,
+      err: errorMsg,
+      ho: historyOpen,
+      h: askHistory,
+    }),
+  );
+
+  if (sig !== dom.lastNeedsInputCardSig || dom.needsInputCardSlot.hidden) {
+    const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    const prevTextarea =
+      activeEl &&
+      activeEl.tagName === 'TEXTAREA' &&
+      activeEl.dataset.needsInputAnswer === draftKey
+        ? (activeEl as HTMLTextAreaElement)
+        : null;
+    const prevSelStart = prevTextarea?.selectionStart ?? null;
+    const prevSelEnd = prevTextarea?.selectionEnd ?? null;
+
+    const optionsHtml =
+      pendingQuestion.options.length > 0
+        ? `<div class="needs-input-options" role="group" aria-label="${esc(t('needs_input.card_title'))}">${pendingQuestion.options
+            .map((opt) => {
+              const selected = draft.optionId === opt.id;
+              const recBadge = opt.recommended
+                ? `<span class="needs-input-rec-badge">${esc(t('needs_input.recommended'))}</span>`
+                : '';
+              return `
+                <button
+                  class="needs-input-option${selected ? ' is-selected' : ''}${opt.recommended ? ' is-recommended' : ''}"
+                  type="button"
+                  data-needs-input-option="${esc(opt.id)}"
+                  data-draft-key="${esc(draftKey)}"
+                  aria-pressed="${selected ? 'true' : 'false'}"
+                  ${isSubmitting ? 'disabled' : ''}
+                >
+                  <span class="needs-input-option-main">
+                    <span class="needs-input-option-id">${esc(opt.id)}</span>
+                    <span class="needs-input-option-label">${esc(opt.label)}</span>
+                  </span>
+                  ${recBadge}
+                </button>`;
+            })
+            .join('')}</div>`
+        : '';
+
+    const freeTextDisabled = pendingQuestion.allow_free_text === false && pendingQuestion.options.length > 0;
+    const inputAreaHtml = freeTextDisabled
+      ? `
+        <div class="needs-input-input-wrap is-disabled">
+          <textarea
+            class="needs-input-textarea"
+            data-needs-input-answer="${esc(draftKey)}"
+            rows="2"
+            placeholder="${esc(t('needs_input.free_text_disabled'))}"
+            disabled
+          ></textarea>
+          <div class="needs-input-free-disabled">${esc(t('needs_input.free_text_disabled'))}</div>
+        </div>`
+      : `
+        <div class="needs-input-input-wrap">
+          <textarea
+            class="needs-input-textarea"
+            data-needs-input-answer="${esc(draftKey)}"
+            rows="2"
+            placeholder="${esc(t('needs_input.placeholder'))}"
+            ${isSubmitting ? 'disabled' : ''}
+          >${esc(draft.answer)}</textarea>
+        </div>`;
+
+    const errorHtml = errorMsg
+      ? `<div class="needs-input-error" role="alert">${svgIcon('alert')}<span>${esc(errorMsg)}</span></div>`
+      : '';
+
+    const abortHtml = abortArmed
+      ? `
+        <span class="needs-input-abort-confirm-group">
+          <button
+            class="btn btn-danger needs-input-abort-confirm-btn"
+            type="button"
+            data-needs-input-abort-confirm="${esc(draftKey)}"
+            ${isSubmitting ? 'disabled' : ''}
+          >${svgIcon('stop')}<span>${esc(isSubmitting ? t('needs_input.sending') : t('needs_input.abort_confirm'))}</span></button>
+          <button
+            class="btn needs-input-abort-cancel-btn"
+            type="button"
+            data-needs-input-abort-cancel
+            ${isSubmitting ? 'disabled' : ''}
+          >${esc(t('common.cancel'))}</button>
+        </span>`
+      : `
+        <button
+          class="btn btn-danger needs-input-abort-btn"
+          type="button"
+          data-needs-input-abort-arm="${esc(draftKey)}"
+          ${isSubmitting ? 'disabled' : ''}
+        >${svgIcon('stop')}<span>${esc(t('needs_input.abort'))}</span></button>`;
+
+    const historyHtml = renderAskHistoryHtml(det.run_id, task.task_id, askHistory);
+
+    dom.needsInputCardSlot.innerHTML = `
+      <section
+        class="needs-input-card"
+        data-needs-input-card="${esc(draftKey)}"
+        data-run-id="${esc(det.run_id)}"
+        data-task-id="${esc(task.task_id)}"
+        data-ask-id="${esc(pendingQuestion.ask_id)}"
+        aria-label="${esc(t('needs_input.card_title'))}"
+      >
+        <div class="needs-input-card-head">
+          <span class="needs-input-card-title-group">
+            <span class="status-dot is-needs-input live"></span>
+            <span class="needs-input-card-badge">${esc(t('needs_input.badge'))}</span>
+            <span class="needs-input-card-title">${esc(t('needs_input.card_title'))}</span>
+          </span>
+          <span class="needs-input-round-badge">${esc(t('needs_input.round', {round: pendingQuestion.round}))}</span>
+        </div>
+        <div class="needs-input-question">${esc(pendingQuestion.question)}</div>
+        ${pendingQuestion.context ? `<div class="needs-input-context">${esc(pendingQuestion.context)}</div>` : ''}
+        ${optionsHtml}
+        ${inputAreaHtml}
+        ${errorHtml}
+        <div class="needs-input-actions">
+          <button
+            class="btn needs-input-send-btn"
+            type="button"
+            data-needs-input-send="${esc(draftKey)}"
+            ${isSubmitting ? 'disabled' : ''}
+          >${svgIcon('check')}<span>${esc(isSubmitting ? t('needs_input.sending') : t('needs_input.send_continue'))}</span></button>
+          <div class="needs-input-actions-secondary">${abortHtml}</div>
+        </div>
+        ${historyHtml}
+      </section>`;
+    dom.needsInputCardSlot.hidden = false;
+    dom.lastNeedsInputCardSig = sig;
+
+    const nextTextarea = dom.needsInputCardSlot.querySelector<HTMLTextAreaElement>(
+      `textarea[data-needs-input-answer="${draftKey}"]`,
+    );
+    if (nextTextarea && !freeTextDisabled) {
+      nextTextarea.value = draft.answer;
+      if (prevTextarea) {
+        nextTextarea.focus?.();
+        if (prevSelStart !== null && prevSelEnd !== null && typeof nextTextarea.setSelectionRange === 'function') {
+          try {
+            nextTextarea.setSelectionRange(prevSelStart, prevSelEnd);
+          } catch {
+            // Ignore selection errors in non-browser DOMs
+          }
+        }
+      }
+    }
+  } else {
+    // Keep textarea value synced with draft when returning from external changes without rebuilding DOM
+    const textarea = dom.needsInputCardSlot.querySelector<HTMLTextAreaElement>(
+      `textarea[data-needs-input-answer="${draftKey}"]`,
+    );
+    if (textarea && !textarea.disabled && document.activeElement !== textarea && textarea.value !== draft.answer) {
+      textarea.value = draft.answer;
+    }
+  }
+
+  if (state.pendingFocusQuestionCard) {
+    state.pendingFocusQuestionCard = false;
+    const cardEl = dom.needsInputCardSlot.querySelector<HTMLElement>('.needs-input-card');
+    if (cardEl && typeof cardEl.scrollIntoView === 'function') {
+      try {
+        cardEl.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+      } catch {
+        // Ignore scrollIntoView errors in lightweight DOMs
+      }
+    }
+    const focusTarget =
+      dom.needsInputCardSlot.querySelector<HTMLElement>('textarea[data-needs-input-answer]:not([disabled])') ||
+      dom.needsInputCardSlot.querySelector<HTMLElement>('.needs-input-option:not([disabled])');
+    focusTarget?.focus?.();
+  }
+}
+
+async function submitTaskReply(
+  runId: string,
+  taskId: string,
+  draftKey: string,
+  payload: ReplyTaskPayload,
+): Promise<void> {
+  if (state.needsInputSubmitting.has(draftKey)) return;
+  state.needsInputSubmitting.add(draftKey);
+  state.needsInputErrors.delete(draftKey);
+  render();
+
+  try {
+    let result;
+    if (typeof bridge.replyTask === 'function') {
+      result = await bridge.replyTask(runId, taskId, payload);
+    } else {
+      const raw = await bridge.callTool<unknown>('app_reply_task', {
+        run_id: runId,
+        task_id: taskId,
+        ...(payload.option_id !== undefined ? {option_id: payload.option_id} : {}),
+        ...(payload.answer !== undefined ? {answer: payload.answer} : {}),
+        ...(payload.abort !== undefined ? {abort: payload.abort} : {}),
+        ...(payload.escalate !== undefined ? {escalate: payload.escalate} : {}),
+      });
+      result = parseReplyTaskResult(raw);
+    }
+
+    if (!result || result.ok === false) {
+      const errText = result?.error || 'unknown error';
+      state.needsInputErrors.set(draftKey, t('needs_input.reply_failed', {error: errText}));
+      return;
+    }
+
+    state.needsInputDrafts.delete(draftKey);
+    state.needsInputErrors.delete(draftKey);
+    if (state.needsInputAbortConfirmKey === draftKey) {
+      state.needsInputAbortConfirmKey = '';
+    }
+    state.statusBannerTone = 'ok';
+    state.statusBanner = t('needs_input.replied_ok');
+    await refreshAll(true, true);
+  } catch (err) {
+    const errText = err instanceof Error ? err.message : String(err);
+    state.needsInputErrors.set(draftKey, t('needs_input.reply_failed', {error: errText}));
+  } finally {
+    state.needsInputSubmitting.delete(draftKey);
+    render();
+  }
+}
+
+async function handleSendNeedsInputReply(draftKey: string): Promise<void> {
+  const det = state.detail;
+  if (!det) return;
+  const selectedTask = det.tasks.find((task) => task.task_id === state.selectedTaskId) ?? det.tasks[0] ?? null;
+  if (!selectedTask || !isNeedsInputStatus(selectedTask.status)) return;
+  const pendingQuestion = parseTaskQuestion(selectedTask.pending_question);
+  if (!pendingQuestion) return;
+  const expectedKey = needsInputDraftKey(det.run_id, selectedTask.task_id, pendingQuestion.ask_id);
+  if (expectedKey !== draftKey) return;
+
+  const draft = getNeedsInputDraft(draftKey);
+  const freeTextDisabled = pendingQuestion.allow_free_text === false && pendingQuestion.options.length > 0;
+  const selectedOptionId = draft.optionId.trim();
+  const trimmedAnswer = freeTextDisabled ? '' : draft.answer.trim();
+
+  if (!selectedOptionId && !trimmedAnswer) {
+    state.needsInputErrors.set(draftKey, t('needs_input.select_or_type'));
+    render();
+    return;
+  }
+
+  const payload: ReplyTaskPayload = {};
+  if (selectedOptionId) payload.option_id = selectedOptionId;
+  if (trimmedAnswer) payload.answer = trimmedAnswer;
+
+  await submitTaskReply(det.run_id, selectedTask.task_id, draftKey, payload);
+}
+
+async function handleAbortNeedsInputTask(draftKey: string): Promise<void> {
+  const det = state.detail;
+  if (!det) return;
+  const selectedTask = det.tasks.find((task) => task.task_id === state.selectedTaskId) ?? det.tasks[0] ?? null;
+  if (!selectedTask || !isNeedsInputStatus(selectedTask.status)) return;
+  const pendingQuestion = parseTaskQuestion(selectedTask.pending_question);
+  if (!pendingQuestion) return;
+  const expectedKey = needsInputDraftKey(det.run_id, selectedTask.task_id, pendingQuestion.ask_id);
+  if (expectedKey !== draftKey) return;
+
+  await submitTaskReply(det.run_id, selectedTask.task_id, draftKey, {abort: true});
 }
 
 function buildTaskStripHtml(det: RunDetail, selectedTask: TaskDetail | null): string {
@@ -3731,7 +4238,9 @@ function mountShell(): void {
         </aside>
         <section class="main-pane" id="main-pane">
           <div class="run-header-slot" id="run-header-slot" hidden></div>
+          <div class="needs-input-banner-slot" id="needs-input-banner-slot" hidden></div>
           <div class="task-strip-slot" id="task-strip-slot" hidden></div>
+          <div class="needs-input-card-slot" id="needs-input-card-slot" hidden></div>
           <div class="task-meta-slot" id="task-meta-slot" hidden></div>
           <div class="tabs-slot" id="tabs-slot" hidden></div>
           <div class="tab-content" id="tab-content"></div>
@@ -3759,7 +4268,9 @@ function mountShell(): void {
   dom.sidebarListEl = document.getElementById('run-sidebar-list');
   dom.mainPaneEl = document.getElementById('main-pane');
   dom.runHeaderSlot = document.getElementById('run-header-slot');
+  dom.needsInputBannerSlot = document.getElementById('needs-input-banner-slot');
   dom.taskStripSlot = document.getElementById('task-strip-slot');
+  dom.needsInputCardSlot = document.getElementById('needs-input-card-slot');
   dom.taskMetaSlot = document.getElementById('task-meta-slot');
   dom.tabsSlot = document.getElementById('tabs-slot');
   dom.tabContentEl = document.getElementById('tab-content');
@@ -4119,6 +4630,63 @@ function mountShell(): void {
       render();
       return;
     }
+    const focusNeedsBtn = targetEl.closest<HTMLElement>('[data-focus-needs-input-task]');
+    if (focusNeedsBtn?.dataset.focusNeedsInputTask) {
+      const targetTaskId = focusNeedsBtn.dataset.focusNeedsInputTask;
+      state.pendingFocusQuestionCard = true;
+      selectTaskInCurrentRun(targetTaskId);
+      return;
+    }
+
+    const optBtn = targetEl.closest<HTMLElement>('[data-needs-input-option]');
+    if (optBtn?.dataset.needsInputOption && optBtn.dataset.draftKey) {
+      const draftKey = optBtn.dataset.draftKey;
+      const optionId = optBtn.dataset.needsInputOption;
+      if (!state.needsInputSubmitting.has(draftKey)) {
+        const current = getNeedsInputDraft(draftKey);
+        updateNeedsInputDraft(draftKey, {
+          optionId: current.optionId === optionId ? '' : optionId,
+        });
+        state.needsInputErrors.delete(draftKey);
+        render();
+      }
+      return;
+    }
+
+    const sendBtn = targetEl.closest<HTMLElement>('[data-needs-input-send]');
+    if (sendBtn?.dataset.needsInputSend) {
+      void handleSendNeedsInputReply(sendBtn.dataset.needsInputSend);
+      return;
+    }
+
+    const abortArmBtn = targetEl.closest<HTMLElement>('[data-needs-input-abort-arm]');
+    if (abortArmBtn?.dataset.needsInputAbortArm) {
+      state.needsInputAbortConfirmKey = abortArmBtn.dataset.needsInputAbortArm;
+      render();
+      return;
+    }
+
+    if (targetEl.closest('[data-needs-input-abort-cancel]')) {
+      state.needsInputAbortConfirmKey = '';
+      render();
+      return;
+    }
+
+    const abortConfirmBtn = targetEl.closest<HTMLElement>('[data-needs-input-abort-confirm]');
+    if (abortConfirmBtn?.dataset.needsInputAbortConfirm) {
+      void handleAbortNeedsInputTask(abortConfirmBtn.dataset.needsInputAbortConfirm);
+      return;
+    }
+
+    const historyToggleBtn = targetEl.closest<HTMLElement>('[data-toggle-needs-input-history]');
+    if (historyToggleBtn?.dataset.toggleNeedsInputHistory) {
+      const key = historyToggleBtn.dataset.toggleNeedsInputHistory;
+      if (state.needsInputHistoryOpen.has(key)) state.needsInputHistoryOpen.delete(key);
+      else state.needsInputHistoryOpen.add(key);
+      render();
+      return;
+    }
+
     const taskEl = targetEl.closest<HTMLElement>('[data-task-id]');
     if (taskEl?.dataset.taskId) {
       selectTaskInCurrentRun(taskEl.dataset.taskId);
@@ -4136,9 +4704,32 @@ function mountShell(): void {
     if (openEl?.dataset.openFile) void openFileInPane(openEl.dataset.openFile);
   });
 
+  dom.mainPaneEl?.addEventListener('input', (e) => {
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl && targetEl.tagName === 'TEXTAREA' && targetEl.dataset.needsInputAnswer) {
+      const textarea = targetEl as HTMLTextAreaElement;
+      const draftKey = textarea.dataset.needsInputAnswer!;
+      updateNeedsInputDraft(draftKey, {answer: textarea.value});
+      if (state.needsInputErrors.has(draftKey)) {
+        state.needsInputErrors.delete(draftKey);
+        render();
+      }
+    }
+  });
+
   dom.mainPaneEl?.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' && e.key !== ' ') return;
     const targetEl = e.target as HTMLElement;
+    if (
+      targetEl.tagName === 'TEXTAREA' &&
+      targetEl.dataset.needsInputAnswer &&
+      e.key === 'Enter' &&
+      (e.metaKey || e.ctrlKey)
+    ) {
+      e.preventDefault();
+      void handleSendNeedsInputReply(targetEl.dataset.needsInputAnswer);
+      return;
+    }
+    if (e.key !== 'Enter' && e.key !== ' ') return;
     if (targetEl.matches('[data-toggle-log]')) {
       e.preventDefault();
       const fullKey = targetEl.dataset.toggleLog;
@@ -4219,7 +4810,17 @@ function render(): void {
 
   if (state.switchingRun && state.selectedRunId && state.detail?.run_id !== state.selectedRunId) {
     if (dom.runHeaderSlot) dom.runHeaderSlot.hidden = true;
+    if (dom.needsInputBannerSlot) {
+      dom.needsInputBannerSlot.hidden = true;
+      dom.needsInputBannerSlot.innerHTML = '';
+    }
+    dom.lastNeedsInputBannerHtml = '';
     if (dom.taskStripSlot) dom.taskStripSlot.hidden = true;
+    if (dom.needsInputCardSlot) {
+      dom.needsInputCardSlot.hidden = true;
+      dom.needsInputCardSlot.innerHTML = '';
+    }
+    dom.lastNeedsInputCardSig = '';
     if (dom.taskMetaSlot) {
       dom.taskMetaSlot.hidden = true;
       dom.taskMetaSlot.innerHTML = '';
@@ -4240,7 +4841,17 @@ function render(): void {
   const det = state.detail;
   if (!det) {
     if (dom.runHeaderSlot) dom.runHeaderSlot.hidden = true;
+    if (dom.needsInputBannerSlot) {
+      dom.needsInputBannerSlot.hidden = true;
+      dom.needsInputBannerSlot.innerHTML = '';
+    }
+    dom.lastNeedsInputBannerHtml = '';
     if (dom.taskStripSlot) dom.taskStripSlot.hidden = true;
+    if (dom.needsInputCardSlot) {
+      dom.needsInputCardSlot.hidden = true;
+      dom.needsInputCardSlot.innerHTML = '';
+    }
+    dom.lastNeedsInputCardSig = '';
     if (dom.taskMetaSlot) {
       dom.taskMetaSlot.hidden = true;
       dom.taskMetaSlot.innerHTML = '';
@@ -4289,6 +4900,15 @@ function render(): void {
     }
   }
 
+  if (dom.needsInputBannerSlot) {
+    const needsBannerHtml = buildNeedsInputBannerHtml(det, selectedTask);
+    if (needsBannerHtml !== dom.lastNeedsInputBannerHtml) {
+      dom.needsInputBannerSlot.innerHTML = needsBannerHtml;
+      dom.needsInputBannerSlot.hidden = needsBannerHtml === '';
+      dom.lastNeedsInputBannerHtml = needsBannerHtml;
+    }
+  }
+
   if (dom.taskStripSlot) {
     dom.taskStripSlot.hidden = false;
     const stripHtml = buildTaskStripHtml(det, selectedTask);
@@ -4301,6 +4921,7 @@ function render(): void {
     }
   }
 
+  renderNeedsInputCard(det, selectedTask);
   renderTaskMeta(det, selectedTask);
 
   if (dom.tabsSlot) {
@@ -4901,6 +5522,12 @@ function resetMonitorRuntimeForRemount(): void {
   state.rawModeKeys.clear();
   state.mermaidRawKeys.clear();
   state.collapsedDiffFiles.clear();
+  state.needsInputDrafts.clear();
+  state.needsInputSubmitting.clear();
+  state.needsInputAbortConfirmKey = '';
+  state.needsInputErrors.clear();
+  state.needsInputHistoryOpen.clear();
+  state.pendingFocusQuestionCard = false;
   state.activeTargetKey = '';
   state.lastThemeSig = '';
 
@@ -4918,7 +5545,9 @@ function resetMonitorRuntimeForRemount(): void {
   dom.sidebarListEl = null;
   dom.mainPaneEl = null;
   dom.runHeaderSlot = null;
+  dom.needsInputBannerSlot = null;
   dom.taskStripSlot = null;
+  dom.needsInputCardSlot = null;
   dom.taskMetaSlot = null;
   dom.tabsSlot = null;
   dom.tabContentEl = null;

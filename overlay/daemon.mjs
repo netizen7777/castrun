@@ -689,8 +689,18 @@ export class OverlayDaemon {
     }
 
     const lock = readJsonFileSafe(this.lockPath);
+    const lockPid =
+      typeof lock.pid === 'number' && Number.isInteger(lock.pid) && lock.pid > 0
+        ? lock.pid
+        : null;
+    if (lockPid !== null && lockPid !== this.pid && this._isPidAlive(lockPid)) {
+      await this.shutdown('superseded', { unmount: false, writeStatus: false });
+      return { action: 'shutdown', reason: 'superseded', ownerPid: lockPid };
+    }
+
     const effectiveStandalone = Boolean(this.standalone || lock.standalone);
     if (effectiveStandalone) {
+      this.standalone = true;
       this._emptyOwnersSince = null;
       return { action: 'keep_alive', standalone: true };
     }
@@ -698,7 +708,11 @@ export class OverlayDaemon {
     const rawOwners = Array.isArray(lock.owners) ? lock.owners : [];
     const liveOwners = pruneDeadOwners(rawOwners, this._isPidAlive);
 
-    if (liveOwners.length !== rawOwners.length && fs.existsSync(this.lockPath)) {
+    if (
+      liveOwners.length !== rawOwners.length &&
+      fs.existsSync(this.lockPath) &&
+      (lockPid === null || lockPid === this.pid)
+    ) {
       atomicWriteJson(this.lockPath, {
         pid: this.pid,
         admin_port: Number(lock.admin_port) || this.adminPort,
@@ -1593,26 +1607,40 @@ export class OverlayDaemon {
 
   /**
    * Gracefully stop timers, unmount all targets, clean up status/lock, and invoke exit callback.
+   *
+   * @param {string} [reason]
+   * @param {{ unmount?: boolean, writeStatus?: boolean }} [options]
    */
-  async shutdown(reason = 'shutdown') {
+  async shutdown(reason = 'shutdown', options = {}) {
     if (this._stopping || this._stopped) return;
     this._stopping = true;
     this._running = false;
+    const shouldUnmount = options.unmount !== false;
+    const shouldWriteStatus = options.writeStatus !== false;
 
     for (const timer of this._timers) {
       clearInterval(timer);
     }
     this._timers = [];
 
-    await this.unmountAll();
-
-    for (const hostId of SUPPORTED_HOST_IDS) {
-      if (this.hostStates[hostId]) {
-        this.hostStates[hostId].mounted = false;
-        this.hostStates[hostId].targets = 0;
+    if (shouldUnmount) {
+      await this.unmountAll();
+    } else {
+      const keys = [...this.sessions.keys()];
+      for (const key of keys) {
+        await this._detachSession(key, false);
       }
     }
-    this.writeStatus();
+
+    if (shouldWriteStatus) {
+      for (const hostId of SUPPORTED_HOST_IDS) {
+        if (this.hostStates[hostId]) {
+          this.hostStates[hostId].mounted = false;
+          this.hostStates[hostId].targets = 0;
+        }
+      }
+      this.writeStatus();
+    }
 
     const lock = readJsonFileSafe(this.lockPath);
     if (lock && lock.pid === this.pid) {

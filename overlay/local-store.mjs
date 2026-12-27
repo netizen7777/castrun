@@ -527,8 +527,86 @@ function normalizeCapsuleConfigForSnapshot(cfg) {
 function runSortRank(status) {
   const st = String(status || '');
   if (st === 'running') return 0;
-  if (ACTIVE_RUN_STATUSES.has(st)) return 1;
-  return 2;
+  if (st === 'needs_input') return 1;
+  if (ACTIVE_RUN_STATUSES.has(st)) return 2;
+  return 3;
+}
+
+function collectRunNeedsInputTasks({ manifest, runDir, tasks, resultsMap, activeTasks, liveById }) {
+  const orderedIds = [];
+  const seenIds = new Set();
+  for (const task of tasks) {
+    if (task && typeof task.id === 'string' && task.id && !seenIds.has(task.id)) {
+      seenIds.add(task.id);
+      orderedIds.push(task.id);
+    }
+  }
+  for (const tid of Object.keys(resultsMap)) {
+    if (tid && !seenIds.has(tid)) {
+      seenIds.add(tid);
+      orderedIds.push(tid);
+    }
+  }
+
+  const activeById = new Map();
+  for (const t of activeTasks) {
+    if (t && typeof t.task_id === 'string' && t.task_id) {
+      activeById.set(t.task_id, t);
+    }
+  }
+
+  const manifestStatus = String(manifest.status || '');
+  const items = [];
+
+  for (const tid of orderedIds) {
+    const res = resultsMap[tid] && typeof resultsMap[tid] === 'object' ? resultsMap[tid] : null;
+    let live = liveById && liveById.has(tid) ? liveById.get(tid) : null;
+    const loadLive = () => {
+      if (live === null) {
+        const statusPath = path.join(runDir, 'tasks', tid, 'status.json');
+        live = readJsonObjectOrNull(statusPath) || {};
+      }
+      return live;
+    };
+
+    let effStatus = '';
+    if (activeById.has(tid)) {
+      effStatus = String(activeById.get(tid).status || '');
+    } else if (res) {
+      effStatus = String(res.status || '');
+    } else if (manifestStatus === 'needs_input') {
+      effStatus = String(loadLive().status || '');
+    }
+
+    if (effStatus !== 'needs_input') {
+      continue;
+    }
+
+    let pqObj = null;
+    if (res && res.pending_question && typeof res.pending_question === 'object') {
+      pqObj = res.pending_question;
+    } else {
+      const liveData = loadLive();
+      if (liveData && liveData.pending_question && typeof liveData.pending_question === 'object') {
+        pqObj = liveData.pending_question;
+      }
+    }
+
+    const rawQuestion = pqObj && typeof pqObj.question === 'string'
+      ? pqObj.question
+      : String((pqObj && pqObj.question) || '');
+    const rawAskedAt = pqObj && typeof pqObj.asked_at === 'string'
+      ? pqObj.asked_at
+      : String((pqObj && pqObj.asked_at) || '');
+
+    items.push({
+      task_id: tid,
+      question: redactLocalSecrets(rawQuestion),
+      asked_at: redactLocalSecrets(rawAskedAt),
+    });
+  }
+
+  return items;
 }
 
 /**
@@ -621,11 +699,12 @@ export function collectLocalCapsuleSnapshot(options = {}) {
 
     const isActiveRun = ACTIVE_RUN_STATUSES.has(status);
     const activeTasks = [];
+    let liveById = null;
     let completedCount = 0;
     let failedCount = 0;
 
     if (isActiveRun) {
-      const liveById = new Map();
+      liveById = new Map();
       for (const task of tasks) {
         if (!task || typeof task.id !== 'string' || !task.id) continue;
         const statusPath = path.join(cand.runDir, 'tasks', task.id, 'status.json');
@@ -722,6 +801,15 @@ export function collectLocalCapsuleSnapshot(options = {}) {
       }
     }
 
+    const runNeedsInputTasks = collectRunNeedsInputTasks({
+      manifest,
+      runDir: cand.runDir,
+      tasks,
+      resultsMap,
+      activeTasks,
+      liveById,
+    });
+
     parsedEntries.push({
       mtimeMs: cand.mtimeMs,
       updatedAt: typeof manifest.updated_at === 'string' ? manifest.updated_at : '',
@@ -736,6 +824,8 @@ export function collectLocalCapsuleSnapshot(options = {}) {
         completed_count: completedCount,
         task_count: tasks.length,
         failed_count: failedCount,
+        needs_input_count: runNeedsInputTasks.length,
+        needs_input_tasks: runNeedsInputTasks,
         active_tasks: activeTasks,
       },
     });
@@ -756,6 +846,21 @@ export function collectLocalCapsuleSnapshot(options = {}) {
 
   const activeEntries = orderedEntries.filter((e) => ACTIVE_RUN_STATUSES.has(e.run.status));
   const activeCount = activeEntries.length;
+
+  const needsInputTasks = [];
+  for (const entry of orderedEntries) {
+    const r = entry.run;
+    for (const item of Array.isArray(r.needs_input_tasks) ? r.needs_input_tasks : []) {
+      needsInputTasks.push({
+        run_id: r.run_id,
+        run_name: r.run_name,
+        task_id: String(item.task_id || ''),
+        question: String(item.question || ''),
+        asked_at: String(item.asked_at || ''),
+      });
+    }
+  }
+  const needsInputCount = needsInputTasks.length;
 
   let runningTasks = 0;
   let queuedTasks = 0;
@@ -813,7 +918,7 @@ export function collectLocalCapsuleSnapshot(options = {}) {
     const rid = entry.run.run_id;
     for (const t of entry.run.active_tasks) {
       let prio = -1;
-      if (t.status === 'running') {
+      if (t.status === 'running' || t.status === 'needs_input') {
         prio = 0;
       } else if (t.status === 'failed' || t.status === 'verify_failed') {
         prio = 1;
@@ -918,6 +1023,8 @@ export function collectLocalCapsuleSnapshot(options = {}) {
     completed_tasks: completedTasks,
     failed_tasks: failedTasks,
     total_tasks: totalTasks,
+    needs_input_count: needsInputCount,
+    needs_input_tasks: needsInputTasks,
     elapsed_seconds: elapsedSeconds,
     has_unread_failure: hasUnreadFailure,
     pause_writes: pauseState,

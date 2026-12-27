@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import esbuild from 'esbuild';
 import {highlightCode, inferLangFromPath, normalizeLang} from './highlight.ts';
 import {clearCopyStore, copyTextToClipboard, getCopyText, registerCopyText} from './clipboard.ts';
-import {formatRollbackBanner, handoffButtonLabel, parseRollbackRunResult, type HostAppCallbacks, type HostCommand, type MonitorConfig, type MonitorConfigPatch, type MonitorHostBridge} from './bridge.ts';
+import {formatRollbackBanner, handoffButtonLabel, parseRollbackRunResult, type HostAppCallbacks, type HostCommand, type MonitorConfig, type MonitorConfigPatch, type MonitorHostBridge, type ReplyTaskPayload, type ReplyTaskResult} from './bridge.ts';
 import {parseVsCodeHostCommand} from './bridge-vscode.ts';
 import {createAdminHttpBridge} from './bridge-mcp.ts';
 import {DEFAULT_MONITOR_CONFIG, deepMergeMonitorConfig, normalizeMonitorConfig} from './monitor-config.ts';
@@ -2131,6 +2131,466 @@ describe('task & run token usage UI', () => {
       (globalThis as Record<string, unknown>).cancelAnimationFrame = savedGlobals.cancelAnimationFrame;
       (globalThis as Record<string, unknown>).MutationObserver = savedGlobals.MutationObserver;
       (globalThis as Record<string, unknown>).ResizeObserver = savedGlobals.ResizeObserver;
+      exports.setUiLocale('zh-CN', null);
+    }
+  });
+});
+
+describe('needs_input monitor banner and interactive card', () => {
+  let cachedAppPromise: Promise<{
+    mountMonitorApp: (hostBridge: MonitorHostBridge) => Promise<void>;
+    initUiI18n: (locale?: 'zh-CN' | 'en') => 'zh-CN' | 'en';
+    setUiLocale: (locale: 'zh-CN' | 'en', doc?: Document | null) => 'zh-CN' | 'en';
+  }> | null = null;
+
+  function loadNeedsInputAppExports() {
+    if (!cachedAppPromise) {
+      const srcDir = path.dirname(fileURLToPath(import.meta.url));
+      cachedAppPromise = esbuild
+        .build({
+          stdin: {
+            contents: `
+              export {mountMonitorApp} from './app.ts';
+              export {initUiI18n, setUiLocale} from './i18n/index.ts';
+            `,
+            resolveDir: srcDir,
+            loader: 'ts',
+          },
+          bundle: true,
+          write: false,
+          format: 'esm',
+          loader: {'.png': 'text'},
+          treeShaking: true,
+          logLevel: 'silent',
+        })
+        .then((built) => {
+          const code = built.outputFiles[0].text;
+          const url = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`;
+          return import(url);
+        });
+    }
+    return cachedAppPromise;
+  }
+
+  function setupLinkedomEnv() {
+    const dom = parseHTML('<!doctype html><html lang="zh-CN"><body><div id="root"></div></body></html>');
+    const win = dom.window as unknown as Record<string, unknown>;
+    win.matchMedia = () => ({
+      matches: true,
+      media: '',
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    win.requestAnimationFrame = () => 0;
+    win.cancelAnimationFrame = () => {};
+    win.setTimeout = setTimeout;
+    win.clearTimeout = clearTimeout;
+    win.innerHeight = 900;
+    win.innerWidth = 1280;
+    win.location = {protocol: 'https:', hostname: 'localhost', search: ''};
+
+    const origCreateElement = dom.document.createElement.bind(dom.document);
+    dom.document.createElement = ((tag: string, ...rest: unknown[]) => {
+      const el = (origCreateElement as (t: string, ...r: unknown[]) => HTMLElement)(tag, ...rest);
+      if (tag.toLowerCase() === 'canvas') {
+        (el as unknown as {getContext?: () => null}).getContext = () => null;
+      }
+      return el;
+    }) as typeof dom.document.createElement;
+
+    const savedGlobals = {
+      window: (globalThis as Record<string, unknown>).window,
+      document: (globalThis as Record<string, unknown>).document,
+      requestAnimationFrame: (globalThis as Record<string, unknown>).requestAnimationFrame,
+      cancelAnimationFrame: (globalThis as Record<string, unknown>).cancelAnimationFrame,
+      MutationObserver: (globalThis as Record<string, unknown>).MutationObserver,
+      ResizeObserver: (globalThis as Record<string, unknown>).ResizeObserver,
+    };
+
+    (globalThis as Record<string, unknown>).window = win;
+    (globalThis as Record<string, unknown>).document = dom.document;
+    (globalThis as Record<string, unknown>).requestAnimationFrame = () => 0;
+    (globalThis as Record<string, unknown>).cancelAnimationFrame = () => {};
+    (globalThis as Record<string, unknown>).MutationObserver = undefined;
+    (globalThis as Record<string, unknown>).ResizeObserver = undefined;
+
+    return {
+      dom,
+      restore() {
+        (globalThis as Record<string, unknown>).window = savedGlobals.window;
+        (globalThis as Record<string, unknown>).document = savedGlobals.document;
+        (globalThis as Record<string, unknown>).requestAnimationFrame = savedGlobals.requestAnimationFrame;
+        (globalThis as Record<string, unknown>).cancelAnimationFrame = savedGlobals.cancelAnimationFrame;
+        (globalThis as Record<string, unknown>).MutationObserver = savedGlobals.MutationObserver;
+        (globalThis as Record<string, unknown>).ResizeObserver = savedGlobals.ResizeObserver;
+      },
+    };
+  }
+
+  it('defines light/dark amber theme variables and interactive question card styles in styles.css and avoids bare Chinese in app.ts', () => {
+    const srcDir = path.dirname(fileURLToPath(import.meta.url));
+    const css = fs.readFileSync(path.resolve(srcDir, 'styles.css'), 'utf8');
+    const appSrc = fs.readFileSync(path.resolve(srcDir, 'app.ts'), 'utf8');
+
+    assert.match(css, /--ad-amber:\s*#b45309/);
+    assert.match(css, /:root\[data-theme="dark"\][\s\S]*?--ad-amber:\s*#fbbf24/);
+    for (const selector of [
+      '.status-inline.is-needs-input',
+      '.needs-input-banner',
+      '.needs-input-card',
+      '.needs-input-option.is-selected',
+      '.needs-input-rec-badge',
+      '.needs-input-textarea',
+      '.needs-input-send-btn',
+    ]) {
+      assert.ok(css.includes(selector), `styles.css should define ${selector}`);
+    }
+    assert.doesNotMatch(appSrc, /[\u4e00-\u9fff]/, 'app.ts must not contain bare Chinese characters');
+  });
+
+  it('renders banner + interactive question card, preserves drafts across re-renders, escapes XSS, and dispatches replyTask for send and abort', async () => {
+    const exports = await loadNeedsInputAppExports();
+    const env = setupLinkedomEnv();
+    const {dom} = env;
+
+    try {
+      exports.initUiI18n('zh-CN');
+      const cfg = normalizeMonitorConfig(
+        deepMergeMonitorConfig(DEFAULT_MONITOR_CONFIG, {
+          appearance: {language: 'zh-CN'},
+          view: {auto_refresh: false, default_tab: 'timeline'},
+          office: {open: false, show_external: false, fps_mode: 'static'},
+        }),
+      );
+
+      let hostCallbacks: HostAppCallbacks = {};
+      const replyCalls: Array<{runId: string; taskId: string; payload: ReplyTaskPayload}> = [];
+      let nextReplyBehavior: 'ok' | 'fail' = 'ok';
+      let detailFetchCount = 0;
+
+      const makeDetail = (t2Status: 'needs_input' | 'running' | 'failed') => ({
+        run_id: 'run-ask-1',
+        run_name: 'Interactive Ask Run',
+        status: t2Status === 'needs_input' ? 'needs_input' : t2Status,
+        runner_pid: null,
+        runner_alive: false,
+        needs_input_count: t2Status === 'needs_input' ? 2 : 1,
+        project_key: 'demo-proj',
+        project_label: 'Demo Project',
+        project_path: '/tmp/demo-proj',
+        tasks: [
+          {
+            task_id: 't-normal',
+            status: 'completed',
+            worker: 'claude',
+            model: 'sonnet',
+            track: 'code',
+            isolation: 'worktree',
+            elapsed_seconds: 10,
+            session_id: null,
+            fallback_from: null,
+            changed_files: {},
+            out_of_bounds_files: {},
+            read_repo_violations: {},
+            verify_cmd: null,
+            verify_exit_code: null,
+            verify_output: '',
+            attempts: [],
+            usage: {},
+            error: null,
+            response_summary: 'done',
+            repo_roots: {repo: '/tmp/demo-proj'},
+            has_diff: false,
+            timeline: [],
+          },
+          {
+            task_id: 't-ask-1',
+            status: t2Status,
+            worker: 'codex',
+            model: 'gpt-5',
+            track: 'code',
+            isolation: 'worktree',
+            elapsed_seconds: 22,
+            session_id: 'sess-ask-1',
+            fallback_from: null,
+            changed_files: {},
+            out_of_bounds_files: {},
+            read_repo_violations: {},
+            verify_cmd: null,
+            verify_exit_code: null,
+            verify_output: '',
+            attempts: [],
+            usage: {},
+            error: null,
+            response_summary: '',
+            repo_roots: {repo: '/tmp/demo-proj'},
+            has_diff: false,
+            pending_question:
+              t2Status === 'needs_input'
+                ? {
+                    ask_id: 'ask-001',
+                    round: 2,
+                    question: 'Should we enable <script>alert(1)</script> cache?',
+                    context: 'Context with <img src=x onerror=alert(2)> detail',
+                    options: [
+                      {id: 'A', label: 'Use Redis <b>cluster</b>', recommended: true},
+                      {id: 'B', label: 'In-memory LRU'},
+                    ],
+                    allow_free_text: true,
+                    asked_at: '2026-12-27T12:00:00Z',
+                  }
+                : null,
+            ask_history: [
+              {
+                ask_id: 'ask-000',
+                round: 1,
+                question: 'Initial schema choice?',
+                options: [{id: 'A', label: 'Postgres'}],
+                allow_free_text: true,
+                selected_option: 'A',
+                answer: 'Keep indexes tight',
+              },
+            ],
+            timeline: [],
+          },
+          {
+            task_id: 't-ask-strict',
+            status: 'needs_input',
+            worker: 'claude',
+            model: 'sonnet',
+            track: 'code',
+            isolation: 'worktree',
+            elapsed_seconds: 5,
+            session_id: 'sess-ask-2',
+            fallback_from: null,
+            changed_files: {},
+            out_of_bounds_files: {},
+            read_repo_violations: {},
+            verify_cmd: null,
+            verify_exit_code: null,
+            verify_output: '',
+            attempts: [],
+            usage: {},
+            error: null,
+            response_summary: '',
+            repo_roots: {repo: '/tmp/demo-proj'},
+            has_diff: false,
+            pending_question: {
+              ask_id: 'ask-002',
+              round: 1,
+              question: 'Pick deployment target',
+              options: [
+                {id: 'staging', label: 'Staging', recommended: true},
+                {id: 'prod', label: 'Production'},
+              ],
+              allow_free_text: false,
+            },
+            ask_history: [],
+            timeline: [],
+          },
+        ],
+      });
+
+      let currentT2Status: 'needs_input' | 'running' | 'failed' = 'needs_input';
+
+      const mockBridge: MonitorHostBridge = {
+        hostKind: 'antigravity',
+        getHandoffMode: () => 'copy',
+        async connect(cbs) {
+          hostCallbacks = cbs;
+        },
+        async getMonitorConfig() {
+          return cfg;
+        },
+        async callTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === 'app_list_runs') {
+            return {
+              runs: [
+                {
+                  run_id: 'run-ask-1',
+                  run_name: 'Interactive Ask Run',
+                  status: currentT2Status === 'needs_input' ? 'needs_input' : currentT2Status,
+                  created_at: '2026-12-27T12:00:00Z',
+                  updated_at: '2026-12-27T12:05:00Z',
+                  runner_alive: false,
+                  task_count: 3,
+                  completed_count: 1,
+                  failed_count: 0,
+                  needs_input_count: currentT2Status === 'needs_input' ? 2 : 1,
+                  workers: ['claude', 'codex'],
+                  project_key: 'demo-proj',
+                  project_label: 'Demo Project',
+                  project_path: '/tmp/demo-proj',
+                },
+              ],
+            } as T;
+          }
+          if (name === 'app_get_run_detail' && args.run_id === 'run-ask-1') {
+            detailFetchCount += 1;
+            return makeDetail(currentT2Status) as T;
+          }
+          return {} as T;
+        },
+        async replyTask(runId: string, taskId: string, payload: ReplyTaskPayload): Promise<ReplyTaskResult> {
+          replyCalls.push({runId, taskId, payload});
+          if (nextReplyBehavior === 'fail') {
+            return {
+              ok: false,
+              run_id: runId,
+              task_id: taskId,
+              action: 'reply',
+              status: 'needs_input',
+              error: 'Writes are currently paused',
+            };
+          }
+          if (taskId === 't-ask-1') {
+            currentT2Status = payload.abort ? 'failed' : 'running';
+          }
+          return {
+            ok: true,
+            run_id: runId,
+            task_id: taskId,
+            action: payload.abort ? 'abort' : 'reply',
+            status: payload.abort ? 'failed' : 'running',
+          };
+        },
+        async openFile() {
+          return {ok: true};
+        },
+        async performHandoff() {
+          return {ok: true};
+        },
+      };
+
+      await exports.mountMonitorApp(mockBridge);
+
+      // 1. Sidebar & run header needs_input badge + pinned banner
+      const sidebarItem = dom.document.querySelector('.run-item[data-run-id="run-ask-1"]');
+      assert.ok(sidebarItem?.classList.contains('is-needs-input'));
+      assert.match(sidebarItem?.textContent || '', /待决策/);
+
+      const banner = dom.document.querySelector('.needs-input-banner');
+      assert.ok(banner, 'pinned needs-input banner should render in run header');
+      assert.match(banner.textContent || '', /2 个任务等待你的决策/);
+      const bannerTaskBtns = banner.querySelectorAll<HTMLButtonElement>('[data-focus-needs-input-task]');
+      assert.equal(bannerTaskBtns.length, 2);
+
+      // Initially t-normal is selected so no pending question card yet; clicking banner button focuses t-ask-1
+      assert.equal(dom.document.querySelector('.needs-input-card'), null);
+      bannerTaskBtns[0].click();
+
+      const card = dom.document.querySelector('.needs-input-card');
+      assert.ok(card, 'needs-input interactive card should render for t-ask-1');
+      assert.match(card.textContent || '', /第 2 轮/);
+
+      // 2. XSS escaping check in question, context, and option label
+      assert.equal(card.querySelector('script'), null, 'script tag in question must be escaped');
+      assert.equal(card.querySelector('img'), null, 'img tag in context must be escaped');
+      assert.equal(card.querySelector('b'), null, 'html tag in option label must be escaped');
+      assert.match(card.innerHTML, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+      assert.match(card.innerHTML, /&lt;img src=x onerror=alert\(2\)&gt;/);
+
+      // Recommended badge present on option A only
+      const optA = card.querySelector<HTMLButtonElement>('[data-needs-input-option="A"]');
+      const optB = card.querySelector<HTMLButtonElement>('[data-needs-input-option="B"]');
+      assert.ok(optA && optB);
+      assert.ok(optA.querySelector('.needs-input-rec-badge'));
+      assert.equal(optB.querySelector('.needs-input-rec-badge'), null);
+
+      // 3. Select option A, type free text, verify draft survives re-render (host configUpdated + task switch round-trip)
+      optA.click();
+      const optAAfterSelect = dom.document.querySelector<HTMLButtonElement>('[data-needs-input-option="A"]');
+      assert.equal(optAAfterSelect?.classList.contains('is-selected'), true);
+      assert.equal(optAAfterSelect?.getAttribute('aria-pressed'), 'true');
+
+      const textarea = dom.document.querySelector<HTMLTextAreaElement>('textarea[data-needs-input-answer]');
+      assert.ok(textarea);
+      textarea.value = 'Use Redis with 10m TTL';
+      textarea.dispatchEvent(new dom.window.Event('input', {bubbles: true}));
+
+      // Trigger re-render via host configUpdated (e.g. polling/locale/config sync)
+      hostCallbacks.onHostCommand?.({type: 'configUpdated', config: cfg});
+      assert.equal(
+        dom.document.querySelector<HTMLTextAreaElement>('textarea[data-needs-input-answer]')?.value,
+        'Use Redis with 10m TTL',
+      );
+      assert.equal(
+        dom.document.querySelector<HTMLButtonElement>('[data-needs-input-option="A"]')?.classList.contains('is-selected'),
+        true,
+      );
+
+      // Switch to t-ask-strict and verify allow_free_text === false disables textarea and blocks empty submit
+      const strictBannerBtn = dom.document.querySelector<HTMLButtonElement>(
+        '[data-focus-needs-input-task="t-ask-strict"]',
+      );
+      strictBannerBtn?.click();
+      const strictTextarea = dom.document.querySelector<HTMLTextAreaElement>('textarea[data-needs-input-answer]');
+      assert.equal(strictTextarea?.disabled, true);
+      assert.match(dom.document.querySelector('.needs-input-free-disabled')?.textContent || '', /仅允许选择上方选项/);
+      dom.document.querySelector<HTMLButtonElement>('[data-needs-input-send]')?.click();
+      assert.equal(replyCalls.length, 0, 'empty submit on strict options must not call replyTask');
+      assert.match(dom.document.querySelector('.needs-input-error')?.textContent || '', /请选择一个选项/);
+
+      // Switch back to t-ask-1 and confirm draft + selection are still preserved
+      dom.document.querySelector<HTMLButtonElement>('[data-focus-needs-input-task="t-ask-1"]')?.click();
+      assert.equal(
+        dom.document.querySelector<HTMLTextAreaElement>('textarea[data-needs-input-answer]')?.value,
+        'Use Redis with 10m TTL',
+      );
+      assert.equal(
+        dom.document.querySelector<HTMLButtonElement>('[data-needs-input-option="A"]')?.classList.contains('is-selected'),
+        true,
+      );
+
+      // 4. Failure preserves user draft & selection and renders error
+      nextReplyBehavior = 'fail';
+      dom.document.querySelector<HTMLButtonElement>('[data-needs-input-send]')?.click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(replyCalls.length, 1);
+      assert.deepEqual(replyCalls[0], {
+        runId: 'run-ask-1',
+        taskId: 't-ask-1',
+        payload: {option_id: 'A', answer: 'Use Redis with 10m TTL'},
+      });
+      assert.match(dom.document.querySelector('.needs-input-error')?.textContent || '', /Writes are currently paused/);
+      assert.equal(
+        dom.document.querySelector<HTMLTextAreaElement>('textarea[data-needs-input-answer]')?.value,
+        'Use Redis with 10m TTL',
+      );
+
+      // 5. Success dispatches replyTask with option_id + answer and refreshes run detail
+      nextReplyBehavior = 'ok';
+      const fetchesBeforeSend = detailFetchCount;
+      dom.document.querySelector<HTMLButtonElement>('[data-needs-input-send]')?.click();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(replyCalls.length, 2);
+      assert.deepEqual(replyCalls[1], {
+        runId: 'run-ask-1',
+        taskId: 't-ask-1',
+        payload: {option_id: 'A', answer: 'Use Redis with 10m TTL'},
+      });
+      assert.ok(detailFetchCount > fetchesBeforeSend, 'successful reply should refresh run detail');
+      assert.equal(dom.document.querySelector('.needs-input-card'), null, 'resolved task should hide pending question card');
+      assert.match(dom.document.querySelector('.status-banner')?.textContent || '', /已回复/);
+
+      // 6. Abort flow on t-ask-strict: arm -> confirm -> calls replyTask with {abort: true}
+      dom.document.querySelector<HTMLButtonElement>('[data-focus-needs-input-task="t-ask-strict"]')?.click();
+      const abortArm = dom.document.querySelector<HTMLButtonElement>('[data-needs-input-abort-arm]');
+      assert.ok(abortArm);
+      abortArm.click();
+      assert.equal(replyCalls.length, 2, 'first click on abort must only arm confirmation');
+      const abortConfirm = dom.document.querySelector<HTMLButtonElement>('[data-needs-input-abort-confirm]');
+      assert.ok(abortConfirm);
+      abortConfirm.click();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(replyCalls.length, 3);
+      assert.deepEqual(replyCalls[2], {
+        runId: 'run-ask-1',
+        taskId: 't-ask-strict',
+        payload: {abort: true},
+      });
+    } finally {
+      env.restore();
       exports.setUiLocale('zh-CN', null);
     }
   });

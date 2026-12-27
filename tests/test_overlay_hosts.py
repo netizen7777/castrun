@@ -19,7 +19,9 @@ from castrun.i18n import use_lang
 from castrun.monitor_config import SUPPORTED_OVERLAY_HOSTS, load_monitor_config, save_monitor_config
 from castrun.overlay_hosts import (
     HostPlatformPaths,
+    OverlayOwnerLeaseKeeper,
     authorize_overlay_host,
+    ensure_overlay_owner_lease,
     get_host_candidates,
     get_overlay_diagnostics,
     get_overlay_lock_path,
@@ -666,6 +668,178 @@ class TestAuthorizeAndLeaseManagement(unittest.TestCase):
                 ):
                     sig_zh = stop_overlay_daemon(home_override=home)
                 self.assertEqual(sig_zh["message"], "已向 pid=65432 发送停止信号。")
+
+    def test_stop_preserves_live_owners_and_start_promotes_standalone_when_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve() / ".castrun"
+            lock_path = get_overlay_lock_path(home)
+            status_path = get_overlay_status_path(home)
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path.write_text(
+                json.dumps(
+                    {
+                        "pid": 55555,
+                        "admin_port": 28891,
+                        "standalone": False,
+                        "owners": [
+                            {"kind": "mcp", "pid": 11111},
+                            {"kind": "ide_bridge", "pid": 99999},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            status_path.write_text(json.dumps({"pid": 55555, "mounted_hosts": ["cursor"]}), encoding="utf-8")
+
+            alive_pids = {55555, 11111}
+            spawn_calls: list[tuple[int, bool]] = []
+
+            def _fake_terminate(pid: int, *, force: bool = False) -> bool:
+                alive_pids.discard(pid)
+                return True
+
+            def _fake_spawn(_home: Path, port: int, *, standalone: bool = False) -> tuple[int | None, str | None]:
+                spawn_calls.append((port, standalone))
+                new_pid = 60000 + len(spawn_calls)
+                alive_pids.add(new_pid)
+                return new_pid, None
+
+            with (
+                patch("castrun.overlay_hosts.platform_utils.pid_alive", side_effect=lambda p: p in alive_pids),
+                patch("castrun.overlay_hosts.platform_utils.terminate_pid_tree", side_effect=_fake_terminate),
+                patch("castrun.overlay_hosts._spawn_overlay_daemon", side_effect=_fake_spawn),
+            ):
+                stopped = stop_overlay_daemon(home_override=home)
+                self.assertTrue(stopped["stopped"])
+                self.assertFalse(status_path.exists())
+                # Live owner 11111 is preserved while dead 99999 is pruned and daemon pid is cleared
+                self.assertTrue(lock_path.exists())
+                preserved = json.loads(lock_path.read_text(encoding="utf-8"))
+                self.assertIsNone(preserved["pid"])
+                self.assertFalse(preserved["standalone"])
+                self.assertEqual([(o["kind"], o["pid"]) for o in preserved["owners"]], [("mcp", 11111)])
+
+                # Starting with live owners keeps standalone=False
+                started_with_owner = start_overlay_daemon(home_override=home, standalone=False)
+                self.assertTrue(started_with_owner["started"])
+                self.assertFalse(started_with_owner["standalone"])
+                self.assertEqual(spawn_calls[-1], (28891, False))
+
+                # Once all owners exit and daemon stops, lock is removed
+                alive_pids.discard(11111)
+                stop_overlay_daemon(home_override=home)
+                self.assertFalse(lock_path.exists())
+
+                # Manual start without live owners auto-promotes to standalone=True to prevent 10s lease self-exit
+                started_empty = start_overlay_daemon(home_override=home, standalone=False)
+                self.assertTrue(started_empty["started"])
+                self.assertTrue(started_empty["standalone"])
+                self.assertEqual(spawn_calls[-1], (28891, True))
+                lock_after = json.loads(lock_path.read_text(encoding="utf-8"))
+                self.assertTrue(lock_after["standalone"])
+
+    def test_ensure_overlay_owner_lease_and_background_keeper_self_heal(self) -> None:
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve() / ".castrun"
+            lock_path = get_overlay_lock_path(home)
+            alive_pids = {44444}
+            spawn_count = 0
+
+            def _fake_spawn(_home: Path, _port: int, *, standalone: bool = False) -> tuple[int | None, str | None]:
+                nonlocal spawn_count
+                spawn_count += 1
+                pid = 77000 + spawn_count
+                alive_pids.add(pid)
+                return pid, None
+
+            with (
+                patch.dict(os.environ, {"CASTRUN_DISABLE_OVERLAY_AUTOSTART": "0"}, clear=False),
+                patch("castrun.overlay_hosts.platform_utils.pid_alive", side_effect=lambda p: p in alive_pids),
+                patch("castrun.overlay_hosts._spawn_overlay_daemon", side_effect=_fake_spawn),
+            ):
+                # 1. Initial register spawns daemon 77001
+                reg = register_overlay_owner("mcp", 44444, home_override=home, spawn_if_needed=True)
+                self.assertEqual(reg["daemon_pid"], 77001)
+                self.assertEqual(spawn_count, 1)
+
+                # 2. Healthy fast path does not call register_fn or write disk
+                called = False
+
+                def _fail_register(*_args: object, **_kwargs: object) -> dict[str, object]:
+                    nonlocal called
+                    called = True
+                    return {}
+
+                fast = ensure_overlay_owner_lease(
+                    "mcp",
+                    44444,
+                    home_override=home,
+                    spawn_if_needed=True,
+                    register_fn=_fail_register,
+                )
+                self.assertFalse(fast["repaired"])
+                self.assertFalse(called)
+                self.assertEqual(fast["daemon_pid"], 77001)
+
+                # 3. Missing lock or dead daemon triggers repair and respawn
+                alive_pids.discard(77001)
+                healed = ensure_overlay_owner_lease(
+                    "mcp",
+                    44444,
+                    home_override=home,
+                    spawn_if_needed=True,
+                )
+                self.assertTrue(healed["repaired"])
+                self.assertEqual(healed["daemon_pid"], 77002)
+                self.assertEqual(spawn_count, 2)
+
+                # 4. Disabled capsule + self present -> fast path does not spawn
+                alive_pids.discard(77002)
+                save_monitor_config({"capsule": {"enabled": False}}, home_override=home)
+                no_spawn = ensure_overlay_owner_lease(
+                    "mcp",
+                    44444,
+                    home_override=home,
+                    spawn_if_needed=True,
+                )
+                self.assertFalse(no_spawn["repaired"])
+                self.assertEqual(spawn_count, 2)
+
+                # 5. Background OverlayOwnerLeaseKeeper self-heals after lock file is deleted
+                save_monitor_config({"capsule": {"enabled": True}}, home_override=home)
+                keeper = OverlayOwnerLeaseKeeper(
+                    "ide_bridge",
+                    44444,
+                    home_override=home,
+                    spawn_if_needed=True,
+                    interval_seconds=0.05,
+                )
+                try:
+                    self.assertTrue(keeper.start())
+                    first_daemon_pid = json.loads(lock_path.read_text(encoding="utf-8"))["pid"]
+                    self.assertEqual(first_daemon_pid, 77003)
+
+                    # Simulate daemon exit & lock removal
+                    alive_pids.discard(77003)
+                    lock_path.unlink()
+
+                    deadline = _time.monotonic() + 2.0
+                    rehealed_pid = None
+                    while _time.monotonic() < deadline:
+                        if lock_path.is_file():
+                            data = json.loads(lock_path.read_text(encoding="utf-8"))
+                            if data.get("pid") == 77004:
+                                rehealed_pid = data["pid"]
+                                break
+                        _time.sleep(0.03)
+                    self.assertEqual(rehealed_pid, 77004)
+                finally:
+                    keeper.stop()
+
+                after_stop = json.loads(lock_path.read_text(encoding="utf-8"))
+                self.assertNotIn(("ide_bridge", 44444), [(o["kind"], o["pid"]) for o in after_stop["owners"]])
 
 
 class TestOverlayCli(unittest.TestCase):

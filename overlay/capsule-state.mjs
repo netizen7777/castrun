@@ -21,18 +21,23 @@ export const CAPSULE_MESSAGES = Object.freeze({
   'zh-CN': Object.freeze({
     status_coding: '敲代码',
     status_queued: '排队',
+    status_needs_input: '待回复',
     status_failed: '失败',
     status_idle: '摸鱼',
     active_count: '{count} 运行中',
     paused_short: '⏸ 暂停',
     paused_chip: '⏸ 已暂停',
     paused_label: '⏸ 写入已暂停',
+    needs_input_short: '❓ {count} 待回复',
     failed_short: '⚠ {count} 失败',
     idle: '空闲',
     tooltip_paused: 'CastRun · 写入已暂停',
+    tooltip_needs_input: 'CastRun · {count} 待回复',
     tooltip_failed: 'CastRun · {count} 失败',
     tooltip_idle: 'CastRun · 空闲',
     tooltip_label: 'CastRun · {label}',
+    needs_input_section: '需要你拍板',
+    reply_in_panel: '去回复 ↗',
     aria_capsule: 'CastRun 监控',
     aria_popover: 'CastRun 监控浮层',
     origin_title: '来源: {origin}',
@@ -60,18 +65,23 @@ export const CAPSULE_MESSAGES = Object.freeze({
   en: Object.freeze({
     status_coding: 'Coding',
     status_queued: 'Queued',
+    status_needs_input: 'Needs you',
     status_failed: 'Failed',
     status_idle: 'Idle',
     active_count: '{count} running',
     paused_short: '⏸ Paused',
     paused_chip: '⏸ Paused',
     paused_label: '⏸ Writes paused',
+    needs_input_short: '❓ {count} needs you',
     failed_short: '⚠ {count} failed',
     idle: 'Idle',
     tooltip_paused: 'CastRun · Writes paused',
+    tooltip_needs_input: 'CastRun · {count} needs you',
     tooltip_failed: 'CastRun · {count} failed',
     tooltip_idle: 'CastRun · Idle',
     tooltip_label: 'CastRun · {label}',
+    needs_input_section: 'Needs you',
+    reply_in_panel: 'Reply ↗',
     aria_capsule: 'CastRun Monitor',
     aria_popover: 'CastRun Monitor Popover',
     origin_title: 'Origin: {origin}',
@@ -242,6 +252,9 @@ export function resolveWorkerColor(worker) {
 export function mapTaskStatusBubble(status, locale = 'zh-CN') {
   const resolvedLocale = normalizeOverlayLocale(locale) === 'en' ? 'en' : 'zh-CN';
   const st = String(status || '').trim().toLowerCase();
+  if (st === 'needs_input') {
+    return { statusKey: 'needs_input', statusBubble: tCapsule(resolvedLocale, 'status_needs_input') };
+  }
   if (st === 'running') {
     return { statusKey: 'running', statusBubble: tCapsule(resolvedLocale, 'status_coding') };
   }
@@ -257,7 +270,12 @@ export function mapTaskStatusBubble(status, locale = 'zh-CN') {
 export function computeCapsuleViewModel(snapshot, config, options = {}) {
   const snap = snapshot && typeof snapshot === 'object' ? snapshot : {};
   const rawCfg = config && typeof config === 'object' ? config : null;
-  const opts = options && typeof options === 'object' ? options : {};
+  const opts =
+    typeof options === 'string'
+      ? { hostLang: options }
+      : options && typeof options === 'object'
+        ? options
+        : {};
   const capsuleRaw =
     rawCfg && rawCfg.capsule && typeof rawCfg.capsule === 'object'
       ? rawCfg.capsule
@@ -281,12 +299,17 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
   const locale = resolveOverlayLocale(language, opts.hostLang);
 
   const enabled = capsuleRaw.enabled !== false;
+  const rawIdleMode =
+    typeof capsuleRaw.idle_mode === 'string' ? capsuleRaw.idle_mode.trim().toLowerCase() : '';
   const idleMode =
-    capsuleRaw.idle_mode === 'icon' ||
-    capsuleRaw.idle_mode === 'label' ||
-    capsuleRaw.idle_mode === 'hidden'
-      ? capsuleRaw.idle_mode
-      : 'icon';
+    rawIdleMode === 'icon' ||
+    rawIdleMode === 'label' ||
+    rawIdleMode === 'hidden' ||
+    rawIdleMode === 'alert'
+      ? rawIdleMode
+      : rawIdleMode === 'hide'
+        ? 'hidden'
+        : 'icon';
   const position =
     capsuleRaw.position === 'auto' ||
     capsuleRaw.position === 'before_usage' ||
@@ -403,6 +426,125 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
           ? 1
           : 0;
 
+  function summarizeQuestionLine(raw, maxLen = 80) {
+    if (typeof raw !== 'string') return '';
+    const firstLine =
+      raw
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean) || '';
+    if (!firstLine) return '';
+    if (firstLine.length <= maxLen) return firstLine;
+    return `${firstLine.slice(0, maxLen - 1).trimEnd()}…`;
+  }
+
+  const hasExplicitNeedsInputTasks = Array.isArray(snap.needs_input_tasks);
+  const collectedNeedsInputTasks = [];
+  const seenNeedsInputKeys = new Set();
+  const pushNeedsInputTask = (entry) => {
+    if (!entry || typeof entry !== 'object') return;
+    const runId = String(entry.run_id || '').trim();
+    const runName = String(entry.run_name || runId || tCapsule(locale, 'unnamed_run')).trim();
+    const taskId = String(entry.task_id || '').trim();
+    const key = `${runId}:${taskId}`;
+    if (seenNeedsInputKeys.has(key)) return;
+    seenNeedsInputKeys.add(key);
+    collectedNeedsInputTasks.push({
+      run_id: runId,
+      run_name: runName,
+      task_id: taskId,
+      question: summarizeQuestionLine(entry.question || ''),
+      asked_at: typeof entry.asked_at === 'string' ? entry.asked_at : '',
+    });
+  };
+
+  if (hasExplicitNeedsInputTasks) {
+    for (const item of snap.needs_input_tasks) {
+      pushNeedsInputTask(item);
+    }
+  }
+
+  let fallbackRunNeedsInputCount = 0;
+  if (!hasExplicitNeedsInputTasks || collectedNeedsInputTasks.length === 0) {
+    for (const r of rawRuns) {
+      if (!r || typeof r !== 'object') continue;
+      const rId = String(r.run_id || '');
+      const rName = String(r.run_name || rId || tCapsule(locale, 'unnamed_run'));
+      let matchedInRun = 0;
+      if (Array.isArray(r.needs_input_tasks) && r.needs_input_tasks.length > 0) {
+        for (const item of r.needs_input_tasks) {
+          if (!item || typeof item !== 'object') continue;
+          pushNeedsInputTask({
+            run_id: item.run_id || rId,
+            run_name: item.run_name || rName,
+            task_id: item.task_id,
+            question: item.question,
+            asked_at: item.asked_at,
+          });
+          matchedInRun += 1;
+        }
+      }
+      if (matchedInRun === 0 && Array.isArray(r.active_tasks)) {
+        for (const t of r.active_tasks) {
+          if (!t || typeof t !== 'object') continue;
+          if (String(t.status || '').trim().toLowerCase() !== 'needs_input') continue;
+          const pq =
+            t.pending_question && typeof t.pending_question === 'object'
+              ? t.pending_question
+              : null;
+          pushNeedsInputTask({
+            run_id: rId,
+            run_name: rName,
+            task_id: t.task_id,
+            question: (pq && pq.question) || t.question || t.latest_title || '',
+            asked_at: (pq && pq.asked_at) || '',
+          });
+          matchedInRun += 1;
+        }
+      }
+      const rNic = Number(r.needs_input_count || 0);
+      const rStatusIsNeedsInput = String(r.status || '').trim().toLowerCase() === 'needs_input';
+      if (matchedInRun > 0) {
+        fallbackRunNeedsInputCount += Math.max(
+          matchedInRun,
+          Number.isFinite(rNic) ? Math.trunc(rNic) : 0
+        );
+      } else if (Number.isFinite(rNic) && rNic > 0) {
+        fallbackRunNeedsInputCount += Math.trunc(rNic);
+        if (rId) {
+          pushNeedsInputTask({
+            run_id: rId,
+            run_name: rName,
+            task_id: '',
+            question: '',
+            asked_at: '',
+          });
+        }
+      } else if (rStatusIsNeedsInput) {
+        fallbackRunNeedsInputCount += 1;
+        if (rId) {
+          pushNeedsInputTask({
+            run_id: rId,
+            run_name: rName,
+            task_id: '',
+            question: '',
+            asked_at: '',
+          });
+        }
+      }
+    }
+  }
+
+  const explicitNeedsInputCount =
+    typeof snap.needs_input_count === 'number' && Number.isFinite(snap.needs_input_count)
+      ? Math.max(0, Math.trunc(snap.needs_input_count))
+      : null;
+  const needsInputCount =
+    explicitNeedsInputCount !== null
+      ? Math.max(explicitNeedsInputCount, collectedNeedsInputTasks.length)
+      : Math.max(fallbackRunNeedsInputCount, collectedNeedsInputTasks.length);
+  const needsInputTasks = collectedNeedsInputTasks.slice(0, 3);
+
   const runs = rawRuns.slice(0, recentRunsLimit).map((r) => {
     const item = r && typeof r === 'object' ? r : {};
     const status = String(item.status || 'unknown');
@@ -431,11 +573,19 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     const failedCount = Number.isFinite(Number(item.failed_count))
       ? Math.max(0, Math.trunc(Number(item.failed_count)))
       : 0;
+    const runNeedsInputCount = Number.isFinite(Number(item.needs_input_count))
+      ? Math.max(0, Math.trunc(Number(item.needs_input_count)))
+      : Array.isArray(item.needs_input_tasks)
+        ? item.needs_input_tasks.length
+        : status === 'needs_input'
+          ? 1
+          : 0;
     return {
       runId: String(item.run_id || ''),
       runName: String(item.run_name || item.run_id || tCapsule(locale, 'unnamed_run')),
       status,
       isActive: activeStatuses.has(status),
+      isNeedsInput: status === 'needs_input' || runNeedsInputCount > 0,
       isFailed: failedStatuses.has(status) || failedCount > 0,
       completedCount: Number.isFinite(Number(item.completed_count))
         ? Math.max(0, Math.trunc(Number(item.completed_count)))
@@ -444,6 +594,7 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
         ? Math.max(0, Math.trunc(Number(item.task_count)))
         : 0,
       failedCount,
+      needsInputCount: runNeedsInputCount,
       elapsedSeconds: runElapsed,
       elapsedText: formatElapsed(runElapsed),
       activeTasks,
@@ -503,24 +654,49 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     };
   });
 
+  // Strict aggregation priority: paused > needs_input > failed > running > idle
+  let tone = 'idle';
+  if (isPaused) {
+    tone = 'paused';
+  } else if (needsInputCount > 0) {
+    tone = 'needs_input';
+  } else if (hasUnreadFailure) {
+    tone = 'failed';
+  } else if (activeCount > 0) {
+    tone = 'running';
+  } else {
+    tone = 'idle';
+  }
+
   let mode = 'hidden';
   let state = 'hidden';
   let visible = false;
   let collapsed = false;
   let badgeTone = 'none';
   let label = '';
+  let tooltip = '';
   const segments = [];
 
   if (!enabled) {
     mode = 'hidden';
     state = 'hidden';
     visible = false;
+  } else if (!isPaused && needsInputCount > 0) {
+    // needs_input stays visible even under idle_mode 'alert' or 'hide'/'hidden'
+    mode = 'needs_input';
+    state = 'needs_input';
+    visible = true;
+    collapsed = false;
+    badgeTone = 'needs_input';
+    label = tCapsule(locale, 'needs_input_short', { count: needsInputCount });
+    tooltip = tCapsule(locale, 'tooltip_needs_input', { count: needsInputCount });
+    segments.push({ key: 'needs_input', text: label, tone: 'needs_input' });
   } else if (activeCount > 0) {
     mode = 'active';
     state = 'active';
     visible = true;
     collapsed = false;
-    badgeTone = hasUnreadFailure ? 'bad' : isPaused ? 'warn' : 'active';
+    badgeTone = isPaused ? 'warn' : hasUnreadFailure ? 'bad' : 'active';
 
     for (const slot of slots) {
       if (slot === 'active_count') {
@@ -550,20 +726,25 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
       }
     }
     label = segments.length > 0 ? segments.map((s) => s.text).join(' · ') : 'CastRun';
+    tooltip = tCapsule(locale, 'tooltip_label', { label });
   } else if (isPaused || hasUnreadFailure) {
     state = 'alert';
-    const alertBadge = hasUnreadFailure ? 'bad' : 'warn';
+    const alertBadge = isPaused ? 'warn' : 'bad';
     if (idleMode === 'hidden') {
       mode = 'hidden';
       visible = false;
       badgeTone = 'none';
       label = '';
+      tooltip = '';
     } else if (idleMode === 'icon') {
       mode = 'icon';
       visible = true;
       collapsed = true;
       badgeTone = alertBadge;
       label = '';
+      tooltip = isPaused
+        ? tCapsule(locale, 'tooltip_paused')
+        : tCapsule(locale, 'tooltip_failed', { count: failureCount });
     } else {
       mode = 'label';
       visible = true;
@@ -576,27 +757,31 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
       } else {
         label = tCapsule(locale, 'failed_short', { count: failureCount });
       }
+      tooltip = tCapsule(locale, 'tooltip_label', { label });
       segments.push({ key: 'alert', text: label, tone: alertBadge });
     }
   } else {
     state = 'idle';
-    if (idleMode === 'hidden') {
+    if (idleMode === 'hidden' || idleMode === 'alert') {
       mode = 'hidden';
       visible = false;
       badgeTone = 'none';
       label = '';
+      tooltip = '';
     } else if (idleMode === 'icon') {
       mode = 'icon';
       visible = true;
       collapsed = true;
       badgeTone = 'none';
       label = '';
+      tooltip = tCapsule(locale, 'tooltip_idle');
     } else {
       mode = 'label';
       visible = true;
       collapsed = false;
       badgeTone = 'none';
       label = 'CastRun';
+      tooltip = tCapsule(locale, 'tooltip_label', { label });
       segments.push({ key: 'label', text: 'CastRun', tone: 'neutral' });
     }
   }
@@ -605,12 +790,14 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     origin,
     language,
     locale,
+    tone,
     mode,
     state,
     visible,
     collapsed,
     badgeTone,
     label,
+    tooltip,
     segments,
     activeCount,
     runningTasks,
@@ -618,6 +805,8 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     completedTasks,
     failedTasks,
     totalTasks,
+    needsInputCount,
+    needsInputTasks,
     elapsedSeconds,
     elapsedText: formatElapsed(elapsedSeconds),
     isPaused,

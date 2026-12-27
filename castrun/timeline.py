@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from . import platform_utils
+from . import platform_utils, security
 from .config import load_config, parse_jsonc
 from .i18n import get_runtime_lang, normalize_lang, t, use_lang
 from .models import RunManifest, TaskResult
@@ -560,6 +560,63 @@ def _summarize_active_tasks(
     return summaries
 
 
+def _collect_needs_input_tasks(
+    manifest: RunManifest,
+    store: RunStore,
+    active_tasks: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract redacted needs_input task summaries for a run without marking paused runs as failed."""
+    ordered_ids: list[str] = [t.id for t in manifest.plan.tasks]
+    for tid in manifest.results:
+        if tid not in ordered_ids:
+            ordered_ids.append(tid)
+
+    active_by_id = {
+        str(t.get("task_id") or ""): t
+        for t in (active_tasks or [])
+        if isinstance(t, dict)
+    }
+
+    items: list[dict[str, Any]] = []
+    for tid in ordered_ids:
+        res = manifest.results.get(tid)
+        live: dict[str, Any] | None = None
+
+        if tid in active_by_id:
+            eff_status = str(active_by_id[tid].get("status") or "")
+        elif res is not None:
+            eff_status = res.status
+        elif manifest.status == "needs_input":
+            live = store.load_task_status(manifest.run_id, tid) or {}
+            eff_status = str(live.get("status") or "")
+        else:
+            eff_status = ""
+
+        if eff_status != "needs_input":
+            continue
+
+        pq_dict: dict[str, Any] | None = None
+        if res is not None and res.pending_question is not None:
+            pq_dict = res.pending_question.to_dict()
+        else:
+            if live is None:
+                live = store.load_task_status(manifest.run_id, tid) or {}
+            raw_pq = live.get("pending_question")
+            if isinstance(raw_pq, dict):
+                pq_dict = raw_pq
+
+        raw_question = str((pq_dict or {}).get("question") or "")
+        raw_asked_at = str((pq_dict or {}).get("asked_at") or "")
+        items.append(
+            {
+                "task_id": tid,
+                "question": security.redact_secrets(raw_question),
+                "asked_at": security.redact_secrets(raw_asked_at),
+            }
+        )
+    return items
+
+
 def list_runs(
     limit: int = 30,
     home_override: Path | str | None = None,
@@ -631,6 +688,13 @@ def _list_runs_impl(
                 1 for r in manifest.results.values() if r.status in ("failed", "verify_failed", "skipped")
             )
 
+        needs_input_tasks = _collect_needs_input_tasks(
+            manifest,
+            store,
+            active_tasks=active_tasks or None,
+        )
+        needs_input_count = len(needs_input_tasks)
+
         full_usage = summarize_run_usage(
             manifest.results.get(task.id) or {}
             for task in manifest.plan.tasks
@@ -658,6 +722,8 @@ def _list_runs_impl(
                     "task_count": task_count,
                     "completed_count": completed_count,
                     "failed_count": failed_count,
+                    "needs_input_count": needs_input_count,
+                    "needs_input_tasks": needs_input_tasks,
                     "workers": workers,
                     "active_tasks": active_tasks,
                     "usage_summary": usage_summary,
@@ -1091,6 +1157,66 @@ def parse_task_timeline(
                 )
                 continue
 
+            if typ == "needs_input":
+                raw_q = obj.get("question")
+                if isinstance(raw_q, dict):
+                    q_text = str(raw_q.get("question") or "")
+                    q_ctx = str(raw_q.get("context") or "")
+                    q_asked_at = raw_q.get("asked_at")
+                else:
+                    q_text = str(raw_q or obj.get("text") or obj.get("message") or "")
+                    q_ctx = str(obj.get("context") or "")
+                    q_asked_at = obj.get("asked_at")
+                detail_parts = [p.strip() for p in (q_text, q_ctx) if p and p.strip()]
+                detail = security.redact_secrets("\n".join(detail_parts))
+                ask_ts = ts or _format_ts(q_asked_at)
+                _append_timeline_item(
+                    items,
+                    source=source,
+                    kind="needs_input",
+                    title_key="needs_input",
+                    detail=detail,
+                    timestamp=ask_ts,
+                    lang=active_lang,
+                )
+                continue
+
+            if typ == "user_reply":
+                if obj.get("abort"):
+                    detail = "[aborted]"
+                else:
+                    ans_text = str(
+                        obj.get("answer")
+                        or obj.get("reply")
+                        or obj.get("selected_option")
+                        or obj.get("text")
+                        or ""
+                    ).strip()
+                    selected_opt = str(obj.get("selected_option") or "").strip()
+                    if (
+                        selected_opt
+                        and ans_text
+                        and not ans_text.startswith(f"[{selected_opt}]")
+                        and ans_text != selected_opt
+                    ):
+                        detail = f"[{selected_opt}] {ans_text}"
+                    else:
+                        detail = ans_text
+                    if obj.get("escalate"):
+                        detail = f"{detail} [escalate]".strip()
+                detail = security.redact_secrets(detail)
+                reply_ts = ts or _format_ts(obj.get("replied_at"))
+                _append_timeline_item(
+                    items,
+                    source=source,
+                    kind="reply",
+                    title_key="user_reply",
+                    detail=detail,
+                    timestamp=reply_ts,
+                    lang=active_lang,
+                )
+                continue
+
             if typ == "result":
                 is_err = bool(obj.get("is_error", False))
                 _append_timeline_item(
@@ -1309,6 +1435,13 @@ def _get_run_live_detail_impl(
             fallback_from = res.fallback_from
             worktrees = res.worktrees
             response_summary = res.response_summary[:2000]
+            pending_question = (
+                security.redact_deep(res.pending_question.to_dict())
+                if res.pending_question is not None
+                else None
+            )
+            ask_history = security.redact_deep([q.to_dict() for q in (res.ask_history or [])])
+            ask_count = int(res.ask_count or 0)
         else:
             status = "pending" if is_stale_skipped else str(live.get("status") or "pending")
             worker = str(live.get("worker") or (route.worker if route else "-"))
@@ -1333,6 +1466,25 @@ def _get_run_live_detail_impl(
             fallback_from = None if is_stale_skipped else live.get("fallback_from")
             worktrees = {}
             response_summary = ""
+            raw_live_pq = None if is_stale_skipped else live.get("pending_question")
+            pending_question = (
+                security.redact_deep(dict(raw_live_pq))
+                if isinstance(raw_live_pq, dict)
+                else None
+            )
+            ask_history = (
+                security.redact_deep([q.to_dict() for q in (res.ask_history or [])])
+                if (res is not None and not is_stale_skipped)
+                else []
+            )
+            raw_live_cnt = None if is_stale_skipped else live.get("ask_count")
+            live_cnt = (
+                int(raw_live_cnt)
+                if isinstance(raw_live_cnt, int) and not isinstance(raw_live_cnt, bool)
+                else 0
+            )
+            res_cnt = int(res.ask_count or 0) if (res is not None and not is_stale_skipped) else 0
+            ask_count = max(live_cnt, res_cnt)
 
         # Build repo_name -> root path mapping so UI can open changed files in aux pane
         repo_roots: dict[str, str] = {}
@@ -1381,6 +1533,9 @@ def _get_run_live_detail_impl(
                 "has_diff": has_diff,
                 "checkpoints": checkpoints,
                 "rolled_back": rolled_back,
+                "pending_question": pending_question,
+                "ask_history": ask_history,
+                "ask_count": ask_count,
                 "timeline": timeline,
             }
         )
@@ -1395,6 +1550,7 @@ def _get_run_live_detail_impl(
         }
     )
     usage_summary = summarize_run_usage(tasks_out)
+    needs_input_count = sum(1 for t in tasks_out if t["status"] == "needs_input")
 
     return {
         "run_id": manifest.run_id,
@@ -1409,6 +1565,7 @@ def _get_run_live_detail_impl(
         "updated_at": manifest.updated_at,
         "runner_pid": pid,
         "runner_alive": pid_alive,
+        "needs_input_count": needs_input_count,
         "notifications": notif,
         "runner_log_tail": runner_log_tail,
         "active_resource_locks": active_resource_locks,

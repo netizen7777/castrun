@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import platform_utils
 from .i18n import t
-from .models import RunManifest
+from .models import RunManifest, TaskQuestion
 from .monitor_config import get_monitor_config_path, load_monitor_config
 from .origin import normalize_origin, resolve_origin
 
@@ -328,3 +328,42 @@ def notify_run_complete(
     }
     store.save_notifications(manifest.run_id, record)
     return record
+
+
+def notify_run_needs_input(
+    manifest: RunManifest,
+    task_id: str,
+    question: TaskQuestion,
+    config: dict[str, Any],
+) -> tuple[bool, str | None]:
+    """Send a macOS notification banner when a task pauses in needs_input state."""
+    if os.environ.get("CASTRUN_DISABLE_NOTIFY") == "1":
+        return False, "disabled"
+
+    notif_cfg = (config or {}).get("notifications") or {}
+    if "macos_banner" in notif_cfg and notif_cfg["macos_banner"] is not None:
+        enabled = bool(notif_cfg["macos_banner"])
+    else:
+        enabled = bool(notif_cfg.get("macos", True))
+    if not enabled:
+        return False, "disabled"
+
+    raw_sound = notif_cfg.get("sound", "Glass")
+    sound = str(raw_sound) if raw_sound is not None else "Glass"
+    title = t("notify.needs_input_title")
+    subtitle = t(
+        "notify.needs_input_subtitle",
+        run_name=manifest.run_name,
+        task_id=task_id,
+    )
+    message = t(
+        "notify.needs_input_summary",
+        task_id=task_id,
+        question=(question.question or "")[:120],
+    )
+    return send_macos_notification(
+        title=title,
+        subtitle=subtitle,
+        message=message,
+        sound=sound,
+    )
