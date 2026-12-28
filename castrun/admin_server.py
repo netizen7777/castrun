@@ -26,6 +26,10 @@ from .monitor_config import (
     reset_monitor_config,
     save_monitor_config,
 )
+from .notify import (
+    create_manual_acceptance_conversation,
+    resolve_run_handoff_target,
+)
 from .origin import normalize_origin, resolve_origin
 from .overlay_hosts import authorize_overlay_host, get_overlay_diagnostics
 from .store import RunStore
@@ -981,12 +985,56 @@ def create_admin_app(
                 home_override=home_override,
                 origin=req_origin,
             )
+            target = resolve_run_handoff_target(
+                run_id,
+                home_override=home_override,
+                origin=req_origin,
+            )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except FileNotFoundError:
             return JSONResponse({"error": f"Run not found: {run_id}"}, status_code=404)
-        redacted_prompt = security.redact_secrets(prompt)
-        return JSONResponse({"run_id": run_id, "handoff_prompt": redacted_prompt})
+        payload = {
+            "run_id": run_id,
+            "handoff_prompt": security.redact_secrets(prompt),
+            "target_workspace": target.get("target_workspace", ""),
+            "target_project_label": target.get("target_project_label", ""),
+            "target_project_id": target.get("target_project_id"),
+        }
+        return JSONResponse(security.redact_deep(payload))
+
+    async def api_run_create_acceptance_session(request: Request) -> Response:
+        raw_body = await request.body()
+        body: dict[str, Any] = {}
+        if raw_body and raw_body.strip():
+            try:
+                parsed = json.loads(raw_body)
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+            if not isinstance(parsed, dict):
+                return JSONResponse({"error": "JSON object body is required"}, status_code=400)
+            body = parsed
+        try:
+            req_origin = _resolve_request_origin(request, body_origin=body.get("origin"))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        raw_prompt = body.get("prompt")
+        if raw_prompt is not None and not isinstance(raw_prompt, str):
+            return JSONResponse({"error": "Field 'prompt' must be a string"}, status_code=400)
+        run_id = str(request.path_params["run_id"])
+        try:
+            security.validate_safe_id(run_id, label="run_id")
+            result = create_manual_acceptance_conversation(
+                run_id,
+                home_override=home_override,
+                origin=req_origin,
+                handoff_prompt=raw_prompt,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except FileNotFoundError:
+            return JSONResponse({"error": f"Run not found: {run_id}"}, status_code=404)
+        return JSONResponse(security.redact_deep(result))
 
     async def api_external_sessions(request: Request) -> Response:
         try:
@@ -1695,6 +1743,7 @@ def create_admin_app(
         Route("/api/runs/{run_id}", api_run_detail, methods=["GET"]),
         Route("/api/runs/{run_id}/tasks/{task_id}/diff", api_task_diff, methods=["GET"]),
         Route("/api/runs/{run_id}/handoff", api_run_handoff, methods=["GET"]),
+        Route("/api/runs/{run_id}/acceptance-session", api_run_create_acceptance_session, methods=["POST"]),
         Route("/api/external-sessions", api_external_sessions, methods=["GET"]),
         Route("/api/pause", api_pause, methods=["POST"]),
         Route("/api/rollback", api_rollback, methods=["POST"]),

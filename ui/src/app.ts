@@ -431,6 +431,8 @@ const state = {
       : true,
   pollInFlight: false,
   actionInFlight: false,
+  handoffInFlight: false,
+  handoffMismatchRunId: null as string | null,
   artifactsInFlight: false,
   detailReqSeq: 0,
   bootReady: false,
@@ -634,6 +636,13 @@ function resolveTaskDiffAbsPath(file: DiffFile, task: TaskDetail): string | unde
   }
 
   return undefined;
+}
+
+function setSelectedRunId(nextRunId: string): void {
+  if (state.selectedRunId !== nextRunId) {
+    state.selectedRunId = nextRunId;
+    state.handoffMismatchRunId = null;
+  }
 }
 
 function persistViewState(): void {
@@ -1058,7 +1067,7 @@ function applyFocusDirective(
       state.selectedTaskId = focus.task_id;
     }
     if (opts?.deferRefresh) {
-      state.selectedRunId = focus.run_id;
+      setSelectedRunId(focus.run_id);
       state.pendingFocusRunId = focus.run_id;
       state.hasExplicitToolRunId = true;
     } else if (focus.run_id === state.selectedRunId && focus.task_id) {
@@ -1091,7 +1100,7 @@ function applyFocusDirective(
 function restoreViewState(): void {
   const saved = bridge.loadViewState?.();
   if (!saved) return;
-  if (typeof saved.selectedRunId === 'string') state.selectedRunId = saved.selectedRunId;
+  if (typeof saved.selectedRunId === 'string') setSelectedRunId(saved.selectedRunId);
   if (typeof saved.selectedTaskId === 'string') state.selectedTaskId = saved.selectedTaskId;
   if (typeof saved.projectFilter === 'string') {
     state.projectFilter = saved.projectFilter;
@@ -1268,7 +1277,7 @@ function ensureSelectedRunMatchesScope(): void {
     if (!state.selectedRunId || !scoped.visibleRuns.some((r) => r.run_id === state.selectedRunId)) {
       const nextId = scoped.visibleRuns[0]?.run_id ?? '';
       if (nextId !== state.selectedRunId) {
-        state.selectedRunId = nextId;
+        setSelectedRunId(nextId);
         state.selectedTaskId = '';
         state.artifacts = null;
         state.artifactsKey = '';
@@ -1283,7 +1292,7 @@ function ensureSelectedRunMatchesScope(): void {
   }
 
   if (!state.selectedRunId && scoped.visibleRuns.length > 0) {
-    state.selectedRunId = scoped.visibleRuns[0].run_id;
+    setSelectedRunId(scoped.visibleRuns[0].run_id);
   }
 }
 
@@ -1359,7 +1368,7 @@ function applyStructuredPayload(sc: unknown): void {
     if (focus.ts > 0) state.lastAppliedFocusTs = Math.max(state.lastAppliedFocusTs, focus.ts);
     if (focus.origin) state.origin = focus.origin;
     if (focus.run_id) {
-      state.selectedRunId = focus.run_id;
+      setSelectedRunId(focus.run_id);
       state.pendingFocusRunId = focus.run_id;
       state.hasExplicitToolRunId = true;
     }
@@ -1389,12 +1398,12 @@ function applyStructuredPayload(sc: unknown): void {
   if (obj.detail && typeof obj.detail === 'object') {
     const det = obj.detail as RunDetail;
     state.detail = det;
-    state.selectedRunId = det.run_id;
+    setSelectedRunId(det.run_id);
     if (det.tasks.length > 0 && !det.tasks.some((t) => t.task_id === state.selectedTaskId)) {
       state.selectedTaskId = det.tasks[0].task_id;
     }
   } else if (typeof obj.selected_run_id === 'string' && obj.selected_run_id) {
-    state.selectedRunId = obj.selected_run_id;
+    setSelectedRunId(obj.selected_run_id);
   }
   applyOriginFallback();
   ensureSelectedRunMatchesScope();
@@ -1890,7 +1899,7 @@ async function handleArchiveActiveRun(runId: string): Promise<void> {
     state.statusBannerTone = 'ok';
     state.statusBanner = t('archive.drawer.archive_success', {count: archivedCount});
     if (state.selectedRunId === runId) {
-      state.selectedRunId = '';
+      setSelectedRunId('');
       state.detail = null;
       state.selectedTaskId = '';
       state.artifacts = null;
@@ -1924,7 +1933,7 @@ async function handleRestoreArchivedEntry(entry: ArchiveEntry): Promise<void> {
     state.sidebarMode = 'active';
     const restoredRunId = (entry.id || '').trim();
     if (restoredRunId) {
-      state.selectedRunId = restoredRunId;
+      setSelectedRunId(restoredRunId);
       state.pendingFocusRunId = restoredRunId;
     }
     await refreshAfterArchiveMutation();
@@ -2467,20 +2476,72 @@ function setupThemeObserver(): void {
   }
 }
 
-async function handleCreateAcceptanceSession(): Promise<void> {
-  if (!state.selectedRunId) return;
-  const payload = await callAppToolRaw<{handoff_prompt?: string}>('app_get_handoff', {
-    run_id: state.selectedRunId,
-  });
-  const promptText = payload?.handoff_prompt;
-  if (!promptText) return;
-  const result = await bridge.performHandoff(state.selectedRunId, promptText);
-  if (result.message) {
-    state.statusBanner = result.message;
-  } else if (bridge.getHandoffMode() === 'copy') {
-    state.statusBanner = t('app.banner.handoff_copied');
-  }
+async function handleCreateAcceptanceSession(opts?: {allowHostFallback?: boolean}): Promise<void> {
+  if (!state.selectedRunId || state.handoffInFlight) return;
+  const runId = state.selectedRunId;
+  state.handoffInFlight = true;
   render();
+  try {
+    const payload = await callAppToolRaw<{
+      handoff_prompt?: string;
+      target_workspace?: string;
+      target_project_label?: string;
+      target_project_id?: string;
+    }>('app_get_handoff', {
+      run_id: runId,
+    });
+    const promptText = payload?.handoff_prompt;
+    if (!promptText) return;
+    const det = state.detail?.run_id === runId ? state.detail : null;
+    const isSameWorkspace = Boolean(
+      hasWorkspaceContext(state.workspaceContext) &&
+      det &&
+      doesRunMatchWorkspace(det, state.workspaceContext),
+    );
+    const hostProjectLabel = state.workspaceContext?.label || '';
+    const targetProjectLabel = payload.target_project_label || det?.project_label || '';
+    const result = await bridge.performHandoff(runId, promptText, {
+      isSameWorkspace,
+      allowHostFallback: Boolean(opts?.allowHostFallback),
+      targetWorkspace: payload.target_workspace,
+      targetProjectLabel,
+      hostProjectLabel,
+    });
+    if (result.ok) {
+      state.statusBannerTone = 'ok';
+      state.handoffMismatchRunId = null;
+      if (result.message) {
+        state.statusBanner = result.message;
+      } else if (bridge.getHandoffMode() === 'copy') {
+        state.statusBanner = t('app.banner.handoff_copied');
+      }
+    } else if (result.workspaceMismatch) {
+      state.statusBannerTone = 'warn';
+      if (state.selectedRunId === runId) {
+        state.handoffMismatchRunId = runId;
+      }
+      const copyRes = await copyTextToClipboard(promptText, bridge);
+      if (copyRes.ok) {
+        const target =
+          result.targetProjectLabel || targetProjectLabel || payload.target_workspace || runId;
+        const host = hostProjectLabel || '—';
+        state.statusBanner = t('app.banner.handoff_mismatch_copied', {target, host});
+      } else if (result.message) {
+        state.statusBanner = result.message;
+      }
+    } else {
+      state.statusBannerTone = 'bad';
+      if (result.message) {
+        state.statusBanner = result.message;
+      }
+    }
+  } catch (err) {
+    state.statusBannerTone = 'bad';
+    state.statusBanner = err instanceof Error ? err.message : String(err);
+  } finally {
+    state.handoffInFlight = false;
+    render();
+  }
 }
 
 async function handleKillRun(): Promise<void> {
@@ -2562,7 +2623,7 @@ function selectRun(runId: string, opts?: {fromFocus?: boolean}): void {
   const needsDetailSwitch = state.detail?.run_id !== runId;
   clearSelectRunLoadingTimer();
   state.switchingRun = false;
-  state.selectedRunId = runId;
+  setSelectedRunId(runId);
   state.selectedTaskId = officeTaskId;
   state.confirmRollbackTarget = '';
   state.artifacts = null;
@@ -2595,14 +2656,14 @@ function setScopeMode(mode: ScopeMode): void {
   const scoped = getScopedView();
   if (mode === 'workspace' && scoped.hasWorkspace) {
     if (!scoped.visibleRuns.some((r) => r.run_id === state.selectedRunId)) {
-      state.selectedRunId = scoped.visibleRuns[0]?.run_id ?? '';
+      setSelectedRunId(scoped.visibleRuns[0]?.run_id ?? '');
       state.selectedTaskId = '';
       state.artifacts = null;
       state.artifactsKey = '';
       if (!state.selectedRunId) state.detail = null;
     }
   } else if (mode === 'all' && !state.selectedRunId && scoped.visibleRuns.length > 0) {
-    state.selectedRunId = scoped.visibleRuns[0].run_id;
+    setSelectedRunId(scoped.visibleRuns[0].run_id);
     state.selectedTaskId = '';
     state.artifacts = null;
     state.artifactsKey = '';
@@ -2623,7 +2684,7 @@ function setProjectFilter(projectKey: string): void {
   const scoped = getScopedView();
   state.projectFilter = scoped.effectiveProjectFilter;
   if (scoped.visibleRuns.length > 0 && !scoped.visibleRuns.some((r) => r.run_id === state.selectedRunId)) {
-    state.selectedRunId = scoped.visibleRuns[0].run_id;
+    setSelectedRunId(scoped.visibleRuns[0].run_id);
     state.selectedTaskId = '';
     state.artifacts = null;
     state.artifactsKey = '';
@@ -3879,7 +3940,14 @@ function buildRunHeaderHtml(
 
   const acceptBtn =
     !readOnlyPreview && handoffLabel && !isActiveStatus(det.status)
-      ? `<button class="btn btn-primary" type="button" id="btn-accept">${svgIcon('session')}<span>${esc(handoffLabel)}</span></button>`
+      ? `<button class="btn btn-primary" type="button" id="btn-accept"${state.handoffInFlight ? ' disabled' : ''}>${svgIcon('session')}<span>${esc(state.handoffInFlight ? t('app.header.handoff_creating') : handoffLabel)}</span></button>`
+      : '';
+  const forceCurrentBtn =
+    !readOnlyPreview &&
+    !isActiveStatus(det.status) &&
+    state.handoffMismatchRunId === det.run_id &&
+    bridge.getHandoffMode() === 'new-session'
+      ? `<button class="btn btn-warn" type="button" data-handoff-force-current${state.handoffInFlight ? ' disabled' : ''}>${svgIcon('session')}<span>${esc(t('app.header.handoff_force_current_workspace'))}</span></button>`
       : '';
   const killBtn = canKill
     ? `<button class="btn btn-danger" type="button" id="btn-kill">${svgIcon('stop')}<span>${esc(killLabel)}</span></button>`
@@ -3928,6 +3996,7 @@ function buildRunHeaderHtml(
         ${archiveBtn}
         ${rollbackBtn}
         ${killBtn}
+        ${forceCurrentBtn}
         ${acceptBtn}
       </div>
     </div>`;
@@ -5404,6 +5473,10 @@ function mountShell(): void {
       void handleCreateAcceptanceSession();
       return;
     }
+    if (targetEl.closest('[data-handoff-force-current]')) {
+      void handleCreateAcceptanceSession({allowHostFallback: true});
+      return;
+    }
     if (targetEl.closest('#btn-kill')) {
       void handleKillRun();
       return;
@@ -5970,7 +6043,7 @@ async function boot(): Promise<void> {
     state.origin = locParams.origin;
   }
   if (locParams.runId) {
-    state.selectedRunId = locParams.runId;
+    setSelectedRunId(locParams.runId);
     state.pendingFocusRunId = locParams.runId;
     state.hasExplicitToolRunId = true;
   }
@@ -6150,7 +6223,7 @@ async function boot(): Promise<void> {
   const callbacks = {
     onToolInput: (args: Record<string, unknown>) => {
       if (typeof args.run_id === 'string' && args.run_id) {
-        state.selectedRunId = args.run_id;
+        setSelectedRunId(args.run_id);
         state.pendingFocusRunId = args.run_id;
         state.hasExplicitToolRunId = true;
         persistViewState();
@@ -6230,7 +6303,7 @@ async function boot(): Promise<void> {
         }
         if (!dom.mounted) {
           if (runId) {
-            state.selectedRunId = runId;
+            setSelectedRunId(runId);
             state.pendingFocusRunId = runId;
             state.hasExplicitToolRunId = true;
           }
@@ -6524,7 +6597,7 @@ function resetMonitorRuntimeForRemount(): void {
   state.origin = '';
   state.hostLocale = null;
   state.runs = [];
-  state.selectedRunId = '';
+  setSelectedRunId('');
   state.detail = null;
   state.selectedTaskId = '';
   state.activeTab = 'timeline';
@@ -6541,6 +6614,8 @@ function resetMonitorRuntimeForRemount(): void {
   state.hasExplicitToolRunId = false;
   state.pollInFlight = false;
   state.actionInFlight = false;
+  state.handoffInFlight = false;
+  state.handoffMismatchRunId = null;
   state.artifactsInFlight = false;
   state.detailReqSeq = 0;
   state.bootReady = false;

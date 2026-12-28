@@ -30,6 +30,10 @@ from .monitor_config import (
     reset_monitor_config,
     save_monitor_config,
 )
+from .notify import (
+    create_manual_acceptance_conversation,
+    resolve_run_handoff_target,
+)
 from .origin import is_antigravity_ide, normalize_origin, resolve_origin
 from .overlay_hosts import (
     OverlayOwnerLeaseKeeper,
@@ -305,6 +309,20 @@ def _tool_definitions() -> list[Any]:
             inputSchema={
                 "type": "object",
                 "properties": {"run_id": {"type": "string"}},
+                "required": ["run_id"],
+            },
+            _meta=app_only_meta,
+        ),
+        types.Tool(
+            name="app_create_acceptance_session",
+            title="App Create Acceptance Session",
+            description="Internal UI tool to create an Antigravity acceptance conversation in the run's target workspace.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string"},
+                    "prompt": {"type": "string"},
+                },
                 "required": ["run_id"],
             },
             _meta=app_only_meta,
@@ -1320,11 +1338,39 @@ def build_mcp_server(
                 return _ok_result(summary_text, redacted)
 
             if name == "app_get_handoff":
-                run_id = str(args["run_id"])
+                run_id = security.validate_safe_id(str(args["run_id"]), label="run_id")
                 prompt = security.redact_secrets(
                     build_handoff(run_id, home_override=home_override, origin=resolved_origin)
                 )
-                return _ok_result(prompt, {"run_id": run_id, "handoff_prompt": prompt})
+                target = resolve_run_handoff_target(
+                    run_id,
+                    home_override=home_override,
+                    origin=resolved_origin,
+                )
+                payload = security.redact_deep(
+                    {
+                        "run_id": run_id,
+                        "handoff_prompt": prompt,
+                        "target_workspace": target.get("target_workspace", ""),
+                        "target_project_label": target.get("target_project_label", ""),
+                        "target_project_id": target.get("target_project_id"),
+                    }
+                )
+                return _ok_result(prompt, payload)
+
+            if name == "app_create_acceptance_session":
+                run_id = security.validate_safe_id(str(args.get("run_id") or ""), label="run_id")
+                raw_prompt = args.get("prompt")
+                if raw_prompt is not None and not isinstance(raw_prompt, str):
+                    return _err_result("app_create_acceptance_session requires string 'prompt'")
+                result = create_manual_acceptance_conversation(
+                    run_id,
+                    home_override=home_override,
+                    origin=resolved_origin,
+                    handoff_prompt=raw_prompt,
+                )
+                redacted = security.redact_deep(result)
+                return _ok_result(json.dumps(redacted, ensure_ascii=False), redacted)
 
             if name == "app_kill_run":
                 run_id = str(args["run_id"])

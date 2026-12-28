@@ -956,5 +956,826 @@ class TestNotifyAndDetach(unittest.TestCase):
             self.assertIn("按缺陷编号", defect_txt)
 
 
+class _AuthFailLSHandler(http.server.BaseHTTPRequestHandler):
+    status_code: int = 401
+    echo_csrf: bool = False
+    hits: int = 0
+
+    def do_POST(self) -> None:  # noqa: N802
+        _AuthFailLSHandler.hits += 1
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        token = self.headers.get("x-antigravity-csrf-token", "")
+        msg = f"unauthorized token={token}" if _AuthFailLSHandler.echo_csrf else "unauthorized"
+        body = msg.encode("utf-8")
+        self.send_response(_AuthFailLSHandler.status_code)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+
+class TestAntigravityHubDiscoveryAndRouting(unittest.TestCase):
+    @staticmethod
+    def _create_summaries_db(data_dir: Path, rows: list[tuple[str, str, str, str, float]]) -> Path:
+        import sqlite3
+
+        db_path = data_dir / "conversation_summaries.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    workspace_uris TEXT,
+                    source TEXT,
+                    last_modified_time REAL
+                )
+                """
+            )
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return db_path
+
+    def test_discover_live_antigravity_hub_endpoints_filters_dead_and_sorts(self) -> None:
+        from castrun.notify import discover_live_antigravity_hub_endpoints
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp).resolve()
+            daemon_dir = data_dir / "daemon"
+            daemon_dir.mkdir(parents=True)
+
+            # Dead PID -> skipped
+            (daemon_dir / "hub_dead.json").write_text(
+                json.dumps({"pid": 1111, "httpPort": 41001, "csrfToken": "tok-dead", "subclientType": "hub"}),
+                encoding="utf-8",
+            )
+            # Invalid port -> skipped
+            (daemon_dir / "hub_badport.json").write_text(
+                json.dumps({"pid": 2222, "httpPort": 0, "csrfToken": "tok-bad", "subclientType": "hub"}),
+                encoding="utf-8",
+            )
+            # Alive non-hub (newer mtime) -> should rank below hub
+            non_hub = daemon_dir / "hub_sidecar.json"
+            non_hub.write_text(
+                json.dumps({"pid": 2222, "httpPort": 41002, "csrfToken": "tok-side", "subclientType": "cli"}),
+                encoding="utf-8",
+            )
+            # Alive hub older
+            hub_old = daemon_dir / "hub_old.json"
+            hub_old.write_text(
+                json.dumps({"pid": 3333, "httpPort": 41003, "csrfToken": "tok-old", "subclientType": "hub"}),
+                encoding="utf-8",
+            )
+            # Alive hub newer
+            hub_new = daemon_dir / "hub_new.json"
+            hub_new.write_text(
+                json.dumps({"pid": 4444, "httpPort": 41004, "csrfToken": "tok-new", "subclientType": "hub"}),
+                encoding="utf-8",
+            )
+            os.utime(hub_old, (1000.0, 1000.0))
+            os.utime(hub_new, (2000.0, 2000.0))
+            os.utime(non_hub, (3000.0, 3000.0))
+
+            alive_pids = {2222, 3333, 4444}
+            with patch("castrun.notify.platform_utils.pid_alive", side_effect=lambda p: p in alive_pids):
+                endpoints = discover_live_antigravity_hub_endpoints(data_dir=data_dir)
+
+            self.assertEqual(
+                endpoints,
+                [
+                    ("127.0.0.1:41004", "tok-new"),
+                    ("127.0.0.1:41003", "tok-old"),
+                    ("127.0.0.1:41002", "tok-side"),
+                ],
+            )
+
+    def test_resolve_run_antigravity_project_id_rejects_mismatched_env_project(self) -> None:
+        from castrun.notify import resolve_run_antigravity_project_id
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            data_dir = root / "ag-data"
+            data_dir.mkdir()
+            ws_a = root / "sample-app-a"
+            ws_b = root / "sample-app-b"
+            ws_a.mkdir()
+            ws_b.mkdir()
+
+            # DB only knows proj-other -> ws_b
+            self._create_summaries_db(
+                data_dir,
+                [("c-b", "proj-other", json.dumps([ws_b.as_uri()]), "DESKTOP", 500.0)],
+            )
+
+            manifest = RunManifest(
+                run_id="run-ws-a",
+                run_name="app-a",
+                status="completed",
+                created_at="2026-11-26T00:00:00Z",
+                updated_at="2026-11-26T00:00:01Z",
+                plan=PlanSpec(run_name="app-a", tasks=[TaskSpec(id="t1", prompt="x", workspace=str(ws_a))]),
+                routes=[
+                    RouteDecision(
+                        task_id="t1",
+                        track="default",
+                        worker="cursor",
+                        model="auto",
+                        agy_pool=None,
+                        isolation="direct",
+                        reason="test",
+                        workspace_path=str(ws_a),
+                        primary_repo=str(ws_a),
+                    )
+                ],
+                origin="antigravity",
+            )
+
+            # Mismatched env project (belongs to ws_b, while run is for ws_a) must be rejected
+            with patch.dict(os.environ, {"ANTIGRAVITY_PROJECT_ID": "proj-other"}, clear=False):
+                resolved = resolve_run_antigravity_project_id(manifest, data_dir=data_dir)
+            self.assertIsNone(resolved)
+
+            # Explicit valid project_id takes precedence
+            with patch.dict(os.environ, {"ANTIGRAVITY_PROJECT_ID": "proj-other"}, clear=False):
+                resolved_explicit = resolve_run_antigravity_project_id(
+                    manifest, explicit_project_id="proj-explicit", data_dir=data_dir
+                )
+            self.assertEqual(resolved_explicit, "proj-explicit")
+
+            # Placeholder env project_id is rejected even when manifest has no routes
+            empty_manifest = RunManifest(
+                run_id="run-empty",
+                run_name="empty",
+                status="completed",
+                created_at="2026-11-26T00:00:00Z",
+                updated_at="2026-11-26T00:00:01Z",
+                plan=PlanSpec(run_name="empty", tasks=[]),
+            )
+            with patch.dict(os.environ, {"ANTIGRAVITY_PROJECT_ID": "default-cli-project"}, clear=False):
+                self.assertIsNone(resolve_run_antigravity_project_id(empty_manifest, data_dir=data_dir))
+
+    def test_create_acceptance_conversation_falls_back_from_stale_env_to_live_hub(self) -> None:
+        _MockLSHandler.captured = []
+        live_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockLSHandler)
+        live_port = live_server.server_address[1]
+        live_th = threading.Thread(target=live_server.serve_forever, daemon=True)
+        live_th.start()
+
+        # Reserve and close a port to guarantee connection refused for stale env endpoint
+        dead_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockLSHandler)
+        dead_port = dead_server.server_address[1]
+        dead_server.server_close()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp).resolve()
+                daemon_dir = data_dir / "daemon"
+                daemon_dir.mkdir(parents=True)
+                (daemon_dir / "hub_live.json").write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "httpPort": live_port,
+                            "csrfToken": "live-hub-csrf-secret",
+                            "subclientType": "hub",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                manifest = RunManifest(
+                    run_id="run-fallback",
+                    run_name="demo-fallback",
+                    status="completed",
+                    created_at="2026-11-26T00:00:00Z",
+                    updated_at="2026-11-26T00:00:01Z",
+                    plan=PlanSpec(run_name="demo-fallback", tasks=[]),
+                )
+                env_patch = {
+                    "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{dead_port}",
+                    "ANTIGRAVITY_CSRF_TOKEN": "stale-csrf-secret",
+                    "ANTIGRAVITY_PROJECT_ID": "proj-fallback",
+                }
+                with patch.dict(os.environ, env_patch, clear=False):
+                    os.environ.pop("CASTRUN_DISABLE_NOTIFY", None)
+                    conv_id, err = create_acceptance_conversation(
+                        manifest, "Please review", DEFAULT_CONFIG, data_dir=data_dir
+                    )
+                self.assertIsNone(err)
+                self.assertEqual(conv_id, "conv-auto-999")
+                self.assertEqual(len(_MockLSHandler.captured), 1)
+                headers = _MockLSHandler.captured[0]["headers"]
+                assert isinstance(headers, dict)
+                self.assertEqual(headers.get("x-antigravity-csrf-token"), "live-hub-csrf-secret")
+        finally:
+            live_server.shutdown()
+            live_server.server_close()
+
+    def test_create_acceptance_conversation_retries_401_and_never_leaks_csrf(self) -> None:
+        _AuthFailLSHandler.status_code = 401
+        _AuthFailLSHandler.echo_csrf = True
+        _AuthFailLSHandler.hits = 0
+        auth_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AuthFailLSHandler)
+        auth_port = auth_server.server_address[1]
+        auth_th = threading.Thread(target=auth_server.serve_forever, daemon=True)
+        auth_th.start()
+
+        _MockLSHandler.captured = []
+        live_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockLSHandler)
+        live_port = live_server.server_address[1]
+        live_th = threading.Thread(target=live_server.serve_forever, daemon=True)
+        live_th.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp).resolve()
+                daemon_dir = data_dir / "daemon"
+                daemon_dir.mkdir(parents=True)
+                manifest = RunManifest(
+                    run_id="run-401",
+                    run_name="demo-401",
+                    status="completed",
+                    created_at="2026-11-26T00:00:00Z",
+                    updated_at="2026-11-26T00:00:01Z",
+                    plan=PlanSpec(run_name="demo-401", tasks=[]),
+                )
+
+                # Case A: 401 on env endpoint retries live hub and succeeds
+                (daemon_dir / "hub_live.json").write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "httpPort": live_port,
+                            "csrfToken": "live-csrf-token-999",
+                            "subclientType": "hub",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with patch.dict(
+                    os.environ,
+                    {
+                        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{auth_port}",
+                        "ANTIGRAVITY_CSRF_TOKEN": "bad-csrf-token-12345",
+                        "ANTIGRAVITY_PROJECT_ID": "proj-ok",
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("CASTRUN_DISABLE_NOTIFY", None)
+                    conv_id, err = create_acceptance_conversation(
+                        manifest, "Review", DEFAULT_CONFIG, data_dir=data_dir
+                    )
+                self.assertEqual(_AuthFailLSHandler.hits, 1)
+                self.assertIsNone(err)
+                self.assertEqual(conv_id, "conv-auto-999")
+
+                # Case B: all endpoints 401 -> error never leaks csrfToken
+                (daemon_dir / "hub_live.json").unlink()
+                with patch.dict(
+                    os.environ,
+                    {
+                        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{auth_port}",
+                        "ANTIGRAVITY_CSRF_TOKEN": "super-secret-csrf-xyz",
+                        "ANTIGRAVITY_PROJECT_ID": "proj-ok",
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("CASTRUN_DISABLE_NOTIFY", None)
+                    conv_id_fail, err_fail = create_acceptance_conversation(
+                        manifest, "Review", DEFAULT_CONFIG, data_dir=data_dir
+                    )
+                self.assertIsNone(conv_id_fail)
+                self.assertIsNotNone(err_fail)
+                self.assertNotIn("super-secret-csrf-xyz", err_fail or "")
+
+                # Case C: non-auth HTTP 500 stops immediately without trying fallback
+                _AuthFailLSHandler.status_code = 500
+                _MockLSHandler.captured = []
+                (daemon_dir / "hub_live.json").write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "httpPort": live_port,
+                            "csrfToken": "live-csrf-token-999",
+                            "subclientType": "hub",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with patch.dict(
+                    os.environ,
+                    {
+                        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{auth_port}",
+                        "ANTIGRAVITY_CSRF_TOKEN": "secret-csrf-500",
+                        "ANTIGRAVITY_PROJECT_ID": "proj-ok",
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("CASTRUN_DISABLE_NOTIFY", None)
+                    conv_id_500, err_500 = create_acceptance_conversation(
+                        manifest, "Review", DEFAULT_CONFIG, data_dir=data_dir
+                    )
+                self.assertIsNone(conv_id_500)
+                self.assertIn("HTTP 500", err_500 or "")
+                self.assertNotIn("secret-csrf-500", err_500 or "")
+                self.assertEqual(len(_MockLSHandler.captured), 0)
+        finally:
+            auth_server.shutdown()
+            auth_server.server_close()
+            live_server.shutdown()
+            live_server.server_close()
+
+    def test_manual_acceptance_conversation_success_and_unresolved(self) -> None:
+        from castrun.notify import (
+            create_manual_acceptance_conversation,
+            resolve_run_handoff_target,
+        )
+
+        _MockLSHandler.captured = []
+        live_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockLSHandler)
+        live_port = live_server.server_address[1]
+        live_th = threading.Thread(target=live_server.serve_forever, daemon=True)
+        live_th.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                home = root / ".castrun"
+                data_dir = root / "ag-data"
+                daemon_dir = data_dir / "daemon"
+                daemon_dir.mkdir(parents=True)
+                (daemon_dir / "hub_live.json").write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "httpPort": live_port,
+                            "csrfToken": "manual-csrf-secret",
+                            "subclientType": "hub",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                ws_mapped = root / "sample-app"
+                ws_unmapped = root / "unmapped-app"
+                ws_mapped.mkdir()
+                ws_unmapped.mkdir()
+                self._create_summaries_db(
+                    data_dir,
+                    [("c-1", "proj-sample-app", json.dumps([ws_mapped.as_uri()]), "DESKTOP", 500.0)],
+                )
+
+                store = RunStore(home_override=home, origin="antigravity")
+                plan_ok = PlanSpec(
+                    run_name="mapped-run",
+                    tasks=[TaskSpec(id="t1", prompt="x", workspace=str(ws_mapped))],
+                )
+                route_ok = RouteDecision(
+                    task_id="t1",
+                    track="default",
+                    worker="cursor",
+                    model="auto",
+                    agy_pool=None,
+                    isolation="direct",
+                    reason="test",
+                    workspace_path=str(ws_mapped),
+                    primary_repo=str(ws_mapped),
+                )
+                with patch.dict(os.environ, {"ANTIGRAVITY_PROJECT_ID": ""}, clear=False):
+                    store.init_run("run-mapped", plan_ok, [route_ok], status="completed", origin="antigravity")
+
+                plan_unmapped = PlanSpec(
+                    run_name="unmapped-run",
+                    tasks=[TaskSpec(id="t1", prompt="x", workspace=str(ws_unmapped))],
+                )
+                route_unmapped = RouteDecision(
+                    task_id="t1",
+                    track="default",
+                    worker="cursor",
+                    model="auto",
+                    agy_pool=None,
+                    isolation="direct",
+                    reason="test",
+                    workspace_path=str(ws_unmapped),
+                    primary_repo=str(ws_unmapped),
+                )
+                with patch.dict(os.environ, {"ANTIGRAVITY_PROJECT_ID": ""}, clear=False):
+                    store.init_run(
+                        "run-unmapped", plan_unmapped, [route_unmapped], status="completed", origin="antigravity"
+                    )
+
+                # 1) resolve_run_handoff_target for mapped run
+                target_ok = resolve_run_handoff_target(
+                    "run-mapped", home_override=home, origin="antigravity", data_dir=data_dir
+                )
+                self.assertEqual(target_ok["target_workspace"], str(ws_mapped))
+                self.assertEqual(target_ok["target_project_label"], "sample-app")
+                self.assertEqual(target_ok["target_project_id"], "proj-sample-app")
+
+                # 2) create_manual_acceptance_conversation succeeds via live hub even without env LS
+                with patch.dict(
+                    os.environ,
+                    {
+                        "ANTIGRAVITY_LS_ADDRESS": "",
+                        "ANTIGRAVITY_CSRF_TOKEN": "",
+                        "ANTIGRAVITY_PROJECT_ID": "proj-wrong-env",
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("CASTRUN_DISABLE_NOTIFY", None)
+                    res_ok = create_manual_acceptance_conversation(
+                        "run-mapped",
+                        home_override=home,
+                        origin="antigravity",
+                        handoff_prompt="Manual review prompt",
+                        data_dir=data_dir,
+                    )
+                self.assertTrue(res_ok["ok"], res_ok)
+                self.assertEqual(res_ok["run_id"], "run-mapped")
+                self.assertEqual(res_ok["conversation_id"], "conv-auto-999")
+                self.assertEqual(res_ok["project_id"], "proj-sample-app")
+                self.assertEqual(res_ok["target_project_id"], "proj-sample-app")
+                self.assertEqual(len(_MockLSHandler.captured), 1)
+                body = _MockLSHandler.captured[0]["body"]
+                assert isinstance(body, dict)
+                self.assertEqual(body["projectId"], "proj-sample-app")
+
+                # 3) Unmapped run must NOT fall back to ANTIGRAVITY_PROJECT_ID and must NOT call LS
+                _MockLSHandler.captured = []
+                with patch.dict(
+                    os.environ,
+                    {"ANTIGRAVITY_PROJECT_ID": "proj-unrelated-env"},
+                    clear=False,
+                ):
+                    os.environ.pop("CASTRUN_DISABLE_NOTIFY", None)
+                    res_unmapped = create_manual_acceptance_conversation(
+                        "run-unmapped",
+                        home_override=home,
+                        origin="antigravity",
+                        handoff_prompt="Should not send",
+                        data_dir=data_dir,
+                    )
+                self.assertFalse(res_unmapped["ok"])
+                self.assertEqual(res_unmapped["reason"], "project_id_unresolved")
+                self.assertIsNone(res_unmapped["target_project_id"])
+                self.assertEqual(res_unmapped["target_workspace"], str(ws_unmapped))
+                self.assertEqual(len(_MockLSHandler.captured), 0)
+        finally:
+            live_server.shutdown()
+            live_server.server_close()
+
+    def test_manual_acceptance_conversation_ls_unreachable_vs_other_errors(self) -> None:
+        from castrun.notify import create_manual_acceptance_conversation
+
+        dead_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockLSHandler)
+        dead_port = dead_server.server_address[1]
+        dead_server.server_close()
+
+        _AuthFailLSHandler.status_code = 403
+        _AuthFailLSHandler.echo_csrf = True
+        _AuthFailLSHandler.hits = 0
+        auth_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AuthFailLSHandler)
+        auth_port = auth_server.server_address[1]
+        auth_th = threading.Thread(target=auth_server.serve_forever, daemon=True)
+        auth_th.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                home = root / ".castrun"
+                data_dir = root / "ag-data"
+                data_dir.mkdir(parents=True)
+                ws_mapped = root / "sample-app"
+                ws_mapped.mkdir()
+                self._create_summaries_db(
+                    data_dir,
+                    [("c-1", "proj-sample-app", json.dumps([ws_mapped.as_uri()]), "DESKTOP", 500.0)],
+                )
+
+                store = RunStore(home_override=home, origin="antigravity")
+                plan_ok = PlanSpec(
+                    run_name="mapped-run",
+                    tasks=[TaskSpec(id="t1", prompt="x", workspace=str(ws_mapped))],
+                )
+                route_ok = RouteDecision(
+                    task_id="t1",
+                    track="default",
+                    worker="cursor",
+                    model="auto",
+                    agy_pool=None,
+                    isolation="direct",
+                    reason="test",
+                    workspace_path=str(ws_mapped),
+                    primary_repo=str(ws_mapped),
+                )
+                store.init_run("run-mapped", plan_ok, [route_ok], status="completed", origin="antigravity")
+
+                # 1) No live LS endpoints at all -> ls_unreachable
+                with patch.dict(
+                    os.environ,
+                    {"ANTIGRAVITY_LS_ADDRESS": "", "ANTIGRAVITY_CSRF_TOKEN": ""},
+                    clear=False,
+                ):
+                    os.environ.pop("CASTRUN_DISABLE_NOTIFY", None)
+                    res_no_ep = create_manual_acceptance_conversation(
+                        "run-mapped",
+                        home_override=home,
+                        origin="antigravity",
+                        handoff_prompt="Review",
+                        data_dir=data_dir,
+                    )
+                self.assertFalse(res_no_ep["ok"])
+                self.assertEqual(res_no_ep["reason"], "ls_unreachable")
+                self.assertEqual(res_no_ep["target_project_id"], "proj-sample-app")
+
+                # 2) All candidate endpoints fail with connection refused -> ls_unreachable
+                with patch.dict(
+                    os.environ,
+                    {
+                        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{dead_port}",
+                        "ANTIGRAVITY_CSRF_TOKEN": "dead-csrf-secret",
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("CASTRUN_DISABLE_NOTIFY", None)
+                    res_conn = create_manual_acceptance_conversation(
+                        "run-mapped",
+                        home_override=home,
+                        origin="antigravity",
+                        handoff_prompt="Review",
+                        data_dir=data_dir,
+                    )
+                self.assertFalse(res_conn["ok"])
+                self.assertEqual(res_conn["reason"], "ls_unreachable")
+                self.assertNotIn("dead-csrf-secret", res_conn["error"])
+
+                # 3) All candidate endpoints fail with HTTP 403 -> ls_unreachable
+                with patch.dict(
+                    os.environ,
+                    {
+                        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{auth_port}",
+                        "ANTIGRAVITY_CSRF_TOKEN": "csrf-403-secret",
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("CASTRUN_DISABLE_NOTIFY", None)
+                    res_403 = create_manual_acceptance_conversation(
+                        "run-mapped",
+                        home_override=home,
+                        origin="antigravity",
+                        handoff_prompt="Review",
+                        data_dir=data_dir,
+                    )
+                self.assertFalse(res_403["ok"])
+                self.assertEqual(res_403["reason"], "ls_unreachable")
+                self.assertNotIn("csrf-403-secret", res_403["error"])
+
+                # 4) Non-auth HTTP 500 -> create_conversation_failed
+                _AuthFailLSHandler.status_code = 500
+                with patch.dict(
+                    os.environ,
+                    {
+                        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{auth_port}",
+                        "ANTIGRAVITY_CSRF_TOKEN": "csrf-500-secret",
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("CASTRUN_DISABLE_NOTIFY", None)
+                    res_500 = create_manual_acceptance_conversation(
+                        "run-mapped",
+                        home_override=home,
+                        origin="antigravity",
+                        handoff_prompt="Review",
+                        data_dir=data_dir,
+                    )
+                self.assertFalse(res_500["ok"])
+                self.assertEqual(res_500["reason"], "create_conversation_failed")
+                self.assertIn("HTTP 500", res_500["error"])
+                self.assertNotIn("csrf-500-secret", res_500["error"])
+
+                # 5) CASTRUN_DISABLE_NOTIFY=1 -> disabled
+                with patch.dict(os.environ, {"CASTRUN_DISABLE_NOTIFY": "1"}, clear=False):
+                    res_disabled = create_manual_acceptance_conversation(
+                        "run-mapped",
+                        home_override=home,
+                        origin="antigravity",
+                        handoff_prompt="Review",
+                        data_dir=data_dir,
+                    )
+                self.assertFalse(res_disabled["ok"])
+                self.assertEqual(res_disabled["reason"], "disabled")
+        finally:
+            auth_server.shutdown()
+            auth_server.server_close()
+
+    def test_manifest_antigravity_project_id_legacy_and_round_trip(self) -> None:
+        manifest = RunManifest(
+            run_id="run-pid-rt",
+            run_name="pid-demo",
+            status="queued",
+            created_at="2026-11-26T00:00:00Z",
+            updated_at="2026-11-26T00:00:01Z",
+            plan=PlanSpec(run_name="pid-demo", tasks=[]),
+            origin="antigravity",
+            antigravity_project_id="proj-persisted-123",
+        )
+        data = manifest.to_dict()
+        self.assertEqual(data["antigravity_project_id"], "proj-persisted-123")
+        self.assertEqual(RunManifest.from_dict(data).antigravity_project_id, "proj-persisted-123")
+
+        # Legacy manifest without key -> None
+        legacy = dict(data)
+        legacy.pop("antigravity_project_id")
+        self.assertIsNone(RunManifest.from_dict(legacy).antigravity_project_id)
+
+        # Blank / non-string values normalize to None
+        for bad_val in ("", "   ", 123, ["proj-1"], {"id": "proj-1"}, None):
+            bad_data = dict(data)
+            bad_data["antigravity_project_id"] = bad_val
+            self.assertIsNone(RunManifest.from_dict(bad_data).antigravity_project_id)
+
+    def test_store_init_run_captures_filters_and_preserves_antigravity_project_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / ".castrun"
+            plan = PlanSpec(run_name="pid-store", tasks=[TaskSpec(id="t1", prompt="x", workspace=str(root))])
+            agy_store = RunStore(home_override=home, origin="antigravity")
+
+            # 1) Captures valid ANTIGRAVITY_PROJECT_ID when origin == "antigravity"
+            with patch.dict(os.environ, {"ANTIGRAVITY_PROJECT_ID": "proj-parent-1"}, clear=False):
+                m1 = agy_store.init_run("run-cap-1", plan, [], status="queued")
+            self.assertEqual(m1.antigravity_project_id, "proj-parent-1")
+            self.assertEqual(agy_store.load_manifest("run-cap-1").antigravity_project_id, "proj-parent-1")
+
+            # 2) Preserves persisted antigravity_project_id on second init_run(..., status="running")
+            #    even when child env has no ANTIGRAVITY_PROJECT_ID
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ANTIGRAVITY_PROJECT_ID", None)
+                m1_child_empty = agy_store.init_run("run-cap-1", plan, [], status="running")
+            self.assertEqual(m1_child_empty.antigravity_project_id, "proj-parent-1")
+
+            # 3) Preserves persisted antigravity_project_id even when child env points to another project
+            with patch.dict(os.environ, {"ANTIGRAVITY_PROJECT_ID": "proj-other-child"}, clear=False):
+                m1_child_other = agy_store.init_run("run-cap-1", plan, [], status="running")
+            self.assertEqual(m1_child_other.antigravity_project_id, "proj-parent-1")
+
+            # 4) Explicit valid antigravity_project_id overrides env and existing value
+            with patch.dict(os.environ, {"ANTIGRAVITY_PROJECT_ID": "proj-env-ignored"}, clear=False):
+                m1_explicit = agy_store.init_run(
+                    "run-cap-1", plan, [], status="running", antigravity_project_id="proj-explicit-9"
+                )
+            self.assertEqual(m1_explicit.antigravity_project_id, "proj-explicit-9")
+
+            # 5) Placeholder IDs are never persisted (neither from env nor explicit)
+            for placeholder in ("default-cli-project", "outside-of-project", "   "):
+                with patch.dict(os.environ, {"ANTIGRAVITY_PROJECT_ID": placeholder}, clear=False):
+                    m_ph = agy_store.init_run(
+                        f"run-ph-{abs(hash(placeholder)) % 10000}",
+                        plan,
+                        [],
+                        status="queued",
+                        antigravity_project_id=placeholder,
+                    )
+                self.assertIsNone(m_ph.antigravity_project_id)
+
+            # 6) Non-antigravity origin does not grab ANTIGRAVITY_PROJECT_ID from env
+            cursor_store = RunStore(home_override=home, origin="cursor")
+            with patch.dict(os.environ, {"ANTIGRAVITY_PROJECT_ID": "proj-parent-1"}, clear=False):
+                m_cur = cursor_store.init_run("run-cur-1", plan, [], status="queued")
+            self.assertIsNone(m_cur.antigravity_project_id)
+
+            # 7) Valid ANTIGRAVITY_PROJECT_ID mapped to an unrelated workspace is rejected
+            data_dir = root / "ag-data"
+            data_dir.mkdir()
+            ws_a = root / "sample-app-a"
+            ws_b = root / "sample-app-b"
+            ws_a.mkdir()
+            ws_b.mkdir()
+            self._create_summaries_db(
+                data_dir,
+                [
+                    ("c-a", "proj-app-a", json.dumps([ws_a.as_uri()]), "DESKTOP", 500.0),
+                    ("c-b", "proj-app-b", json.dumps([ws_b.as_uri()]), "DESKTOP", 500.0),
+                ],
+            )
+            plan_a = PlanSpec(run_name="ws-a-run", tasks=[TaskSpec(id="t1", prompt="x", workspace=str(ws_a))])
+            route_a = RouteDecision(
+                task_id="t1",
+                track="default",
+                worker="cursor",
+                model="auto",
+                agy_pool=None,
+                isolation="direct",
+                reason="test",
+                workspace_path=str(ws_a),
+                primary_repo=str(ws_a),
+            )
+            with patch.dict(
+                os.environ,
+                {"ANTIGRAVITY_DATA_DIR": str(data_dir), "ANTIGRAVITY_PROJECT_ID": "proj-app-b"},
+                clear=False,
+            ):
+                m_mismatch = agy_store.init_run("run-mismatch", plan_a, [route_a], status="queued")
+            self.assertIsNone(m_mismatch.antigravity_project_id)
+            self.assertIsNone(agy_store.load_manifest("run-mismatch").antigravity_project_id)
+
+            # Matching workspace ANTIGRAVITY_PROJECT_ID is captured
+            with patch.dict(
+                os.environ,
+                {"ANTIGRAVITY_DATA_DIR": str(data_dir), "ANTIGRAVITY_PROJECT_ID": "proj-app-a"},
+                clear=False,
+            ):
+                m_match = agy_store.init_run("run-match", plan_a, [route_a], status="queued")
+            self.assertEqual(m_match.antigravity_project_id, "proj-app-a")
+
+    def test_engine_run_plan_preserves_persisted_antigravity_project_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / ".castrun"
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+            save_config({**DEFAULT_CONFIG, "default_track": "default"}, home_override=home)
+
+            plan = PlanSpec(
+                run_name="engine-pid-preserve",
+                tasks=[TaskSpec(id="t1", prompt="noop", workspace=str(repo), worker="cursor")],
+            )
+            store = RunStore(home_override=home, origin="antigravity")
+            with patch.dict(os.environ, {"ANTIGRAVITY_PROJECT_ID": "proj-origin-persisted"}, clear=False):
+                queued = store.init_run("run-eng-pid", plan, [], status="queued", origin="antigravity")
+            self.assertEqual(queued.antigravity_project_id, "proj-origin-persisted")
+
+            fake_proc = MagicMock(
+                is_error=False,
+                stalled=False,
+                rate_limited=False,
+                session_id="s-pid",
+                exit_code=0,
+                duration_seconds=0.1,
+                response_text="ok",
+                error_message=None,
+                usage={},
+            )
+
+            async def _fake_exec(*args: object, **kwargs: object) -> object:
+                return fake_proc
+
+            engine = DispatcherEngine(home_override=home, origin="antigravity")
+            with (
+                patch.dict(os.environ, {"ANTIGRAVITY_PROJECT_ID": "proj-child-drift"}, clear=False),
+                patch("castrun.engine.execute_process", side_effect=_fake_exec),
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+            ):
+                done = engine.run_plan(plan, run_id="run-eng-pid", origin="antigravity")
+
+            self.assertEqual(done.antigravity_project_id, "proj-origin-persisted")
+            self.assertEqual(store.load_manifest("run-eng-pid").antigravity_project_id, "proj-origin-persisted")
+
+    def test_create_acceptance_conversation_prefers_manifest_antigravity_project_id(self) -> None:
+        _MockLSHandler.captured = []
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockLSHandler)
+        port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            manifest = RunManifest(
+                run_id="run-manifest-pid",
+                run_name="manifest-pid-demo",
+                status="completed",
+                created_at="2026-11-26T00:00:00Z",
+                updated_at="2026-11-26T00:00:01Z",
+                plan=PlanSpec(run_name="manifest-pid-demo", tasks=[]),
+                origin="antigravity",
+                antigravity_project_id="proj-from-manifest",
+            )
+            env_patch = {
+                "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{port}",
+                "ANTIGRAVITY_CSRF_TOKEN": "csrf-secret",
+                "ANTIGRAVITY_PROJECT_ID": "proj-unrelated-env",
+            }
+            with patch.dict(os.environ, env_patch, clear=False):
+                os.environ.pop("CASTRUN_DISABLE_NOTIFY", None)
+                conv_id, err = create_acceptance_conversation(manifest, "Review manifest pid", DEFAULT_CONFIG)
+            self.assertIsNone(err)
+            self.assertEqual(conv_id, "conv-auto-999")
+            self.assertEqual(len(_MockLSHandler.captured), 1)
+            body = _MockLSHandler.captured[0]["body"]
+            assert isinstance(body, dict)
+            self.assertEqual(body["projectId"], "proj-from-manifest")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

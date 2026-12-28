@@ -1845,6 +1845,167 @@ class TestTimelineAndMcp(unittest.TestCase):
                 self.assertEqual(rc_empty, 0)
                 self.assertNotIn("Token summary:", out_st_empty.getvalue())
 
+    def test_mcp_acceptance_session_and_enriched_handoff(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import mcp.types as types
+        from castrun.mcp_server import _tool_definitions, build_mcp_server
+
+        # 1. app_create_acceptance_session tool definition is app-only with required run_id and optional prompt
+        tools = {t.name: t for t in _tool_definitions()}
+        self.assertIn("app_create_acceptance_session", tools)
+        tool_def = tools["app_create_acceptance_session"]
+        self.assertEqual(tool_def.meta, {"ui": {"visibility": ["app"]}})
+        self.assertEqual(tool_def.input_schema["required"], ["run_id"])
+        self.assertIn("run_id", tool_def.input_schema["properties"])
+        self.assertIn("prompt", tool_def.input_schema["properties"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "sample-app"
+            root.mkdir()
+            home = Path(tmp).resolve() / ".castrun"
+            store = RunStore(home_override=home, origin="antigravity")
+            route = RouteDecision(
+                task_id="t1",
+                track="default",
+                worker="cursor",
+                model="fast-model",
+                agy_pool=None,
+                isolation="direct",
+                reason="test",
+                workspace_path=str(root),
+                primary_repo=str(root),
+            )
+            manifest = store.init_run(
+                "run-acc-1",
+                PlanSpec(run_name="acc-demo", tasks=[TaskSpec(id="t1", prompt="x", workspace=str(root))]),
+                [route],
+                status="completed",
+            )
+            manifest.antigravity_project_id = "proj-sample-123"
+            store.save_manifest(manifest)
+
+            server = build_mcp_server(home_override=home, origin="antigravity")
+            call_handler = server._request_handlers["tools/call"].handler
+            ctx = SimpleNamespace(session=None)
+
+            # 2. app_get_handoff preserves run_id/handoff_prompt and adds target metadata (redacted)
+            fake_secret = "sk-" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"
+            with patch(
+                "castrun.mcp_server.resolve_run_handoff_target",
+                return_value={
+                    "target_workspace": str(root),
+                    "target_project_label": f"sample-app {fake_secret}",
+                    "target_project_id": "proj-sample-123",
+                },
+            ) as mock_target:
+                res_handoff = asyncio.run(
+                    call_handler(
+                        ctx,
+                        types.CallToolRequestParams(
+                            name="app_get_handoff",
+                            arguments={"run_id": "run-acc-1"},
+                        ),
+                    )
+                )
+            self.assertFalse(res_handoff.is_error)
+            mock_target.assert_called_once_with(
+                "run-acc-1",
+                home_override=home,
+                origin="antigravity",
+            )
+            sc = res_handoff.structured_content
+            self.assertEqual(sc["run_id"], "run-acc-1")
+            self.assertIn("run-acc-1", sc["handoff_prompt"])
+            self.assertEqual(sc["target_workspace"], str(root))
+            self.assertEqual(sc["target_project_id"], "proj-sample-123")
+            self.assertNotIn(fake_secret, sc["target_project_label"])
+
+            # 3. app_create_acceptance_session success + optional prompt + secret redaction
+            with patch(
+                "castrun.mcp_server.create_manual_acceptance_conversation",
+                return_value={
+                    "ok": True,
+                    "run_id": "run-acc-1",
+                    "conversation_id": "conv-1",
+                    "project_id": "proj-sample-123",
+                    "target_workspace": str(root),
+                    "target_project_label": f"label {fake_secret}",
+                    "target_project_id": "proj-sample-123",
+                },
+            ) as mock_create:
+                res_ok = asyncio.run(
+                    call_handler(
+                        ctx,
+                        types.CallToolRequestParams(
+                            name="app_create_acceptance_session",
+                            arguments={"run_id": "run-acc-1", "prompt": "custom prompt"},
+                        ),
+                    )
+                )
+            self.assertFalse(res_ok.is_error)
+            mock_create.assert_called_once_with(
+                "run-acc-1",
+                home_override=home,
+                origin="antigravity",
+                handoff_prompt="custom prompt",
+            )
+            self.assertTrue(res_ok.structured_content["ok"])
+            self.assertEqual(res_ok.structured_content["conversation_id"], "conv-1")
+            self.assertNotIn(fake_secret, json.dumps(res_ok.structured_content))
+            self.assertNotIn(fake_secret, res_ok.content[0].text)
+
+            # 4. Structured ok=False (e.g. project_id_unresolved) returns non-error structured payload
+            with patch(
+                "castrun.mcp_server.create_manual_acceptance_conversation",
+                return_value={
+                    "ok": False,
+                    "run_id": "run-acc-1",
+                    "reason": "project_id_unresolved",
+                    "error": f"unresolved {fake_secret}",
+                    "target_workspace": str(root),
+                    "target_project_label": "sample-app",
+                    "target_project_id": None,
+                },
+            ):
+                res_unres = asyncio.run(
+                    call_handler(
+                        ctx,
+                        types.CallToolRequestParams(
+                            name="app_create_acceptance_session",
+                            arguments={"run_id": "run-acc-1"},
+                        ),
+                    )
+                )
+            self.assertFalse(res_unres.is_error)
+            self.assertFalse(res_unres.structured_content["ok"])
+            self.assertEqual(res_unres.structured_content["reason"], "project_id_unresolved")
+            self.assertNotIn(fake_secret, res_unres.structured_content["error"])
+
+            # 5. Invalid run_id and non-string prompt return tool error
+            res_bad_id = asyncio.run(
+                call_handler(
+                    ctx,
+                    types.CallToolRequestParams(
+                        name="app_create_acceptance_session",
+                        arguments={"run_id": "../evil"},
+                    ),
+                )
+            )
+            self.assertTrue(res_bad_id.is_error)
+
+            res_bad_prompt = asyncio.run(
+                call_handler(
+                    ctx,
+                    types.CallToolRequestParams(
+                        name="app_create_acceptance_session",
+                        arguments={"run_id": "run-acc-1", "prompt": 123},
+                    ),
+                )
+            )
+            self.assertTrue(res_bad_prompt.is_error)
+
 
 if __name__ == "__main__":
     unittest.main()

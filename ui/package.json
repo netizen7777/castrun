@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test src/i18n/i18n.test.ts src/helpers.test.ts src/render-core.test.ts src/markdown-reconcile.test.ts src/settings.test.ts src/archive-drawer.test.ts src/office/layout.v2.test.ts src/office/office.test.ts",
+    "test": "node --test src/i18n/i18n.test.ts src/helpers.test.ts src/bridge-handoff.test.ts src/render-core.test.ts src/markdown-reconcile.test.ts src/settings.test.ts src/archive-drawer.test.ts src/office/layout.v2.test.ts src/office/office.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

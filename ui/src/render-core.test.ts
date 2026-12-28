@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import esbuild from 'esbuild';
 import {highlightCode, inferLangFromPath, normalizeLang} from './highlight.ts';
 import {clearCopyStore, copyTextToClipboard, getCopyText, registerCopyText} from './clipboard.ts';
-import {formatRollbackBanner, handoffButtonLabel, parseRollbackRunResult, type HostAppCallbacks, type HostCommand, type MonitorConfig, type MonitorConfigPatch, type MonitorHostBridge, type ReplyTaskPayload, type ReplyTaskResult} from './bridge.ts';
+import {formatRollbackBanner, handoffButtonLabel, parseRollbackRunResult, type HandoffMode, type HandoffOptions, type HandoffResult, type HostAppCallbacks, type HostCommand, type MonitorConfig, type MonitorConfigPatch, type MonitorHostBridge, type ReplyTaskPayload, type ReplyTaskResult} from './bridge.ts';
 import {parseVsCodeHostCommand} from './bridge-vscode.ts';
 import {createAdminHttpBridge} from './bridge-mcp.ts';
 import {DEFAULT_MONITOR_CONFIG, deepMergeMonitorConfig, normalizeMonitorConfig} from './monitor-config.ts';
@@ -2504,8 +2504,23 @@ describe('needs_input monitor banner and interactive card', () => {
     });
     win.requestAnimationFrame = () => 0;
     win.cancelAnimationFrame = () => {};
-    win.setTimeout = setTimeout;
-    win.clearTimeout = clearTimeout;
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    win.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      const id = realSetTimeout(() => {
+        timers.delete(id);
+        fn(...args);
+      }, ms);
+      timers.add(id);
+      return id;
+    }) as typeof setTimeout;
+    win.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+      if (id !== undefined) {
+        timers.delete(id);
+        realClearTimeout(id);
+      }
+    }) as typeof clearTimeout;
     win.innerHeight = 900;
     win.innerWidth = 1280;
     win.location = {protocol: 'https:', hostname: 'localhost', search: ''};
@@ -2538,6 +2553,8 @@ describe('needs_input monitor banner and interactive card', () => {
     return {
       dom,
       restore() {
+        for (const id of timers) realClearTimeout(id);
+        timers.clear();
         (globalThis as Record<string, unknown>).window = savedGlobals.window;
         (globalThis as Record<string, unknown>).document = savedGlobals.document;
         (globalThis as Record<string, unknown>).requestAnimationFrame = savedGlobals.requestAnimationFrame;
@@ -2911,6 +2928,450 @@ describe('needs_input monitor banner and interactive card', () => {
         payload: {abort: true},
       });
     } finally {
+      env.restore();
+      exports.setUiLocale('zh-CN', null);
+    }
+  });
+
+  it('guards cross-workspace handoff with in-flight lock, warn banner + copy fallback, explicit override button, and resets on run switch', async () => {
+    const exports = await loadNeedsInputAppExports();
+    const env = setupLinkedomEnv();
+    const {dom} = env;
+
+    try {
+      exports.initUiI18n('zh-CN');
+      const cfg = normalizeMonitorConfig(
+        deepMergeMonitorConfig(DEFAULT_MONITOR_CONFIG, {
+          appearance: {language: 'zh-CN'},
+          view: {auto_refresh: false, default_tab: 'timeline', default_scope: 'all'},
+          office: {open: false, show_external: false, fps_mode: 'static'},
+        }),
+      );
+
+      let hostCallbacks: HostAppCallbacks = {};
+      let handoffMode: HandoffMode = 'new-session';
+      let handoffCallCount = 0;
+      let getHandoffCallCount = 0;
+      const handoffCalls: Array<{runId: string; prompt: string; options?: HandoffOptions}> = [];
+      const copiedTexts: string[] = [];
+      let copyShouldSucceed = true;
+      const deferredHandoff: {resolve: ((res: HandoffResult) => void) | null} = {resolve: null};
+      let nextHandoffImpl: () => Promise<HandoffResult> = async () => ({
+        ok: true,
+        conversationId: 'conv-1',
+        message: '已在项目「target-app」中新建验收会话（conv-1）。',
+      });
+
+      const runs = [
+        {
+          run_id: 'run-other',
+          run_name: 'Other Workspace Run',
+          status: 'completed',
+          created_at: '2026-12-28T10:00:00Z',
+          updated_at: '2026-12-28T10:05:00Z',
+          runner_alive: false,
+          task_count: 1,
+          completed_count: 1,
+          failed_count: 0,
+          workers: ['codex'],
+          project_key: 'proj-target',
+          project_label: 'target-app',
+          project_path: '/Users/demo/target-app',
+        },
+        {
+          run_id: 'run-host',
+          run_name: 'Host Workspace Run',
+          status: 'completed',
+          created_at: '2026-12-28T09:00:00Z',
+          updated_at: '2026-12-28T09:05:00Z',
+          runner_alive: false,
+          task_count: 1,
+          completed_count: 1,
+          failed_count: 0,
+          workers: ['claude'],
+          project_key: 'proj-host',
+          project_label: 'host-app',
+          project_path: '/Users/demo/host-app',
+        },
+      ];
+
+      const makeDetail = (runId: string, projectKey: string, projectLabel: string, projectPath: string) => ({
+        run_id: runId,
+        run_name: runId === 'run-other' ? 'Other Workspace Run' : 'Host Workspace Run',
+        status: 'completed',
+        runner_pid: null,
+        runner_alive: false,
+        project_key: projectKey,
+        project_label: projectLabel,
+        project_path: projectPath,
+        tasks: [
+          {
+            task_id: 't-1',
+            status: 'completed',
+            worker: 'codex',
+            model: 'gpt-5',
+            track: 'code',
+            isolation: 'worktree',
+            elapsed_seconds: 3,
+            session_id: null,
+            fallback_from: null,
+            changed_files: {},
+            out_of_bounds_files: {},
+            read_repo_violations: {},
+            verify_cmd: null,
+            verify_exit_code: 0,
+            verify_output: '',
+            attempts: [],
+            usage: {},
+            error: null,
+            response_summary: 'done',
+            repo_roots: {},
+            has_diff: false,
+            timeline: [],
+          },
+        ],
+      });
+
+      const details: Record<string, ReturnType<typeof makeDetail>> = {
+        'run-other': makeDetail('run-other', 'proj-target', 'target-app', '/Users/demo/target-app'),
+        'run-host': makeDetail('run-host', 'proj-host', 'host-app', '/Users/demo/host-app'),
+      };
+
+      const mockBridge: MonitorHostBridge = {
+        hostKind: 'antigravity',
+        getHandoffMode: () => handoffMode,
+        async connect(callbacks) {
+          hostCallbacks = callbacks;
+          callbacks.onWorkspaceContext?.({
+            workspaceFile: null,
+            workspaceFolders: ['/Users/demo/host-app'],
+            label: 'host-app',
+            matchedProjectKeys: ['proj-host'],
+            matchedPaths: ['/Users/demo/host-app'],
+          });
+        },
+        async getMonitorConfig() {
+          return cfg;
+        },
+        async callTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === 'app_list_runs') return {runs} as T;
+          if (name === 'app_get_run_detail') return details[String(args.run_id)] as T;
+          if (name === 'app_get_handoff') {
+            getHandoffCallCount += 1;
+            const rid = String(args.run_id);
+            return {
+              handoff_prompt: `accept ${rid}`,
+              target_workspace: rid === 'run-other' ? '/Users/demo/target-app' : '/Users/demo/host-app',
+              target_project_label: rid === 'run-other' ? 'target-app' : 'host-app',
+              target_project_id: rid === 'run-other' ? 'pid-target' : 'pid-host',
+            } as T;
+          }
+          return {} as T;
+        },
+        async openFile() {
+          return {ok: true};
+        },
+        async copyText(text: string) {
+          copiedTexts.push(text);
+          return copyShouldSucceed ? {ok: true} : {ok: false, message: 'denied'};
+        },
+        async performHandoff(runId: string, prompt: string, options?: HandoffOptions) {
+          handoffCallCount += 1;
+          handoffCalls.push({runId, prompt, options});
+          return nextHandoffImpl();
+        },
+      };
+
+      await exports.mountMonitorApp(mockBridge);
+
+      // 1. In-flight lock & cross-workspace mismatch (with copy fallback)
+      nextHandoffImpl = () =>
+        new Promise<HandoffResult>((resolve) => {
+          deferredHandoff.resolve = resolve;
+        });
+
+      const acceptBtn = dom.document.querySelector<HTMLButtonElement>('#btn-accept');
+      assert.ok(acceptBtn, 'accept button should be rendered for completed run');
+      acceptBtn.click();
+      await new Promise((r) => setTimeout(r, 5));
+
+      const creatingBtn = dom.document.querySelector<HTMLButtonElement>('#btn-accept');
+      assert.equal(creatingBtn?.disabled, true, 'accept button must be disabled while handoff is in flight');
+      assert.match(creatingBtn?.textContent || '', /创建中/);
+
+      // Rapid duplicate click while in flight must be ignored
+      creatingBtn?.click();
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(getHandoffCallCount, 1);
+      assert.equal(handoffCallCount, 1);
+      assert.deepEqual(handoffCalls[0], {
+        runId: 'run-other',
+        prompt: 'accept run-other',
+        options: {
+          isSameWorkspace: false,
+          allowHostFallback: false,
+          targetWorkspace: '/Users/demo/target-app',
+          targetProjectLabel: 'target-app',
+          hostProjectLabel: 'host-app',
+        },
+      });
+
+      deferredHandoff.resolve?.({
+        ok: false,
+        workspaceMismatch: true,
+        reason: 'ls_unreachable',
+        targetProjectLabel: 'target-app',
+        message: '无法在目标项目「target-app」直建验收会话（本地服务不可达）；已拦截当前工作区「host-app」误建。',
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.equal(dom.document.querySelector<HTMLButtonElement>('#btn-accept')?.disabled, false);
+      const warnBanner = dom.document.querySelector('.status-banner');
+      assert.ok(warnBanner?.classList.contains('meta-warn'));
+      assert.match(warnBanner?.textContent || '', /target-app/);
+      assert.match(warnBanner?.textContent || '', /host-app/);
+      assert.match(warnBanner?.textContent || '', /复制/);
+      assert.deepEqual(copiedTexts, ['accept run-other']);
+
+      const forceBtn = dom.document.querySelector<HTMLButtonElement>('[data-handoff-force-current]');
+      assert.ok(forceBtn, 'secondary force-current button should appear in new-session mode on mismatch');
+      assert.match(forceBtn.textContent || '', /仍在当前工作区发起/);
+
+      // 2. Switching run resets handoffMismatchRunId (even when switching back)
+      dom.document.querySelector<HTMLElement>('.run-item[data-run-id="run-host"]')?.click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(dom.document.querySelector('[data-handoff-force-current]'), null);
+
+      // Verify same-workspace flag is true on run-host
+      nextHandoffImpl = async () => ({
+        ok: true,
+        conversationId: 'conv-host',
+        message: '已在项目「host-app」中新建验收会话（conv-host）。',
+      });
+      dom.document.querySelector<HTMLButtonElement>('#btn-accept')?.click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(handoffCalls[1].options?.isSameWorkspace, true);
+      assert.equal(handoffCalls[1].options?.allowHostFallback, false);
+      const okBanner = dom.document.querySelector('.status-banner');
+      assert.ok(okBanner?.classList.contains('meta-ok'));
+      assert.match(okBanner?.textContent || '', /host-app/);
+      assert.match(okBanner?.textContent || '', /conv-host/);
+
+      // Switch back to run-other -> mismatch button must stay cleared
+      dom.document.querySelector<HTMLElement>('.run-item[data-run-id="run-other"]')?.click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(dom.document.querySelector('[data-handoff-force-current]'), null);
+
+      // 3. Mismatch with failed clipboard copy falls back to result.message
+      copyShouldSucceed = false;
+      nextHandoffImpl = async () => ({
+        ok: false,
+        workspaceMismatch: true,
+        reason: 'project_id_unresolved',
+        targetProjectLabel: 'target-app',
+        message: '原始拦截提示 target-app vs host-app',
+      });
+      dom.document.querySelector<HTMLButtonElement>('#btn-accept')?.click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.match(dom.document.querySelector('.status-banner')?.textContent || '', /原始拦截提示/);
+      const forceBtn2 = dom.document.querySelector<HTMLButtonElement>('[data-handoff-force-current]');
+      assert.ok(forceBtn2);
+
+      // 4. Explicit secondary confirmation calls performHandoff with allowHostFallback: true and clears button
+      nextHandoffImpl = async () => ({
+        ok: true,
+        message: '已发起新的验收会话。',
+      });
+      forceBtn2.click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(handoffCalls[3].options?.allowHostFallback, true);
+      assert.equal(handoffCalls[3].options?.isSameWorkspace, false);
+      assert.equal(dom.document.querySelector('[data-handoff-force-current]'), null);
+      assert.ok(dom.document.querySelector('.status-banner')?.classList.contains('meta-ok'));
+
+      // 5. Non-mismatch failure sets meta-err banner and does NOT show force-current button
+      nextHandoffImpl = async () => ({
+        ok: false,
+        message: '宿主拒绝发起',
+      });
+      dom.document.querySelector<HTMLButtonElement>('#btn-accept')?.click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(dom.document.querySelector('.status-banner')?.classList.contains('meta-err'));
+      assert.match(dom.document.querySelector('.status-banner')?.textContent || '', /宿主拒绝发起/);
+      assert.equal(dom.document.querySelector('[data-handoff-force-current]'), null);
+
+      // 6. Copy mode defaults to app.banner.handoff_copied when message is absent and never shows force-current
+      handoffMode = 'copy';
+      nextHandoffImpl = async () => ({ok: true});
+      hostCallbacks.onHostCommand?.({type: 'configUpdated', config: cfg});
+      dom.document.querySelector<HTMLButtonElement>('#btn-accept')?.click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(dom.document.querySelector('.status-banner')?.classList.contains('meta-ok'));
+      assert.match(dom.document.querySelector('.status-banner')?.textContent || '', /已复制验收指令/);
+      assert.equal(dom.document.querySelector('[data-handoff-force-current]'), null);
+
+      // Copy mode mismatch also hides force-current button
+      nextHandoffImpl = async () => ({
+        ok: false,
+        workspaceMismatch: true,
+        message: 'mismatch in copy mode',
+      });
+      dom.document.querySelector<HTMLButtonElement>('#btn-accept')?.click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(dom.document.querySelector('[data-handoff-force-current]'), null);
+    } finally {
+      env.restore();
+      exports.setUiLocale('zh-CN', null);
+    }
+  });
+
+  it('falls back to browser clipboard API on workspaceMismatch when bridge.copyText is absent', async () => {
+    const exports = await loadNeedsInputAppExports();
+    const env = setupLinkedomEnv();
+    const {dom} = env;
+    const savedNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const browserCopied: string[] = [];
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        clipboard: {
+          async writeText(text: string) {
+            browserCopied.push(text);
+          },
+        },
+      },
+    });
+
+    try {
+      exports.initUiI18n('zh-CN');
+      const cfg = normalizeMonitorConfig(
+        deepMergeMonitorConfig(DEFAULT_MONITOR_CONFIG, {
+          appearance: {language: 'zh-CN'},
+          view: {auto_refresh: false, default_tab: 'timeline', default_scope: 'all'},
+          office: {open: false, show_external: false, fps_mode: 'static'},
+        }),
+      );
+
+      const mockBridge: MonitorHostBridge = {
+        hostKind: 'antigravity',
+        getHandoffMode: () => 'new-session',
+        async connect(callbacks) {
+          callbacks.onWorkspaceContext?.({
+            workspaceFile: null,
+            workspaceFolders: ['/Users/demo/host-app'],
+            label: 'host-app',
+            matchedProjectKeys: ['proj-host'],
+            matchedPaths: ['/Users/demo/host-app'],
+          });
+        },
+        async getMonitorConfig() {
+          return cfg;
+        },
+        async callTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === 'app_list_runs') {
+            return {
+              runs: [
+                {
+                  run_id: 'run-other',
+                  run_name: 'Other Workspace Run',
+                  status: 'completed',
+                  created_at: '2026-12-28T10:00:00Z',
+                  updated_at: '2026-12-28T10:05:00Z',
+                  runner_alive: false,
+                  task_count: 1,
+                  completed_count: 1,
+                  failed_count: 0,
+                  workers: ['codex'],
+                  project_key: 'proj-target',
+                  project_label: 'target-app',
+                  project_path: '/Users/demo/target-app',
+                },
+              ],
+            } as T;
+          }
+          if (name === 'app_get_run_detail' && args.run_id === 'run-other') {
+            return {
+              run_id: 'run-other',
+              run_name: 'Other Workspace Run',
+              status: 'completed',
+              runner_pid: null,
+              runner_alive: false,
+              project_key: 'proj-target',
+              project_label: 'target-app',
+              project_path: '/Users/demo/target-app',
+              tasks: [
+                {
+                  task_id: 't-1',
+                  status: 'completed',
+                  worker: 'codex',
+                  model: 'gpt-5',
+                  track: 'code',
+                  isolation: 'worktree',
+                  elapsed_seconds: 3,
+                  session_id: null,
+                  fallback_from: null,
+                  changed_files: {},
+                  out_of_bounds_files: {},
+                  read_repo_violations: {},
+                  verify_cmd: null,
+                  verify_exit_code: 0,
+                  verify_output: '',
+                  attempts: [],
+                  usage: {},
+                  error: null,
+                  response_summary: 'done',
+                  repo_roots: {},
+                  has_diff: false,
+                  timeline: [],
+                },
+              ],
+            } as T;
+          }
+          if (name === 'app_get_handoff') {
+            return {
+              handoff_prompt: 'accept run-other via browser clipboard',
+              target_workspace: '/Users/demo/target-app',
+              target_project_label: 'target-app',
+              target_project_id: 'pid-target',
+            } as T;
+          }
+          return {} as T;
+        },
+        async openFile() {
+          return {ok: true};
+        },
+        async performHandoff() {
+          return {
+            ok: false,
+            workspaceMismatch: true,
+            reason: 'ls_unreachable',
+            targetProjectLabel: 'target-app',
+            message: '原始拦截提示',
+          };
+        },
+      };
+
+      await exports.mountMonitorApp(mockBridge);
+      const acceptBtn = dom.document.querySelector<HTMLButtonElement>('#btn-accept');
+      assert.ok(acceptBtn);
+      acceptBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.deepEqual(browserCopied, ['accept run-other via browser clipboard']);
+      const warnBanner = dom.document.querySelector('.status-banner');
+      assert.ok(warnBanner?.classList.contains('meta-warn'));
+      assert.match(warnBanner?.textContent || '', /target-app/);
+      assert.match(warnBanner?.textContent || '', /host-app/);
+      assert.match(warnBanner?.textContent || '', /复制/);
+      assert.ok(dom.document.querySelector('[data-handoff-force-current]'));
+    } finally {
+      if (savedNavDesc) {
+        Object.defineProperty(globalThis, 'navigator', savedNavDesc);
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator;
+      }
       env.restore();
       exports.setUiLocale('zh-CN', null);
     }

@@ -27,6 +27,24 @@ export type HandoffMode = 'new-session' | 'copy' | 'none';
 export type DiffViewMode = 'unified' | 'split';
 export type ScopeMode = 'workspace' | 'all';
 
+export interface HandoffOptions {
+  isSameWorkspace?: boolean;
+  allowHostFallback?: boolean;
+  targetWorkspace?: string;
+  targetProjectLabel?: string;
+  hostProjectLabel?: string;
+}
+
+export interface HandoffResult {
+  ok: boolean;
+  message?: string;
+  conversationId?: string;
+  projectId?: string;
+  targetProjectLabel?: string;
+  reason?: string;
+  workspaceMismatch?: boolean;
+}
+
 export interface WorkspaceContext {
   workspaceFile: string | null;
   workspaceFolders: string[];
@@ -701,7 +719,11 @@ export interface MonitorHostBridge {
   connect(callbacks: HostAppCallbacks): Promise<void>;
   callTool<T>(name: string, args: Record<string, unknown>): Promise<T>;
   openFile(absPath: string): Promise<{ok: boolean; message?: string}>;
-  performHandoff(runId: string, handoffPrompt: string): Promise<{ok: boolean; message?: string}>;
+  performHandoff(
+    runId: string,
+    handoffPrompt: string,
+    options?: HandoffOptions,
+  ): Promise<HandoffResult>;
   copyText?(text: string): Promise<{ok: boolean; message?: string}>;
   openExternal?(url: string): Promise<{ok: boolean; message?: string}>;
   loadViewState?(): PersistedViewState | undefined;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -164,11 +165,64 @@ class RunStore:
         routes: list[RouteDecision],
         status: str = "queued",
         origin: str = "",
+        antigravity_project_id: str | None = None,
     ) -> RunManifest:
+        from .ide_bridge import (
+            _normalize_antigravity_path,
+            _path_containment_prefix_len,
+            is_valid_antigravity_project_id,
+            resolve_antigravity_workspace_folders,
+        )
+
         rdir = self.run_dir(run_id)
         rdir.mkdir(parents=True, exist_ok=True)
         now = utc_now_iso()
         effective_origin = normalize_origin(origin, strict=True) if (origin or "").strip() else self.origin
+
+        effective_project_id: str | None = None
+        if is_valid_antigravity_project_id(antigravity_project_id):
+            effective_project_id = str(antigravity_project_id).strip()
+        else:
+            existing_manifest_path = rdir / "manifest.json"
+            if existing_manifest_path.is_file():
+                try:
+                    existing_data = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
+                    existing_pid = existing_data.get("antigravity_project_id") if isinstance(existing_data, dict) else None
+                    if is_valid_antigravity_project_id(existing_pid):
+                        effective_project_id = str(existing_pid).strip()
+                except Exception:
+                    pass
+            if effective_project_id is None and effective_origin == "antigravity":
+                env_pid = os.environ.get("ANTIGRAVITY_PROJECT_ID")
+                if is_valid_antigravity_project_id(env_pid):
+                    candidate_pid = str(env_pid).strip()
+                    run_workspace_paths: list[str] = []
+                    for route in routes:
+                        p = (route.workspace_path or "").strip()
+                        if p and p not in run_workspace_paths:
+                            run_workspace_paths.append(p)
+                    for task in plan.tasks:
+                        p = (task.workspace or "").strip()
+                        if p and p not in run_workspace_paths:
+                            run_workspace_paths.append(p)
+                    allow_capture = True
+                    if run_workspace_paths:
+                        env_folders = resolve_antigravity_workspace_folders(project_id=candidate_pid)
+                        if env_folders:
+                            norm_run = [
+                                p for p in (_normalize_antigravity_path(x) for x in run_workspace_paths) if p
+                            ]
+                            norm_env = [
+                                p for p in (_normalize_antigravity_path(x) for x in env_folders) if p
+                            ]
+                            allow_capture = any(
+                                _path_containment_prefix_len(rp, ep) > 0
+                                for rp in norm_run
+                                for ep in norm_env
+                            )
+                    if allow_capture:
+                        effective_project_id = candidate_pid
+
         manifest = RunManifest(
             run_id=run_id,
             run_name=plan.run_name,
@@ -179,6 +233,7 @@ class RunStore:
             routes=routes,
             results={},
             origin=effective_origin,
+            antigravity_project_id=effective_project_id,
         )
         atomic_write_json(rdir / "plan.json", plan.to_dict())
         atomic_write_json(rdir / "routes.json", [r.to_dict() for r in routes])

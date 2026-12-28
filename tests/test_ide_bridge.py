@@ -368,6 +368,286 @@ class TestIdeBridge(unittest.TestCase):
         self.assertFalse(err_res["ok"])
         self.assertNotIn(fake_key, err_res["error"])
 
+    def test_app_create_acceptance_session_and_enriched_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "sample-app"
+            root.mkdir()
+            home = Path(tmp).resolve() / ".castrun"
+            store = RunStore(home_override=home, origin="antigravity")
+            route = RouteDecision(
+                task_id="t1",
+                track="default",
+                worker="cursor",
+                model="fast-model",
+                agy_pool=None,
+                isolation="direct",
+                reason="test",
+                workspace_path=str(root),
+                primary_repo=str(root),
+            )
+            manifest = store.init_run(
+                "run-acc-1",
+                PlanSpec(run_name="acc-demo", tasks=[TaskSpec(id="t1", prompt="x", workspace=str(root))]),
+                [route],
+                status="completed",
+            )
+            manifest.antigravity_project_id = "proj-bridge-1"
+            store.save_manifest(manifest)
+
+            fake_secret = "sk-" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"
+
+            # 1. app_get_handoff preserves run_id/handoff_prompt and adds target metadata (redacted)
+            with patch(
+                "castrun.ide_bridge.resolve_run_handoff_target",
+                return_value={
+                    "target_workspace": str(root),
+                    "target_project_label": f"sample-app {fake_secret}",
+                    "target_project_id": "proj-bridge-1",
+                },
+            ) as mock_target:
+                res_handoff = handle_request(
+                    {"id": 21, "method": "app_get_handoff", "params": {"run_id": "run-acc-1"}},
+                    home_override=home,
+                    origin="antigravity",
+                )
+            self.assertTrue(res_handoff["ok"], res_handoff)
+            mock_target.assert_called_once_with(
+                "run-acc-1",
+                home_override=home,
+                origin="antigravity",
+            )
+            data = res_handoff["data"]
+            self.assertEqual(data["run_id"], "run-acc-1")
+            self.assertIn("run-acc-1", data["handoff_prompt"])
+            self.assertEqual(data["target_workspace"], str(root))
+            self.assertEqual(data["target_project_id"], "proj-bridge-1")
+            self.assertNotIn(fake_secret, data["target_project_label"])
+
+            # 2. Missing run_id or non-string prompt -> ok=False
+            res_missing = handle_request(
+                {"id": 22, "method": "app_create_acceptance_session", "params": {}},
+                home_override=home,
+                origin="antigravity",
+            )
+            self.assertFalse(res_missing["ok"])
+            self.assertIn("run_id", res_missing["error"])
+
+            res_bad_prompt = handle_request(
+                {"id": 23, "method": "app_create_acceptance_session", "params": {"run_id": "run-acc-1", "prompt": 42}},
+                home_override=home,
+                origin="antigravity",
+            )
+            self.assertFalse(res_bad_prompt["ok"])
+
+            # 3. Valid RPC call forwards arguments and redacts secrets
+            with patch(
+                "castrun.ide_bridge.create_manual_acceptance_conversation",
+                return_value={
+                    "ok": True,
+                    "run_id": "run-acc-1",
+                    "conversation_id": "conv-bridge-1",
+                    "project_id": "proj-bridge-1",
+                    "target_workspace": str(root),
+                    "target_project_label": f"label {fake_secret}",
+                    "target_project_id": "proj-bridge-1",
+                },
+            ) as mock_create:
+                res_ok = handle_request(
+                    {
+                        "id": 24,
+                        "method": "app_create_acceptance_session",
+                        "params": {"run_id": "run-acc-1", "prompt": "bridge prompt"},
+                    },
+                    home_override=home,
+                    origin="antigravity",
+                )
+            self.assertTrue(res_ok["ok"], res_ok)
+            mock_create.assert_called_once_with(
+                "run-acc-1",
+                home_override=home,
+                origin="antigravity",
+                handoff_prompt="bridge prompt",
+            )
+            self.assertTrue(res_ok["data"]["ok"])
+            self.assertEqual(res_ok["data"]["conversation_id"], "conv-bridge-1")
+            self.assertNotIn(fake_secret, json.dumps(res_ok))
+
+            # 4. Structured ok=False result is returned cleanly with redaction
+            with patch(
+                "castrun.ide_bridge.create_manual_acceptance_conversation",
+                return_value={
+                    "ok": False,
+                    "run_id": "run-acc-1",
+                    "reason": "ls_unreachable",
+                    "error": f"ls down {fake_secret}",
+                    "target_workspace": str(root),
+                    "target_project_label": "sample-app",
+                    "target_project_id": "proj-bridge-1",
+                },
+            ):
+                res_fail = handle_request(
+                    {
+                        "id": 25,
+                        "method": "app_create_acceptance_session",
+                        "params": {"run_id": "run-acc-1"},
+                    },
+                    home_override=home,
+                    origin="antigravity",
+                )
+            self.assertTrue(res_fail["ok"], res_fail)
+            self.assertFalse(res_fail["data"]["ok"])
+            self.assertEqual(res_fail["data"]["reason"], "ls_unreachable")
+            self.assertNotIn(fake_secret, res_fail["data"]["error"])
+
+
+class TestAntigravityProjectResolver(unittest.TestCase):
+    @staticmethod
+    def _create_summaries_db(data_dir: Path, rows: list[tuple[str, str, str, str, float]]) -> Path:
+        import sqlite3
+
+        db_path = data_dir / "conversation_summaries.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    workspace_uris TEXT,
+                    source TEXT,
+                    last_modified_time REAL
+                )
+                """
+            )
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return db_path
+
+    def test_is_valid_antigravity_project_id_filters_placeholders(self) -> None:
+        from castrun.ide_bridge import (
+            INVALID_ANTIGRAVITY_PROJECT_IDS,
+            is_valid_antigravity_project_id,
+        )
+
+        self.assertIn("default-cli-project", INVALID_ANTIGRAVITY_PROJECT_IDS)
+        self.assertIn("outside-of-project", INVALID_ANTIGRAVITY_PROJECT_IDS)
+        self.assertFalse(is_valid_antigravity_project_id(None))
+        self.assertFalse(is_valid_antigravity_project_id(""))
+        self.assertFalse(is_valid_antigravity_project_id("   "))
+        self.assertFalse(is_valid_antigravity_project_id("default-cli-project"))
+        self.assertFalse(is_valid_antigravity_project_id("Default-CLI-Project"))
+        self.assertFalse(is_valid_antigravity_project_id(" outside-of-project "))
+        self.assertTrue(is_valid_antigravity_project_id("proj-sample-app"))
+
+    def test_resolve_antigravity_project_id_filters_cli_and_placeholders(self) -> None:
+        from castrun.ide_bridge import resolve_antigravity_project_id
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            data_dir = root / "ag-data"
+            data_dir.mkdir()
+            ws = root / "sample-app"
+            ws.mkdir()
+            ws_uri = json.dumps([ws.as_uri()])
+
+            self._create_summaries_db(
+                data_dir,
+                [
+                    ("c-cli", "proj-from-cli", ws_uri, "CORTEX_TRAJECTORY_SOURCE_CLI", 900.0),
+                    ("c-def", "default-cli-project", ws_uri, "CORTEX_TRAJECTORY_SOURCE_DESKTOP", 800.0),
+                    ("c-out", "outside-of-project", ws_uri, "CORTEX_TRAJECTORY_SOURCE_DESKTOP", 700.0),
+                    ("c-ok", "proj-desktop-valid", ws_uri, "CORTEX_TRAJECTORY_SOURCE_DESKTOP", 500.0),
+                ],
+            )
+            self.assertEqual(
+                resolve_antigravity_project_id(str(ws), data_dir=data_dir),
+                "proj-desktop-valid",
+            )
+
+    def test_resolve_antigravity_project_id_ranking_tiers_and_mtime_tiebreak(self) -> None:
+        from castrun.ide_bridge import resolve_antigravity_project_id
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            data_dir = root / "ag-data"
+            data_dir.mkdir()
+            parent_dir = root / "org"
+            target_dir = parent_dir / "sample-app"
+            sub_dir = target_dir / "packages" / "web"
+            other_a = parent_dir / "other-a"
+            other_b = parent_dir / "other-b"
+            for d in (sub_dir, other_a, other_b):
+                d.mkdir(parents=True)
+
+            # 1) Tier 3 (exact single-folder) beats Tier 2 (multi-folder) and Tier 1 (parent/child),
+            #    and breaks ties by last_modified_time DESC.
+            self._create_summaries_db(
+                data_dir,
+                [
+                    ("c-tier1", "proj-parent", json.dumps([parent_dir.as_uri()]), "DESKTOP", 999.0),
+                    ("c-tier2", "proj-multi", json.dumps([target_dir.as_uri(), other_a.as_uri()]), "DESKTOP", 998.0),
+                    ("c-tier3-old", "proj-single-old", json.dumps([target_dir.as_uri()]), "DESKTOP", 100.0),
+                    ("c-tier3-new", "proj-single-new", json.dumps([target_dir.as_uri()]), "DESKTOP", 200.0),
+                ],
+            )
+            self.assertEqual(
+                resolve_antigravity_project_id(str(target_dir), data_dir=data_dir),
+                "proj-single-new",
+            )
+
+            # 2) Tier 2 prefers fewer extra folders over newer mtime with more extra folders.
+            (data_dir / "conversation_summaries.db").unlink()
+            self._create_summaries_db(
+                data_dir,
+                [
+                    ("c-tier1", "proj-parent", json.dumps([parent_dir.as_uri()]), "DESKTOP", 999.0),
+                    (
+                        "c-tier2-3folders",
+                        "proj-multi-3",
+                        json.dumps([target_dir.as_uri(), other_a.as_uri(), other_b.as_uri()]),
+                        "DESKTOP",
+                        900.0,
+                    ),
+                    (
+                        "c-tier2-2folders",
+                        "proj-multi-2",
+                        json.dumps([target_dir.as_uri(), other_a.as_uri()]),
+                        "DESKTOP",
+                        100.0,
+                    ),
+                ],
+            )
+            self.assertEqual(
+                resolve_antigravity_project_id(str(target_dir), data_dir=data_dir),
+                "proj-multi-2",
+            )
+
+            # 3) Tier 1 prefers longest matched prefix (closer parent/child).
+            (data_dir / "conversation_summaries.db").unlink()
+            self._create_summaries_db(
+                data_dir,
+                [
+                    ("c-shallow", "proj-root", json.dumps([root.as_uri()]), "DESKTOP", 900.0),
+                    ("c-deeper", "proj-target", json.dumps([target_dir.as_uri()]), "DESKTOP", 100.0),
+                ],
+            )
+            self.assertEqual(
+                resolve_antigravity_project_id(str(sub_dir), data_dir=data_dir),
+                "proj-target",
+            )
+
+    def test_resolve_antigravity_project_id_missing_db_or_unmatched(self) -> None:
+        from castrun.ide_bridge import resolve_antigravity_project_id
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.assertIsNone(resolve_antigravity_project_id("/Users/demo/sample-app", data_dir=root))
+
 
 if __name__ == "__main__":
     unittest.main()

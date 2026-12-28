@@ -1108,6 +1108,173 @@ class TestAdminMonitorApi(unittest.TestCase):
             self.assertEqual(r_disk.json()["focus"]["run_id"], "run-2")
             self.assertNotIn("tab", r_disk.json()["focus"])
 
+    def test_acceptance_session_endpoint_and_enriched_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "sample-app"
+            root.mkdir()
+            home = Path(tmp).resolve() / ".castrun"
+            save_config(DEFAULT_CONFIG, home_override=home)
+
+            store = RunStore(home_override=home, origin="antigravity")
+            route = RouteDecision(
+                task_id="t1",
+                track="default",
+                worker="cursor",
+                model="fast-model",
+                agy_pool=None,
+                isolation="direct",
+                reason="test",
+                workspace_path=str(root),
+                primary_repo=str(root),
+            )
+            manifest = store.init_run(
+                "run-acc-1",
+                PlanSpec(run_name="acc-demo", tasks=[TaskSpec(id="t1", prompt="x", workspace=str(root))]),
+                [route],
+                status="completed",
+            )
+            manifest.antigravity_project_id = "proj-sample-999"
+            store.save_manifest(manifest)
+
+            app = admin_server.create_admin_app(home_override=home, origin="antigravity")
+            client = TestClient(app, base_url="http://127.0.0.1:28891")
+            csrf_headers = {"X-CSRF-Token": app.state.csrf_token}
+            fake_secret = "sk-" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"
+
+            # 1. GET /api/runs/{run_id}/handoff preserves legacy fields and includes target metadata (redacted)
+            with patch(
+                "castrun.admin_server.resolve_run_handoff_target",
+                return_value={
+                    "target_workspace": str(root),
+                    "target_project_label": f"sample-app {fake_secret}",
+                    "target_project_id": "proj-sample-999",
+                },
+            ) as mock_target:
+                r_handoff = client.get("/api/runs/run-acc-1/handoff")
+            self.assertEqual(r_handoff.status_code, 200)
+            mock_target.assert_called_once_with(
+                "run-acc-1",
+                home_override=home,
+                origin="antigravity",
+            )
+            handoff_data = r_handoff.json()
+            self.assertEqual(handoff_data["run_id"], "run-acc-1")
+            self.assertIn("run-acc-1", handoff_data["handoff_prompt"])
+            self.assertEqual(handoff_data["target_workspace"], str(root))
+            self.assertEqual(handoff_data["target_project_id"], "proj-sample-999")
+            self.assertNotIn(fake_secret, handoff_data["target_project_label"])
+
+            # 2. POST /api/runs/{run_id}/acceptance-session enforces CSRF
+            r_no_csrf = client.post("/api/runs/run-acc-1/acceptance-session", json={})
+            self.assertEqual(r_no_csrf.status_code, 403)
+
+            # 3. Invalid JSON, non-object JSON, non-string prompt, invalid run_id / origin -> 400
+            r_bad_json = client.post(
+                "/api/runs/run-acc-1/acceptance-session",
+                content=b"{not-json",
+                headers={**csrf_headers, "Content-Type": "application/json"},
+            )
+            self.assertEqual(r_bad_json.status_code, 400)
+
+            r_list_json = client.post(
+                "/api/runs/run-acc-1/acceptance-session",
+                json=["not-a-dict"],
+                headers=csrf_headers,
+            )
+            self.assertEqual(r_list_json.status_code, 400)
+
+            r_bad_prompt = client.post(
+                "/api/runs/run-acc-1/acceptance-session",
+                json={"prompt": 123},
+                headers=csrf_headers,
+            )
+            self.assertEqual(r_bad_prompt.status_code, 400)
+
+            r_bad_id = client.post(
+                "/api/runs/bad!id/acceptance-session",
+                json={},
+                headers=csrf_headers,
+            )
+            self.assertEqual(r_bad_id.status_code, 400)
+
+            r_bad_origin = client.post(
+                "/api/runs/run-acc-1/acceptance-session?origin=bad!origin",
+                json={},
+                headers=csrf_headers,
+            )
+            self.assertEqual(r_bad_origin.status_code, 400)
+
+            # 4. Missing run or cross-origin run -> 404
+            r_missing = client.post(
+                "/api/runs/run-does-not-exist/acceptance-session",
+                json={},
+                headers=csrf_headers,
+            )
+            self.assertEqual(r_missing.status_code, 404)
+
+            r_cross_origin = client.post(
+                "/api/runs/run-acc-1/acceptance-session?origin=cursor",
+                json={},
+                headers=csrf_headers,
+            )
+            self.assertEqual(r_cross_origin.status_code, 404)
+
+            # 5. Valid POST (empty body & custom prompt) returns 200 with redacted payload
+            with patch(
+                "castrun.admin_server.create_manual_acceptance_conversation",
+                return_value={
+                    "ok": True,
+                    "run_id": "run-acc-1",
+                    "conversation_id": "conv-admin-1",
+                    "project_id": "proj-sample-999",
+                    "target_workspace": str(root),
+                    "target_project_label": f"sample-app {fake_secret}",
+                    "target_project_id": "proj-sample-999",
+                },
+            ) as mock_create:
+                r_empty = client.post(
+                    "/api/runs/run-acc-1/acceptance-session",
+                    headers=csrf_headers,
+                )
+            self.assertEqual(r_empty.status_code, 200)
+            mock_create.assert_called_once_with(
+                "run-acc-1",
+                home_override=home,
+                origin="antigravity",
+                handoff_prompt=None,
+            )
+            self.assertTrue(r_empty.json()["ok"])
+            self.assertEqual(r_empty.json()["conversation_id"], "conv-admin-1")
+            self.assertNotIn(fake_secret, r_empty.text)
+
+            with patch(
+                "castrun.admin_server.create_manual_acceptance_conversation",
+                return_value={
+                    "ok": False,
+                    "run_id": "run-acc-1",
+                    "reason": "project_id_unresolved",
+                    "error": f"cannot resolve {fake_secret}",
+                    "target_workspace": str(root),
+                    "target_project_label": "sample-app",
+                    "target_project_id": None,
+                },
+            ) as mock_unres:
+                r_unres = client.post(
+                    "/api/runs/run-acc-1/acceptance-session",
+                    json={"prompt": "override prompt"},
+                    headers=csrf_headers,
+                )
+            self.assertEqual(r_unres.status_code, 200)
+            mock_unres.assert_called_once_with(
+                "run-acc-1",
+                home_override=home,
+                origin="antigravity",
+                handoff_prompt="override prompt",
+            )
+            self.assertFalse(r_unres.json()["ok"])
+            self.assertEqual(r_unres.json()["reason"], "project_id_unresolved")
+            self.assertNotIn(fake_secret, r_unres.text)
+
 
 if __name__ == "__main__":
     unittest.main()

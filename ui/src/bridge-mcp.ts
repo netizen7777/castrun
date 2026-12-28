@@ -28,6 +28,8 @@ import {
   type ControlState,
   type EventSubscriptionOptions,
   type HandoffMode,
+  type HandoffOptions,
+  type HandoffResult,
   type HostAppCallbacks,
   type MonitorConfig,
   type MonitorConfigPatch,
@@ -103,6 +105,101 @@ async function copyTextInBrowser(text: string): Promise<{ok: boolean; message?: 
     }
   }
   return {ok: false, message: t('bridge.clipboard.browser_unsupported')};
+}
+
+interface AcceptanceSessionResponse {
+  ok?: boolean;
+  conversation_id?: unknown;
+  project_id?: unknown;
+  target_project_label?: unknown;
+  target_project_id?: unknown;
+  reason?: unknown;
+  error?: unknown;
+}
+
+function localizeHandoffReason(reason: string | undefined, error: string | undefined): string {
+  if (reason === 'project_id_unresolved' || reason === 'project_unresolved') {
+    return t('bridge.mcp.handoff_reason_project_unresolved');
+  }
+  if (reason === 'ls_unreachable') {
+    return t('bridge.mcp.handoff_reason_ls_unreachable');
+  }
+  return error?.trim() || reason?.trim() || t('bridge.mcp.handoff_reason_ls_unreachable');
+}
+
+export async function executeMcpHandoff(
+  deps: {
+    callServerTool: <T>(name: string, args: Record<string, unknown>) => Promise<T>;
+    sendHostMessage: (prompt: string) => Promise<unknown>;
+  },
+  runId: string,
+  handoffPrompt: string,
+  options?: HandoffOptions,
+): Promise<HandoffResult> {
+  let backendReason: string | undefined;
+  let backendError: string | undefined;
+  let targetProjectLabel = options?.targetProjectLabel?.trim() || undefined;
+
+  if (options?.allowHostFallback !== true) {
+    try {
+      const res = await deps.callServerTool<AcceptanceSessionResponse | null>(
+        'app_create_acceptance_session',
+        {run_id: runId, prompt: handoffPrompt},
+      );
+      const convId = typeof res?.conversation_id === 'string' ? res.conversation_id.trim() : '';
+      const projId =
+        typeof res?.project_id === 'string' && res.project_id.trim()
+          ? res.project_id.trim()
+          : typeof res?.target_project_id === 'string' && res.target_project_id.trim()
+            ? res.target_project_id.trim()
+            : undefined;
+      const respLabel =
+        typeof res?.target_project_label === 'string' && res.target_project_label.trim()
+          ? res.target_project_label.trim()
+          : undefined;
+      if (respLabel) targetProjectLabel = respLabel;
+
+      if (res?.ok === true && convId) {
+        const project = targetProjectLabel || options?.targetWorkspace?.trim() || projId || runId;
+        return {
+          ok: true,
+          conversationId: convId,
+          ...(projId ? {projectId: projId} : {}),
+          ...(targetProjectLabel ? {targetProjectLabel} : {}),
+          message: t('bridge.mcp.handoff_started_in_project', {project, id: convId}),
+        };
+      }
+      backendReason = typeof res?.reason === 'string' && res.reason.trim() ? res.reason.trim() : undefined;
+      backendError = typeof res?.error === 'string' && res.error.trim() ? res.error.trim() : undefined;
+    } catch (err) {
+      backendReason = 'ls_unreachable';
+      backendError = String(err);
+    }
+  }
+
+  if (options?.isSameWorkspace === true || options?.allowHostFallback === true) {
+    try {
+      await deps.sendHostMessage(handoffPrompt);
+      return {ok: true, message: t('bridge.mcp.handoff_started')};
+    } catch (err) {
+      return {ok: false, message: t('bridge.mcp.handoff_failed', {error: String(err)})};
+    }
+  }
+
+  const target = targetProjectLabel || options?.targetWorkspace?.trim() || runId;
+  const host = options?.hostProjectLabel?.trim() || '—';
+  const reason = backendReason || 'ls_unreachable';
+  return {
+    ok: false,
+    workspaceMismatch: true,
+    reason,
+    ...(targetProjectLabel ? {targetProjectLabel} : {}),
+    message: t('bridge.mcp.handoff_workspace_mismatch', {
+      target,
+      host,
+      reason: localizeHandoffReason(backendReason, backendError),
+    }),
+  };
 }
 
 export function extractOriginFromSearch(search: string | null | undefined): string | null {
@@ -317,6 +414,12 @@ export function createAdminHttpBridge(originOverride?: string | null): MonitorHo
       if (name === 'app_get_handoff') {
         const runId = encodeURIComponent(String(args.run_id ?? ''));
         return apiGetJson<T>(`/api/runs/${runId}/handoff`);
+      }
+      if (name === 'app_create_acceptance_session') {
+        const runId = encodeURIComponent(String(args.run_id ?? ''));
+        const body: Record<string, unknown> = {};
+        if (typeof args.prompt === 'string') body.prompt = args.prompt;
+        return apiPostJson<T>(`/api/runs/${runId}/acceptance-session`, body);
       }
       if (name === 'app_list_external_sessions') {
         const rawAge = args.max_age_seconds;
@@ -563,7 +666,11 @@ export function createAdminHttpBridge(originOverride?: string | null): MonitorHo
     async copyText(text: string): Promise<{ok: boolean; message?: string}> {
       return copyTextInBrowser(text);
     },
-    async performHandoff(_runId: string, handoffPrompt: string): Promise<{ok: boolean; message?: string}> {
+    async performHandoff(
+      _runId: string,
+      handoffPrompt: string,
+      _options?: HandoffOptions,
+    ): Promise<HandoffResult> {
       const res = await copyTextInBrowser(handoffPrompt);
       if (res.ok) {
         return {ok: true, message: t('bridge.admin.handoff_copied')};
@@ -734,17 +841,25 @@ export function createMcpBridge(): MonitorHostBridge {
         return {ok: false, message: t('bridge.mcp.open_file_unsupported', {path: absPath})};
       }
     },
-    async performHandoff(_runId: string, handoffPrompt: string): Promise<{ok: boolean; message?: string}> {
-      try {
-        await app.sendMessage({
-          role: 'user',
-          content: [{type: 'text', text: handoffPrompt}],
-          _meta: {'com.google.antigravity/message': {target: 'new'}},
-        } as never);
-        return {ok: true, message: t('bridge.mcp.handoff_started')};
-      } catch (err) {
-        return {ok: false, message: t('bridge.mcp.handoff_failed', {error: String(err)})};
-      }
+    async performHandoff(
+      runId: string,
+      handoffPrompt: string,
+      options?: HandoffOptions,
+    ): Promise<HandoffResult> {
+      return executeMcpHandoff(
+        {
+          callServerTool: callToolRaw,
+          sendHostMessage: (prompt) =>
+            app.sendMessage({
+              role: 'user',
+              content: [{type: 'text', text: prompt}],
+              _meta: {'com.google.antigravity/message': {target: 'new'}},
+            } as never),
+        },
+        runId,
+        handoffPrompt,
+        options,
+      );
     },
     async openExternal(url: string): Promise<{ok: boolean; message?: string}> {
       if (!/^https?:\/\//i.test(url)) {

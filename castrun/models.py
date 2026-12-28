@@ -538,6 +538,7 @@ class RunManifest:
     round: int = 1
     track_override: bool = False
     after_guidance: str | None = None
+    antigravity_project_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -555,6 +556,7 @@ class RunManifest:
             "round": self.round,
             "track_override": self.track_override,
             "after_guidance": self.after_guidance,
+            "antigravity_project_id": self.antigravity_project_id,
         }
 
     @classmethod
@@ -567,6 +569,12 @@ class RunManifest:
         round_num = int(raw_round) if raw_round is not None else 1
         raw_after = data.get("after_guidance")
         after_guidance = str(raw_after) if raw_after is not None else None
+        raw_agy_pid = data.get("antigravity_project_id")
+        antigravity_project_id = (
+            raw_agy_pid.strip()
+            if isinstance(raw_agy_pid, str) and raw_agy_pid.strip()
+            else None
+        )
         return cls(
             run_id=str(data["run_id"]),
             run_name=str(data["run_name"]),
@@ -584,4 +592,5 @@ class RunManifest:
             round=round_num,
             track_override=bool(data.get("track_override", False)),
             after_guidance=after_guidance,
+            antigravity_project_id=antigravity_project_id,
         )

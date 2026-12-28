@@ -28,6 +28,10 @@ from .monitor_config import (
     reset_monitor_config,
     save_monitor_config,
 )
+from .notify import (
+    create_manual_acceptance_conversation,
+    resolve_run_handoff_target,
+)
 from .origin import normalize_origin, resolve_origin
 from .overlay_hosts import (
     OverlayOwnerLeaseKeeper,
@@ -55,6 +59,7 @@ _REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     "app_get_run_detail": ("run_id",),
     "app_get_task_diff": ("run_id", "task_id"),
     "app_get_handoff": ("run_id",),
+    "app_create_acceptance_session": ("run_id",),
     "app_kill_run": ("run_id",),
     "app_rollback_run": ("run_id",),
     "app_reply_task": ("run_id", "task_id"),
@@ -211,6 +216,77 @@ def _parse_workspace_uris_json(raw: Any) -> list[str]:
     return out
 
 
+INVALID_ANTIGRAVITY_PROJECT_IDS = frozenset({"default-cli-project", "outside-of-project"})
+
+
+def is_valid_antigravity_project_id(project_id: str | None) -> bool:
+    """Return True iff *project_id* is non-empty and not a known placeholder ID."""
+    if not isinstance(project_id, str):
+        return False
+    cleaned = project_id.strip()
+    if not cleaned:
+        return False
+    return cleaned.lower() not in INVALID_ANTIGRAVITY_PROJECT_IDS
+
+
+def _resolve_antigravity_data_dir(data_dir: Path | str | None = None) -> Path:
+    if data_dir is not None:
+        return Path(data_dir).expanduser()
+    env_dir = (os.environ.get("ANTIGRAVITY_DATA_DIR") or "").strip()
+    return Path(env_dir).expanduser() if env_dir else (Path.home() / ".gemini" / "antigravity")
+
+
+def _normalize_antigravity_path(raw: str) -> str:
+    local = _uri_to_local_path(raw)
+    if not local:
+        return ""
+    expanded = os.path.expanduser(local)
+    try:
+        if os.path.exists(expanded):
+            normalized = os.path.realpath(expanded)
+        else:
+            normalized = os.path.normpath(expanded)
+    except OSError:
+        normalized = os.path.normpath(expanded)
+    normalized = normalized.replace("\\", "/")
+    if len(normalized) > 1 and not (len(normalized) == 3 and normalized[1:3] == ":/"):
+        normalized = normalized.rstrip("/")
+    if sys.platform in ("darwin", "win32"):
+        normalized = normalized.casefold()
+    return normalized
+
+
+def _path_containment_prefix_len(a: str, b: str) -> int:
+    """Return matched prefix length if *a* and *b* are equal or parent/child, else 0."""
+    if not a or not b:
+        return 0
+    if a == b:
+        return len(a)
+    if a == "/" and b.startswith("/"):
+        return 1
+    if b == "/" and a.startswith("/"):
+        return 1
+    if b.startswith(a + "/"):
+        return len(a)
+    if a.startswith(b + "/"):
+        return len(b)
+    return 0
+
+
+def _sort_mtime_key(raw: Any) -> tuple[int, float, str]:
+    if isinstance(raw, bool) or raw is None:
+        return (0, 0.0, "")
+    if isinstance(raw, (int, float)):
+        return (1, float(raw), "")
+    text = str(raw).strip()
+    if not text:
+        return (0, 0.0, "")
+    try:
+        return (1, float(text), "")
+    except ValueError:
+        return (0, 0.0, text)
+
+
 def resolve_antigravity_workspace_folders(
     conversation_id: str | None = None,
     project_id: str | None = None,
@@ -223,12 +299,7 @@ def resolve_antigravity_workspace_folders(
     if not conv_id and not proj_id:
         return []
 
-    if data_dir is not None:
-        base_dir = Path(data_dir).expanduser()
-    else:
-        env_dir = (os.environ.get("ANTIGRAVITY_DATA_DIR") or "").strip()
-        base_dir = Path(env_dir).expanduser() if env_dir else (Path.home() / ".gemini" / "antigravity")
-
+    base_dir = _resolve_antigravity_data_dir(data_dir)
     db_path = base_dir / "conversation_summaries.db"
     if not db_path.is_file():
         return []
@@ -266,6 +337,101 @@ def resolve_antigravity_workspace_folders(
             except Exception:
                 pass
     return []
+
+
+def resolve_antigravity_project_id(
+    workspace_paths: str | list[str] | tuple[str, ...],
+    *,
+    data_dir: Path | str | None = None,
+) -> str | None:
+    """Read-only reverse lookup of Antigravity project_id from workspace folder path(s)."""
+    if isinstance(workspace_paths, str):
+        raw_paths = [workspace_paths]
+    elif isinstance(workspace_paths, (list, tuple)):
+        raw_paths = [p for p in workspace_paths if isinstance(p, str)]
+    else:
+        return None
+
+    target_set: set[str] = set()
+    for p in raw_paths:
+        norm = _normalize_antigravity_path(p)
+        if norm:
+            target_set.add(norm)
+    if not target_set:
+        return None
+
+    base_dir = _resolve_antigravity_data_dir(data_dir)
+    db_path = base_dir / "conversation_summaries.db"
+    if not db_path.is_file():
+        return None
+
+    conn: sqlite3.Connection | None = None
+    best_rank: tuple[int, int, tuple[int, float, str]] | None = None
+    best_project_id: str | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.2)
+        cur = conn.cursor()
+        try:
+            rows = cur.execute(
+                "SELECT project_id, workspace_uris, last_modified_time "
+                "FROM conversation_summaries "
+                "WHERE project_id IS NOT NULL AND project_id != '' "
+                "AND workspace_uris IS NOT NULL AND workspace_uris != '' "
+                "AND COALESCE(source, '') != 'CORTEX_TRAJECTORY_SOURCE_CLI'"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = cur.execute(
+                "SELECT project_id, workspace_uris, last_modified_time "
+                "FROM conversation_summaries "
+                "WHERE project_id IS NOT NULL AND project_id != '' "
+                "AND workspace_uris IS NOT NULL AND workspace_uris != ''"
+            ).fetchall()
+
+        for raw_pid, raw_uris, raw_mtime in rows:
+            if not is_valid_antigravity_project_id(raw_pid):
+                continue
+            proj_id = str(raw_pid).strip()
+            raw_folders = _parse_workspace_uris_json(raw_uris)
+            if not raw_folders:
+                continue
+            row_folders: list[str] = []
+            for f in raw_folders:
+                nf = _normalize_antigravity_path(f)
+                if nf and nf not in row_folders:
+                    row_folders.append(nf)
+            if not row_folders:
+                continue
+            row_set = set(row_folders)
+            mtime_key = _sort_mtime_key(raw_mtime)
+
+            rank: tuple[int, int, tuple[int, float, str]] | None = None
+            if len(row_folders) == 1 and row_folders[0] in target_set:
+                rank = (3, 0, mtime_key)
+            elif len(row_folders) > 1 and target_set.issubset(row_set):
+                extra_folders = len(row_set) - len(target_set)
+                rank = (2, -extra_folders, mtime_key)
+            else:
+                best_prefix = 0
+                for t_path in target_set:
+                    for r_path in row_set:
+                        plen = _path_containment_prefix_len(t_path, r_path)
+                        if plen > best_prefix:
+                            best_prefix = plen
+                if best_prefix > 0:
+                    rank = (1, best_prefix, mtime_key)
+
+            if rank is not None and (best_rank is None or rank > best_rank):
+                best_rank = rank
+                best_project_id = proj_id
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return best_project_id
 
 
 def consume_monitor_focus(
@@ -495,15 +661,36 @@ def handle_request(
             )
         elif method == "app_get_handoff":
             _require_params(params, _REQUIRED_PARAMS[method])
-            run_id = str(params["run_id"])
+            run_id = security.validate_safe_id(str(params["run_id"]), label="run_id")
+            prompt = build_handoff(
+                run_id,
+                home_override=home_override,
+                origin=resolved_origin,
+            )
+            target = resolve_run_handoff_target(
+                run_id,
+                home_override=home_override,
+                origin=resolved_origin,
+            )
             data = {
                 "run_id": run_id,
-                "handoff_prompt": build_handoff(
-                    run_id,
-                    home_override=home_override,
-                    origin=resolved_origin,
-                ),
+                "handoff_prompt": prompt,
+                "target_workspace": target.get("target_workspace", ""),
+                "target_project_label": target.get("target_project_label", ""),
+                "target_project_id": target.get("target_project_id"),
             }
+        elif method == "app_create_acceptance_session":
+            _require_params(params, _REQUIRED_PARAMS[method])
+            run_id = security.validate_safe_id(str(params["run_id"]), label="run_id")
+            raw_prompt = params.get("prompt")
+            if raw_prompt is not None and not isinstance(raw_prompt, str):
+                raise ValueError("prompt must be a string")
+            data = create_manual_acceptance_conversation(
+                run_id,
+                home_override=home_override,
+                origin=resolved_origin,
+                handoff_prompt=raw_prompt,
+            )
         elif method == "app_kill_run":
             _require_params(params, _REQUIRED_PARAMS[method])
             data = kill_run_process(
