@@ -1,10 +1,23 @@
 /**
  * Builds a self-contained, zero-dependency IIFE string for CDP injection into
- * Electron/IDE renderer windows. Mounts a Shadow DOM topbar capsule, 360px
- * hover popover (with 38px mini pixel office bar and 4s kill-confirm lock),
- * context menu, host theme detection, and clean update/unmount hooks.
+ * Electron/IDE renderer windows. Mounts a Shadow DOM topbar capsule v2 with
+ * three-tier progressive disclosure:
+ * - Tier 0: sleek topbar pill with tabular-nums, 2px micro-progress bar, 20s doneLatch, and acked failure dot
+ * - Tier 1: idle-silent frosted single-line hover bubble
+ * - Tier 2: click-stable 364px frosted popover with compact header, accordion inline reply (draft memory + replyTask RPC),
+ *           364x76px Canvas miniature pixel-office stage (desks, lounge, gitcat, coffee machine), and deduplicated Run rows with hover inline actions
  */
 
+import { CAPSULE_SPRITES } from './capsule-sprites.mjs';
+import {
+  CHAR_SPRITE_KEYS,
+  MINI_OFFICE_HEIGHT,
+  MINI_OFFICE_WIDTH,
+  assignSpriteVariantKey,
+  computeMiniOfficeStageModel,
+  createMiniOfficeRenderer,
+  inferAgentActivity,
+} from './capsule-mini-office.mjs';
 import {
   BUILTIN_ROLE_ALIASES,
   CAPSULE_MESSAGES,
@@ -15,10 +28,12 @@ import {
   VALID_SLOTS,
   WORKER_COLORS,
   computeCapsuleViewModel,
-  createHoverController,
+  computeFailureSignature,
+  createCapsuleInteractionController,
   formatElapsed,
   mapTaskStatusBubble,
   normalizeOverlayLocale,
+  normalizeRoleKey,
   resolveAnchorPlacement,
   resolveOverlayLocale,
   resolveOverlayRoleLabel,
@@ -32,6 +47,7 @@ export const RPC_BINDING_NAME = '__castrunOverlayRpc';
 export const UPDATE_HOOK_NAME = '__castrunOverlayUpdate';
 export const UNMOUNT_HOOK_NAME = '__castrunOverlayUnmount';
 export const REVEAL_HOOK_NAME = '__castrunOverlayRevealPanel';
+export const REPLY_RESULT_HOOK_NAME = '__castrunOverlayReplyResult';
 
 const STYLESHEET = `
 :host {
@@ -65,37 +81,65 @@ const STYLESHEET = `
 }
 :host([data-theme="light"]) {
   --cr-bg: rgba(255, 255, 255, 0.94);
-  --cr-pill-bg: rgba(15, 23, 42, 0.08);
-  --cr-pill-bg-hover: rgba(15, 23, 42, 0.14);
-  --cr-pill-border: rgba(15, 23, 42, 0.24);
+  --cr-pill-bg: rgba(15, 23, 42, 0.06);
+  --cr-pill-bg-hover: rgba(15, 23, 42, 0.12);
+  --cr-pill-border: rgba(15, 23, 42, 0.14);
   --cr-fg: #1e293b;
   --cr-muted: #475569;
-  --cr-popover-bg: #ffffff;
-  --cr-popover-border: rgba(15, 23, 42, 0.16);
-  --cr-surface: rgba(15, 23, 42, 0.05);
-  --cr-surface-hover: rgba(15, 23, 42, 0.09);
-  --cr-shadow: 0 12px 30px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
-  --cr-floor: rgba(15, 23, 42, 0.12);
+  --cr-popover-bg: rgba(255, 255, 255, 0.96);
+  --cr-glass-bg: rgba(255, 255, 255, 0.86);
+  --cr-popover-border: rgba(15, 23, 42, 0.14);
+  --cr-surface: rgba(15, 23, 42, 0.045);
+  --cr-surface-hover: rgba(15, 23, 42, 0.085);
+  --cr-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
+  --cr-stage-bg: linear-gradient(180deg, rgba(241, 245, 249, 0.82) 0%, rgba(226, 232, 240, 0.72) 100%);
+  --cr-floor: rgba(15, 23, 42, 0.16);
+  --cr-track: rgba(15, 23, 42, 0.12);
+  --cr-input-bg: rgba(255, 255, 255, 0.95);
+  --cr-overflow-active-bg: rgba(219, 234, 254, 0.94);
+  --cr-overflow-active-fg: #1d4ed8;
+  --cr-overflow-active-border: rgba(59, 130, 246, 0.35);
+  --cr-overflow-queued-bg: rgba(241, 245, 249, 0.94);
+  --cr-overflow-queued-fg: #334155;
+  --cr-overflow-queued-border: rgba(100, 116, 139, 0.35);
+  --cr-overflow-done-bg: rgba(220, 252, 231, 0.94);
+  --cr-overflow-done-fg: #15803d;
+  --cr-overflow-done-border: rgba(34, 197, 94, 0.35);
 }
 :host([data-theme="dark"]) {
-  --cr-bg: rgba(24, 24, 27, 0.92);
-  --cr-pill-bg: rgba(255, 255, 255, 0.08);
-  --cr-pill-bg-hover: rgba(255, 255, 255, 0.14);
-  --cr-pill-border: rgba(255, 255, 255, 0.14);
+  --cr-bg: rgba(24, 24, 27, 0.94);
+  --cr-pill-bg: rgba(255, 255, 255, 0.07);
+  --cr-pill-bg-hover: rgba(255, 255, 255, 0.13);
+  --cr-pill-border: rgba(255, 255, 255, 0.13);
   --cr-fg: #e2e8f0;
   --cr-muted: #94a3b8;
-  --cr-popover-bg: #18181b;
+  --cr-popover-bg: rgba(24, 24, 27, 0.96);
+  --cr-glass-bg: rgba(24, 24, 27, 0.84);
   --cr-popover-border: rgba(255, 255, 255, 0.12);
   --cr-surface: rgba(255, 255, 255, 0.05);
   --cr-surface-hover: rgba(255, 255, 255, 0.1);
-  --cr-shadow: 0 14px 34px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.32);
-  --cr-floor: rgba(255, 255, 255, 0.14);
+  --cr-shadow: 0 16px 38px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.34);
+  --cr-stage-bg: linear-gradient(180deg, rgba(30, 41, 59, 0.55) 0%, rgba(15, 23, 42, 0.72) 100%);
+  --cr-floor: rgba(255, 255, 255, 0.16);
+  --cr-track: rgba(255, 255, 255, 0.14);
+  --cr-input-bg: rgba(9, 9, 11, 0.72);
+  --cr-overflow-active-bg: rgba(30, 58, 138, 0.88);
+  --cr-overflow-active-fg: #bfdbfe;
+  --cr-overflow-active-border: rgba(96, 165, 250, 0.45);
+  --cr-overflow-queued-bg: rgba(30, 41, 59, 0.88);
+  --cr-overflow-queued-fg: #e2e8f0;
+  --cr-overflow-queued-border: rgba(148, 163, 184, 0.4);
+  --cr-overflow-done-bg: rgba(20, 83, 45, 0.88);
+  --cr-overflow-done-fg: #bbf7d0;
+  --cr-overflow-done-border: rgba(74, 222, 128, 0.45);
 }
 * {
   box-sizing: border-box;
   -webkit-app-region: no-drag;
   app-region: no-drag;
 }
+
+/* Tier 0: Capsule Pill */
 .cr-capsule {
   position: relative;
   display: inline-flex;
@@ -103,17 +147,18 @@ const STYLESHEET = `
   justify-content: center;
   gap: 5px;
   height: 24px;
-  padding: 0 8px;
+  padding: 0 9px;
   border-radius: 999px;
-  border: none;
+  border: 1px solid var(--cr-pill-border);
   background: var(--cr-pill-bg);
   color: var(--cr-fg);
   font-size: 11px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
   white-space: nowrap;
   outline: none;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 .cr-capsule:hover {
   background: var(--cr-pill-bg-hover);
@@ -122,6 +167,7 @@ const STYLESHEET = `
   width: 28px;
   min-width: 28px;
   padding: 0;
+  border-color: transparent;
   background: transparent;
 }
 .cr-capsule.is-icon:hover {
@@ -129,28 +175,62 @@ const STYLESHEET = `
 }
 .cr-capsule.tone-active {
   background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(59, 130, 246, 0.3);
 }
 .cr-capsule.tone-active:hover {
   background: rgba(59, 130, 246, 0.22);
 }
 .cr-capsule.tone-warn {
   background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.34);
 }
 .cr-capsule.tone-warn:hover {
   background: rgba(245, 158, 11, 0.24);
 }
 .cr-capsule.tone-needs-input {
   background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.42);
 }
 .cr-capsule.tone-needs-input:hover {
   background: rgba(245, 158, 11, 0.26);
 }
 .cr-capsule.tone-bad {
   background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.34);
 }
 .cr-capsule.tone-bad:hover {
   background: rgba(239, 68, 68, 0.24);
 }
+.cr-capsule.tone-ok {
+  background: rgba(34, 197, 94, 0.16);
+  border-color: rgba(34, 197, 94, 0.36);
+}
+.cr-capsule.tone-ok:hover {
+  background: rgba(34, 197, 94, 0.24);
+}
+.cr-progress-track {
+  position: absolute;
+  left: 7px;
+  right: 7px;
+  bottom: 1px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--cr-track);
+  overflow: hidden;
+  pointer-events: none;
+}
+.cr-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #3b82f6;
+  transition: width 220ms ease;
+}
+.cr-progress-fill.tone-needs-input { background: #f59e0b; }
+.cr-progress-fill.tone-ok { background: #22c55e; }
+.cr-progress-fill.tone-warn { background: #f59e0b; }
+.cr-progress-fill.tone-bad { background: #ef4444; }
+
 .cr-logo {
   display: inline-flex;
   align-items: center;
@@ -173,6 +253,7 @@ const STYLESHEET = `
 .cr-dot.tone-needs-input { background: #f59e0b; }
 .cr-dot.tone-needs-input.is-pulsing { animation: cr-pulse 1.5s ease-in-out infinite; }
 .cr-dot.tone-bad { background: #ef4444; animation: none; }
+.cr-dot.tone-ok { background: #22c55e; animation: none; }
 .cr-badge {
   position: absolute;
   top: 2px;
@@ -191,20 +272,72 @@ const STYLESHEET = `
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  font-variant-numeric: tabular-nums;
 }
 .cr-sep {
   opacity: 0.45;
 }
 .cr-seg-warn { color: #f59e0b; }
-.cr-seg-needs-input { color: #f59e0b; font-weight: 600; }
+.cr-seg-needs-input { color: #f59e0b; font-weight: 600; font-variant-numeric: tabular-nums; }
 .cr-seg-bad { color: #ef4444; }
 .cr-seg-info { color: #38bdf8; }
+.cr-seg-ok { color: #22c55e; font-weight: 600; font-variant-numeric: tabular-nums; }
 
+/* Tier 1: Frosted Single-Line Hover Bubble */
+.cr-hover-bubble {
+  position: fixed;
+  max-width: min(320px, calc(100vw - 16px));
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--cr-popover-border);
+  background: var(--cr-popover-bg);
+  color: var(--cr-fg);
+  box-shadow: var(--cr-shadow);
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  z-index: 2147483000;
+}
+.cr-hover-bubble.is-open {
+  display: inline-flex;
+}
+.cr-hover-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+}
+.cr-hover-role {
+  flex-shrink: 0;
+  font-weight: 600;
+  color: var(--cr-fg);
+}
+.cr-hover-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--cr-muted);
+}
+.cr-hover-bubble.tone-needs-input {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.cr-hover-bubble.tone-ok {
+  border-color: rgba(34, 197, 94, 0.45);
+}
+.cr-hover-bubble.tone-failed {
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+/* Tier 2: Click-Stable Popover (~364px) */
 .cr-popover {
   position: fixed;
-  width: 360px;
+  width: 364px;
   max-width: calc(100vw - 16px);
-  border-radius: 10px;
+  border-radius: 11px;
   border: 1px solid var(--cr-popover-border);
   background: var(--cr-popover-bg);
   color: var(--cr-fg);
@@ -214,16 +347,36 @@ const STYLESHEET = `
   display: none;
   flex-direction: column;
   pointer-events: auto;
+  transform-origin: top right;
+}
+@supports (backdrop-filter: blur(16px)) {
+  .cr-hover-bubble,
+  .cr-popover {
+    background: var(--cr-glass-bg);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+  }
 }
 .cr-popover.is-open {
   display: flex;
+  animation: cr-pop-in 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
+.cr-popover[data-motion="static"].is-open {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cr-popover.is-open {
+    animation: none;
+  }
+}
+
+/* Header */
 .cr-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 9px 11px;
+  padding: 8px 11px;
   border-bottom: 1px solid var(--cr-popover-border);
 }
 .cr-header-left {
@@ -247,7 +400,7 @@ const STYLESHEET = `
   font-weight: 500;
   background: var(--cr-surface);
   color: var(--cr-muted);
-  max-width: 110px;
+  max-width: 105px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -263,7 +416,7 @@ const STYLESHEET = `
 .cr-header-right {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
 }
 .cr-icon-btn,
@@ -287,6 +440,10 @@ const STYLESHEET = `
   min-width: 26px;
   padding: 0;
 }
+.cr-icon-btn.is-warn {
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+}
 .cr-icon-btn svg {
   width: 16px;
   height: 16px;
@@ -303,94 +460,14 @@ const STYLESHEET = `
   font-weight: 500;
 }
 
-.cr-mini-office {
-  position: relative;
-  height: 38px;
-  min-height: 38px;
-  max-height: 38px;
-  display: flex;
-  align-items: flex-end;
-  gap: 6px;
-  padding: 4px 10px 5px;
-  background: var(--cr-surface);
-  border-bottom: 1px solid var(--cr-popover-border);
-  overflow-x: auto;
-  overflow-y: hidden;
-}
-.cr-mini-office::after {
-  content: "";
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  bottom: 4px;
-  height: 1px;
-  background: var(--cr-floor);
-  pointer-events: none;
-}
-.cr-agent {
-  position: relative;
-  z-index: 1;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 28px;
-  padding: 2px 6px 2px 4px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--cr-fg);
-  cursor: pointer;
-  flex-shrink: 0;
-}
-.cr-agent:hover {
-  background: var(--cr-surface-hover);
-  border-color: var(--cr-pill-border);
-}
-.cr-agent.is-empty {
-  cursor: default;
-  opacity: 0.78;
-}
-.cr-agent.is-empty:hover {
-  background: transparent;
-  border-color: transparent;
-}
-.cr-pixel-sprite {
-  width: 14px;
-  height: 16px;
-  image-rendering: pixelated;
-  flex-shrink: 0;
-}
-.cr-mini-office[data-motion="normal"] .cr-agent[data-status="running"] .cr-pixel-sprite {
-  animation: cr-bob 0.65s steps(2, end) infinite;
-}
-.cr-mini-office[data-motion="eco"] .cr-agent[data-status="running"] .cr-pixel-sprite {
-  animation: cr-bob 1.8s steps(2, end) infinite;
-}
-.cr-mini-office[data-motion="static"] .cr-pixel-sprite {
-  animation: none !important;
-}
-.cr-bubble {
-  font-size: 10px;
-  line-height: 1;
-  padding: 2px 4px;
-  border-radius: 4px;
-  background: var(--cr-popover-bg);
-  border: 1px solid var(--cr-pill-border);
-  color: var(--cr-muted);
-  white-space: nowrap;
-}
-.cr-agent[data-status="running"] .cr-bubble { color: #60a5fa; border-color: rgba(59, 130, 246, 0.35); }
-.cr-agent[data-status="needs_input"] .cr-bubble { color: #f59e0b; border-color: rgba(245, 158, 11, 0.5); }
-.cr-agent[data-status="failed"] .cr-bubble { color: #f87171; border-color: rgba(239, 68, 68, 0.45); }
-.cr-agent[data-status="queued"] .cr-bubble { color: #fbbf24; border-color: rgba(245, 158, 11, 0.35); }
-
+/* Accordion Needs-Input Section */
 .cr-needs-input-section {
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding: 8px 11px;
-  background: rgba(245, 158, 11, 0.1);
-  border-bottom: 1px solid rgba(245, 158, 11, 0.28);
+  background: rgba(245, 158, 11, 0.09);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.26);
 }
 .cr-needs-input-header {
   display: flex;
@@ -425,58 +502,281 @@ const STYLESHEET = `
   flex-direction: column;
   gap: 5px;
 }
-.cr-needs-input-item {
+.cr-ni-card {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  width: 100%;
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(245, 158, 11, 0.32);
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 158, 11, 0.36);
   background: var(--cr-popover-bg);
-  color: var(--cr-fg);
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease;
 }
-.cr-needs-input-item:hover {
-  background: var(--cr-surface-hover);
-  border-color: rgba(245, 158, 11, 0.6);
-}
-.cr-needs-input-item-top {
+.cr-ni-card-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
-.cr-needs-input-item-label {
+.cr-ni-meta {
   font-size: 11px;
   font-weight: 600;
+  color: var(--cr-fg);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cr-needs-input-cta {
+.cr-ni-detail-btn {
+  border: none;
+  background: transparent;
+  color: #f59e0b;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.cr-ni-detail-btn:hover {
+  background: rgba(245, 158, 11, 0.14);
+}
+.cr-ni-question {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--cr-fg);
+  line-height: 1.4;
+  word-break: break-word;
+}
+.cr-ni-context {
+  font-size: 11px;
+  color: var(--cr-muted);
+  line-height: 1.35;
+  word-break: break-word;
+}
+.cr-ni-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.cr-ni-opt-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--cr-pill-border);
+  background: var(--cr-surface);
+  color: var(--cr-fg);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.cr-ni-opt-btn:hover:not(:disabled) {
+  background: var(--cr-surface-hover);
+  border-color: rgba(245, 158, 11, 0.5);
+}
+.cr-ni-opt-btn.is-recommended {
+  border-color: rgba(245, 158, 11, 0.6);
+  background: rgba(245, 158, 11, 0.14);
+  color: #f59e0b;
+}
+.cr-ni-opt-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.cr-ni-form {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.cr-ni-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--cr-pill-border);
+  background: var(--cr-input-bg);
+  color: var(--cr-fg);
+  font-size: 11px;
+  font-family: inherit;
+  outline: none;
+  user-select: text;
+}
+.cr-ni-input:focus {
+  border-color: rgba(245, 158, 11, 0.65);
+}
+.cr-ni-input:disabled {
+  opacity: 0.55;
+}
+.cr-ni-send-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.18);
+  color: #f59e0b;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.cr-ni-send-btn:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.28);
+}
+.cr-ni-send-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.cr-ni-feedback {
+  font-size: 10px;
+  line-height: 1.3;
+}
+.cr-ni-feedback.is-ok { color: #22c55e; }
+.cr-ni-feedback.is-err { color: #ef4444; }
+.cr-ni-collapsed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.25);
+  background: var(--cr-popover-bg);
+  color: var(--cr-fg);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.cr-ni-collapsed:hover {
+  background: var(--cr-surface-hover);
+  border-color: rgba(245, 158, 11, 0.5);
+}
+.cr-ni-collapsed-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--cr-muted);
+}
+.cr-ni-collapsed-role {
+  font-weight: 600;
+  color: var(--cr-fg);
+  margin-right: 4px;
+}
+.cr-ni-expand-tag {
   font-size: 10px;
   font-weight: 600;
   color: #f59e0b;
   flex-shrink: 0;
 }
-.cr-needs-input-question {
-  font-size: 11px;
-  color: var(--cr-muted);
+
+/* 364x76px Miniature Pixel-Office Canvas Stage */
+.cr-stage-wrap {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--cr-popover-border);
+  background: var(--cr-stage-bg);
+}
+.cr-stage {
+  position: relative;
+  width: 100%;
+  height: 76px;
+  min-height: 76px;
+  max-height: 76px;
+  padding: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
+}
+.cr-office-canvas {
+  display: block;
+  width: 100%;
+  height: 76px;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  cursor: default;
+}
+.cr-stage-flash {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: rgba(96, 165, 250, 0.24);
+  opacity: 0;
+  transition: opacity 160ms ease;
+  z-index: 3;
+}
+.cr-stage.is-flash .cr-stage-flash {
+  opacity: 1;
+}
+.cr-stage-overflow {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  pointer-events: none;
+  z-index: 2;
+}
+.cr-stage-overflow-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid transparent;
   white-space: nowrap;
 }
+.cr-stage-overflow-pill.is-active {
+  background: var(--cr-overflow-active-bg);
+  color: var(--cr-overflow-active-fg);
+  border-color: var(--cr-overflow-active-border);
+}
+.cr-stage-overflow-pill.is-queued {
+  background: var(--cr-overflow-queued-bg);
+  color: var(--cr-overflow-queued-fg);
+  border-color: var(--cr-overflow-queued-border);
+}
+.cr-stage-overflow-pill.is-done {
+  background: var(--cr-overflow-done-bg);
+  color: var(--cr-overflow-done-fg);
+  border-color: var(--cr-overflow-done-border);
+}
+.cr-stage-hit-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+}
+.cr-stage-hotspot {
+  position: absolute;
+  border: none;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  pointer-events: none;
+}
+.cr-stage-caption {
+  padding: 4px 11px 6px;
+  font-size: 10px;
+  color: var(--cr-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
+/* Deduplicated Run List */
 .cr-runs {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px 11px;
-  max-height: 220px;
+  gap: 5px;
+  padding: 8px 10px 9px;
+  max-height: 230px;
   overflow-y: auto;
 }
 .cr-runs-empty {
@@ -485,68 +785,41 @@ const STYLESHEET = `
   color: var(--cr-muted);
   font-size: 11px;
 }
-.cr-run-card {
+.cr-run-row-card {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   padding: 7px 8px;
   border-radius: 7px;
   background: var(--cr-surface);
   border: 1px solid transparent;
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
-.cr-run-card:hover {
+.cr-run-row-card:hover,
+.cr-run-row-card.is-armed {
   border-color: var(--cr-pill-border);
+  background: var(--cr-surface-hover);
 }
-.cr-run-row {
+.cr-run-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  min-height: 20px;
+}
+.cr-run-main-btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
   border: none;
   background: transparent;
   color: inherit;
   padding: 0;
-  width: 100%;
   text-align: left;
   cursor: pointer;
-}
-.cr-run-name {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.cr-run-meta {
-  font-size: 10px;
-  color: var(--cr-muted);
-  flex-shrink: 0;
-  font-variant-numeric: tabular-nums;
-}
-.cr-task-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.cr-task-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
-  border-radius: 5px;
-  border: 1px solid var(--cr-pill-border);
-  background: var(--cr-popover-bg);
-  color: var(--cr-fg);
-  font-size: 10px;
-  cursor: pointer;
-  max-width: 100%;
-}
-.cr-task-chip:hover {
-  background: var(--cr-surface-hover);
 }
 .cr-worker-dot {
   width: 6px;
@@ -554,65 +827,106 @@ const STYLESHEET = `
   border-radius: 50%;
   flex-shrink: 0;
 }
-
-.cr-actions {
+.cr-run-name-text {
+  font-size: 12px;
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cr-ws-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 15px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.16);
+  color: #60a5fa;
+  font-size: 9px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.cr-run-right {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 8px 11px;
-  border-top: 1px solid var(--cr-popover-border);
-  background: var(--cr-surface);
+  gap: 4px;
+  flex-shrink: 0;
 }
-.cr-actions-group {
-  display: flex;
+.cr-run-meta {
+  font-size: 10px;
+  color: var(--cr-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cr-run-actions {
+  display: none;
   align-items: center;
-  gap: 6px;
+  gap: 3px;
 }
-.cr-btn {
+.cr-run-row-card:hover .cr-run-actions,
+.cr-run-row-card.is-armed .cr-run-actions {
+  display: inline-flex;
+}
+.cr-run-row-card:hover .cr-run-meta,
+.cr-run-row-card.is-armed .cr-run-meta {
+  display: none;
+}
+.cr-mini-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: 6px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
   border: 1px solid var(--cr-pill-border);
   background: var(--cr-popover-bg);
   color: var(--cr-fg);
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
 }
-.cr-btn:hover:not(:disabled) {
+.cr-mini-btn:hover {
   background: var(--cr-surface-hover);
 }
-.cr-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
+.cr-mini-btn.is-copied {
+  border-color: rgba(34, 197, 94, 0.55);
+  color: #22c55e;
 }
-.cr-btn.is-warn {
-  border-color: rgba(245, 158, 11, 0.55);
-  color: #f59e0b;
-}
-.cr-btn.is-danger {
-  border-color: rgba(239, 68, 68, 0.5);
+.cr-mini-btn.is-danger {
+  border-color: rgba(239, 68, 68, 0.45);
   color: #f87171;
 }
-.cr-btn.is-danger-armed {
+.cr-mini-btn.is-danger-armed {
   background: #dc2626;
   border-color: #dc2626;
   color: #ffffff;
 }
-.cr-btn.is-copied {
-  border-color: rgba(34, 197, 94, 0.55);
-  color: #22c55e;
+.cr-run-bar-track {
+  width: 100%;
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--cr-track);
+  overflow: hidden;
+}
+.cr-run-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #3b82f6;
+}
+.cr-run-sub {
+  font-size: 10px;
+  color: var(--cr-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
+/* Context Menu */
 .cr-context-menu {
   position: fixed;
-  min-width: 148px;
+  min-width: 152px;
   padding: 4px;
   border-radius: 8px;
   border: 1px solid var(--cr-popover-border);
@@ -651,10 +965,9 @@ const STYLESHEET = `
   0%, 100% { opacity: 1; }
   50% { opacity: 0.4; }
 }
-@keyframes cr-bob {
-  0% { transform: translateY(0); }
-  50% { transform: translateY(-2px); }
-  100% { transform: translateY(0); }
+@keyframes cr-pop-in {
+  0% { opacity: 0; transform: translateY(-4px) scale(0.97); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
 }
 `;
 
@@ -675,16 +988,26 @@ export function buildInjectScript(initialOptions = {}) {
     `const USAGE_MONITOR_SELECTOR = ${JSON.stringify(USAGE_MONITOR_SELECTOR)};`,
     `const PEER_CAPSULE_SELECTORS = ${JSON.stringify(PEER_CAPSULE_SELECTORS)};`,
     `const TITLEBAR_SELECTORS = ${JSON.stringify(TITLEBAR_SELECTORS)};`,
+    `const CAPSULE_SPRITES = ${JSON.stringify(CAPSULE_SPRITES)};`,
+    `const MINI_OFFICE_WIDTH = ${JSON.stringify(MINI_OFFICE_WIDTH)};`,
+    `const MINI_OFFICE_HEIGHT = ${JSON.stringify(MINI_OFFICE_HEIGHT)};`,
+    `const CHAR_SPRITE_KEYS = ${JSON.stringify(CHAR_SPRITE_KEYS)};`,
     formatElapsed.toString(),
     resolveWorkerColor.toString(),
     normalizeOverlayLocale.toString(),
     resolveOverlayLocale.toString(),
     tCapsule.toString(),
+    normalizeRoleKey.toString(),
+    computeFailureSignature.toString(),
     resolveOverlayRoleLabel.toString(),
     mapTaskStatusBubble.toString(),
     computeCapsuleViewModel.toString(),
-    createHoverController.toString(),
+    createCapsuleInteractionController.toString(),
     resolveAnchorPlacement.toString(),
+    assignSpriteVariantKey.toString(),
+    inferAgentActivity.toString(),
+    computeMiniOfficeStageModel.toString(),
+    createMiniOfficeRenderer.toString(),
   ].join('\n');
 
   return `(() => {
@@ -695,6 +1018,7 @@ export function buildInjectScript(initialOptions = {}) {
   const UPDATE_NAME = ${JSON.stringify(UPDATE_HOOK_NAME)};
   const UNMOUNT_NAME = ${JSON.stringify(UNMOUNT_HOOK_NAME)};
   const REVEAL_NAME = ${JSON.stringify(REVEAL_HOOK_NAME)};
+  const REPLY_RESULT_NAME = ${JSON.stringify(REPLY_RESULT_HOOK_NAME)};
   const INITIAL_OPTIONS = ${safeInit};
   const CSS_TEXT = ${JSON.stringify(STYLESHEET)};
 
@@ -731,76 +1055,6 @@ export function buildInjectScript(initialOptions = {}) {
     }
     return typeof nav.language === 'string' ? nav.language : '';
   }
-
-  let currentSnapshot = INITIAL_OPTIONS.snapshot || { origin: INITIAL_OPTIONS.origin || 'local' };
-  let currentConfig = INITIAL_OPTIONS.config || null;
-  let currentVm = computeCapsuleViewModel(currentSnapshot, currentConfig, {
-    hostLang: readHostLanguage(),
-  });
-  let currentPlacement = null;
-  let lastPayloadSignature = '';
-  let contextMenuOpen = false;
-  let lastMenuPos = { x: undefined, y: undefined };
-  let copiedFeedback = false;
-  let copiedTimer = null;
-  let reconcileTimer = null;
-  let unmounted = false;
-  let revealInFlight = false;
-  let lastWorkspaceHintSig = '';
-  let routeSyncTimer = null;
-  let origPushState = null;
-  let origReplaceState = null;
-
-  function t(key, params) {
-    return tCapsule(currentVm.locale, key, params);
-  }
-
-  const host = document.createElement('div');
-  host.id = ROOT_ID;
-  host.setAttribute('data-castrun-overlay', 'true');
-  host.style.webkitAppRegion = 'no-drag';
-
-  const shadow = host.attachShadow({ mode: 'open' });
-  const styleEl = document.createElement('style');
-  styleEl.textContent = CSS_TEXT;
-  shadow.appendChild(styleEl);
-
-  const portalHost = document.createElement('div');
-  portalHost.id = PORTAL_ID;
-  portalHost.setAttribute('data-castrun-overlay', 'true');
-  portalHost.setAttribute('data-portal', 'true');
-  portalHost.style.position = 'fixed';
-  portalHost.style.top = '0';
-  portalHost.style.left = '0';
-  portalHost.style.width = '0';
-  portalHost.style.height = '0';
-  portalHost.style.overflow = 'visible';
-  portalHost.style.pointerEvents = 'none';
-  portalHost.style.zIndex = '2147483647';
-  portalHost.style.webkitAppRegion = 'no-drag';
-
-  const portalShadow = portalHost.attachShadow({ mode: 'open' });
-  const portalStyleEl = document.createElement('style');
-  portalStyleEl.textContent = CSS_TEXT;
-  portalShadow.appendChild(portalStyleEl);
-
-  const triggerBtn = document.createElement('button');
-  triggerBtn.type = 'button';
-  triggerBtn.className = 'cr-capsule';
-  triggerBtn.setAttribute('aria-label', t('aria_capsule'));
-
-  const popoverEl = document.createElement('div');
-  popoverEl.className = 'cr-popover';
-  popoverEl.setAttribute('role', 'dialog');
-  popoverEl.setAttribute('aria-label', t('aria_popover'));
-
-  const menuEl = document.createElement('div');
-  menuEl.className = 'cr-context-menu';
-  menuEl.setAttribute('role', 'menu');
-
-  shadow.appendChild(triggerBtn);
-  portalShadow.appendChild(popoverEl);
-  portalShadow.appendChild(menuEl);
 
   function readHostWorkspaceHint() {
     const hint = {};
@@ -843,6 +1097,159 @@ export function buildInjectScript(initialOptions = {}) {
     }
     return hint;
   }
+
+  let currentSnapshot = INITIAL_OPTIONS.snapshot || { origin: INITIAL_OPTIONS.origin || 'local' };
+  let currentConfig = INITIAL_OPTIONS.config || null;
+  let doneLatch = null;
+  let doneLatchTimer = null;
+  let acknowledgedFailureSig = '';
+  let prevHadActiveRun = false;
+  let lastActiveRunMeta = null;
+
+  function buildRuntimeOpts() {
+    return {
+      hostLang: readHostLanguage(),
+      nowMs: Date.now(),
+      doneLatch,
+      acknowledgedFailureSig,
+      workspaceHint: readHostWorkspaceHint(),
+    };
+  }
+
+  let currentVm = computeCapsuleViewModel(currentSnapshot, currentConfig, buildRuntimeOpts());
+  if (currentVm.activeCount > 0) {
+    prevHadActiveRun = true;
+    const firstActive = currentVm.runs.find((r) => r.isActive) || currentVm.runs[0] || null;
+    lastActiveRunMeta = firstActive
+      ? {
+          runId: firstActive.runId,
+          runName: firstActive.runName,
+          completedCount: firstActive.completedCount,
+          totalCount: firstActive.taskCount,
+        }
+      : {
+          runId: currentVm.activeRunId || '',
+          runName: '',
+          completedCount: currentVm.completedTasks,
+          totalCount: currentVm.totalTasks,
+        };
+  }
+
+  let currentPlacement = null;
+  let lastPayloadSignature = '';
+  let contextMenuOpen = false;
+  let lastMenuPos = { x: undefined, y: undefined };
+  let copiedRunId = null;
+  let copiedTimer = null;
+  let reconcileTimer = null;
+  let unmounted = false;
+  let revealInFlight = false;
+  let lastWorkspaceHintSig = '';
+  let routeSyncTimer = null;
+  let origPushState = null;
+  let origReplaceState = null;
+  let lastTriggerClickAt = 0;
+  let suppressPopoverRender = false;
+  let currentHostTheme = 'dark';
+  let miniOfficeCtrl = null;
+  let stageWrapEl = null;
+  let stageEl = null;
+  let officeCanvasEl = null;
+  let stageOverflowEl = null;
+  let stageHitLayerEl = null;
+  let stageFlashEl = null;
+  let stageCaptionEl = null;
+  let defaultStageCaption = '';
+  let hoverStageCaption = '';
+  let lastHoverHitKey = '';
+  let tempStageCaption = '';
+  let tempCaptionTimer = null;
+  let stageFlashTimer = null;
+  let replySeq = 0;
+  const pendingReplies = Object.create(null);
+  const replyStateByKey = Object.create(null);
+  const replyOkTimers = new Set();
+
+  function t(key, params) {
+    return tCapsule(currentVm.locale, key, params);
+  }
+
+  function clearDoneLatch() {
+    if (doneLatchTimer !== null) {
+      clearTimeout(doneLatchTimer);
+      doneLatchTimer = null;
+    }
+    if (doneLatch !== null) {
+      doneLatch = null;
+      return true;
+    }
+    return false;
+  }
+
+  function acknowledgeAlerts() {
+    let changed = clearDoneLatch();
+    if (currentVm.failureSignature && acknowledgedFailureSig !== currentVm.failureSignature) {
+      acknowledgedFailureSig = currentVm.failureSignature;
+      changed = true;
+    }
+    if (changed) {
+      currentVm = computeCapsuleViewModel(currentSnapshot, currentConfig, buildRuntimeOpts());
+      renderTrigger();
+      renderHoverBubble();
+    }
+  }
+
+  const host = document.createElement('div');
+  host.id = ROOT_ID;
+  host.setAttribute('data-castrun-overlay', 'true');
+  host.style.webkitAppRegion = 'no-drag';
+
+  const shadow = host.attachShadow({ mode: 'open' });
+  const styleEl = document.createElement('style');
+  styleEl.textContent = CSS_TEXT;
+  shadow.appendChild(styleEl);
+
+  const portalHost = document.createElement('div');
+  portalHost.id = PORTAL_ID;
+  portalHost.setAttribute('data-castrun-overlay', 'true');
+  portalHost.setAttribute('data-portal', 'true');
+  portalHost.style.position = 'fixed';
+  portalHost.style.top = '0';
+  portalHost.style.left = '0';
+  portalHost.style.width = '0';
+  portalHost.style.height = '0';
+  portalHost.style.overflow = 'visible';
+  portalHost.style.pointerEvents = 'none';
+  portalHost.style.zIndex = '2147483647';
+  portalHost.style.webkitAppRegion = 'no-drag';
+
+  const portalShadow = portalHost.attachShadow({ mode: 'open' });
+  const portalStyleEl = document.createElement('style');
+  portalStyleEl.textContent = CSS_TEXT;
+  portalShadow.appendChild(portalStyleEl);
+
+  const triggerBtn = document.createElement('button');
+  triggerBtn.type = 'button';
+  triggerBtn.className = 'cr-capsule';
+  triggerBtn.setAttribute('aria-label', t('aria_capsule'));
+
+  const hoverBubbleEl = document.createElement('div');
+  hoverBubbleEl.className = 'cr-hover-bubble';
+  hoverBubbleEl.setAttribute('role', 'status');
+
+  const popoverEl = document.createElement('div');
+  popoverEl.className = 'cr-popover';
+  popoverEl.setAttribute('role', 'dialog');
+  popoverEl.setAttribute('aria-label', t('aria_popover'));
+
+  const menuEl = document.createElement('div');
+  menuEl.className = 'cr-context-menu';
+  menuEl.setAttribute('role', 'menu');
+
+  shadow.appendChild(triggerBtn);
+  portalShadow.appendChild(hoverBubbleEl);
+  portalShadow.appendChild(popoverEl);
+  portalShadow.appendChild(menuEl);
 
   function callRpc(payload) {
     const fn = window[RPC_NAME];
@@ -987,6 +1394,8 @@ export function buildInjectScript(initialOptions = {}) {
     } catch (_err) {
       theme = 'dark';
     }
+    const prevTheme = currentHostTheme;
+    currentHostTheme = theme;
     host.setAttribute('data-theme', theme);
     portalHost.setAttribute('data-theme', theme);
     const trimmedFg = hostFg ? hostFg.trim() : '';
@@ -1000,6 +1409,14 @@ export function buildInjectScript(initialOptions = {}) {
     } else {
       host.style.removeProperty('--cr-fg');
       portalHost.style.removeProperty('--cr-fg');
+    }
+    if (
+      prevTheme !== theme &&
+      miniOfficeCtrl &&
+      typeof interactionCtrl !== 'undefined' &&
+      interactionCtrl.getState().tier2Open
+    ) {
+      miniOfficeCtrl.renderFrame();
     }
   }
 
@@ -1126,8 +1543,11 @@ export function buildInjectScript(initialOptions = {}) {
     const moved = mountHostElement(currentVm.position);
     if (moved) {
       detectHostTheme();
-      if (hoverCtrl.getState().open) {
-        positionFloatingEl(popoverEl, 360);
+      const st = interactionCtrl.getState();
+      if (st.tier2Open) {
+        positionFloatingEl(popoverEl, 364);
+      } else if (st.tier1Open) {
+        positionFloatingEl(hoverBubbleEl, 300);
       }
     }
     syncHostWorkspaceContextIfChanged(false);
@@ -1226,6 +1646,27 @@ export function buildInjectScript(initialOptions = {}) {
     return span;
   }
 
+  function createPauseToggleSvg(isPaused) {
+    const svg = createSvgEl('svg', {
+      width: '16',
+      height: '16',
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '2',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    });
+    if (isPaused) {
+      svg.appendChild(createSvgEl('polygon', { points: '6 4 20 12 6 20 6 4' }));
+    } else {
+      svg.appendChild(createSvgEl('rect', { x: '6', y: '4', width: '4', height: '16' }));
+      svg.appendChild(createSvgEl('rect', { x: '14', y: '4', width: '4', height: '16' }));
+    }
+    return svg;
+  }
+
   function createSettingsIconSvg() {
     const svg = createSvgEl('svg', {
       width: '16',
@@ -1249,30 +1690,23 @@ export function buildInjectScript(initialOptions = {}) {
     return svg;
   }
 
-  function createPixelAgentSvg(color) {
-    const wrapper = document.createElement('span');
-    wrapper.className = 'cr-pixel-sprite';
-    const svg = createSvgEl('svg', {
-      width: '14',
-      height: '16',
-      viewBox: '0 0 7 8',
-      'shape-rendering': 'crispEdges',
-      'aria-hidden': 'true',
-    });
-    svg.appendChild(createSvgEl('rect', { x: '2', y: '0', width: '3', height: '2', fill: color }));
-    svg.appendChild(createSvgEl('rect', { x: '1', y: '2', width: '5', height: '3', fill: color }));
-    svg.appendChild(createSvgEl('rect', { x: '2', y: '2', width: '1', height: '1', fill: '#ffffff' }));
-    svg.appendChild(createSvgEl('rect', { x: '4', y: '2', width: '1', height: '1', fill: '#ffffff' }));
-    svg.appendChild(createSvgEl('rect', { x: '2', y: '5', width: '1', height: '2', fill: color }));
-    svg.appendChild(createSvgEl('rect', { x: '4', y: '5', width: '1', height: '2', fill: color }));
-    wrapper.appendChild(svg);
-    return wrapper;
-  }
-
   function hideContextMenu() {
     if (!contextMenuOpen) return;
     contextMenuOpen = false;
     menuEl.classList.remove('is-open');
+  }
+
+  function emitOpenPanel(extra = {}) {
+    lastTriggerClickAt = 0;
+    acknowledgeAlerts();
+    interactionCtrl.closeTier2();
+    hideContextMenu();
+    callRpc({
+      action: 'openPanel',
+      origin: currentVm.origin,
+      ...readHostWorkspaceHint(),
+      ...extra,
+    });
   }
 
   function renderContextMenu(x, y) {
@@ -1301,6 +1735,12 @@ export function buildInjectScript(initialOptions = {}) {
           callRpc({ action: 'openSettings', origin: currentVm.origin, ...readHostWorkspaceHint() });
         },
       },
+      {
+        label: t('open_panel'),
+        onClick: () => {
+          emitOpenPanel();
+        },
+      },
     ];
 
     for (const item of items) {
@@ -1317,25 +1757,88 @@ export function buildInjectScript(initialOptions = {}) {
 
     contextMenuOpen = true;
     menuEl.classList.add('is-open');
-    positionFloatingEl(menuEl, 156, x, y);
+    positionFloatingEl(menuEl, 158, x, y);
   }
 
-  const hoverCtrl = createHoverController({
-    enterDelayMs: 180,
-    leaveDelayMs: 260,
+  const interactionCtrl = createCapsuleInteractionController({
+    hoverEnterDelayMs: 220,
+    hoverLeaveDelayMs: 160,
     confirmLockMs: 4000,
+    onAcknowledge: () => {
+      acknowledgeAlerts();
+    },
+    onConfirmKill: (runId) => {
+      callRpc({ action: 'killRun', runId, origin: currentVm.origin });
+    },
     onChange: () => {
+      if (suppressPopoverRender) return;
+      renderHoverBubble();
       renderPopover();
     },
   });
+
+  function submitInlineReply(item, optionId, answer) {
+    const cleanOpt = typeof optionId === 'string' ? optionId.trim() : '';
+    const cleanAns = typeof answer === 'string' ? answer.trim() : '';
+    if (!cleanOpt && !cleanAns) return;
+    if (replyStateByKey[item.key] && replyStateByKey[item.key].status === 'sending') return;
+
+    const requestId = 'req_' + (++replySeq) + '_' + Date.now();
+    pendingReplies[requestId] = {
+      key: item.key,
+      runId: item.run_id,
+      taskId: item.task_id,
+    };
+    replyStateByKey[item.key] = { status: 'sending', requestId, error: null };
+    renderPopover();
+
+    callRpc({
+      action: 'replyTask',
+      requestId,
+      origin: currentVm.origin,
+      runId: item.run_id,
+      taskId: item.task_id,
+      optionId: cleanOpt,
+      answer: cleanAns,
+    });
+  }
+
+  function appendTriggerProgressBar(vm) {
+    if (
+      vm.progressRatio === null ||
+      vm.progressRatio === undefined ||
+      (vm.state !== 'active' && vm.state !== 'needs_input' && vm.state !== 'just_completed')
+    ) {
+      return;
+    }
+    const pct = Math.max(0, Math.min(100, Math.round(vm.progressRatio * 100)));
+    const track = document.createElement('span');
+    track.className = 'cr-progress-track';
+    const fill = document.createElement('span');
+    fill.className = 'cr-progress-fill';
+    if (vm.state === 'needs_input') {
+      fill.classList.add('tone-needs-input');
+    } else if (vm.state === 'just_completed') {
+      fill.classList.add('tone-ok');
+    } else if (vm.badgeTone === 'warn') {
+      fill.classList.add('tone-warn');
+    } else if (vm.badgeTone === 'bad') {
+      fill.classList.add('tone-bad');
+    }
+    fill.style.width = pct + '%';
+    track.appendChild(fill);
+    triggerBtn.appendChild(track);
+  }
 
   function renderTrigger() {
     const vm = currentVm;
     if (!vm.visible || vm.mode === 'hidden') {
       host.style.display = 'none';
       portalHost.style.display = 'none';
-      hoverCtrl.closeImmediate();
+      stopMiniOffice();
+      interactionCtrl.closeTier2();
       hideContextMenu();
+      hoverBubbleEl.classList.remove('is-open');
       return;
     }
     host.style.display = 'inline-flex';
@@ -1350,6 +1853,7 @@ export function buildInjectScript(initialOptions = {}) {
     if (vm.badgeTone === 'warn') triggerBtn.classList.add('tone-warn');
     if (vm.badgeTone === 'needs_input') triggerBtn.classList.add('tone-needs-input');
     if (vm.badgeTone === 'bad') triggerBtn.classList.add('tone-bad');
+    if (vm.badgeTone === 'ok') triggerBtn.classList.add('tone-ok');
 
     triggerBtn.textContent = '';
 
@@ -1365,7 +1869,22 @@ export function buildInjectScript(initialOptions = {}) {
       textEl.className = 'cr-seg-needs-input';
       textEl.textContent = vm.label || t('needs_input_short', { count: vm.needsInputCount });
       triggerBtn.appendChild(textEl);
+      appendTriggerProgressBar(vm);
       triggerBtn.title = vm.tooltip || t('tooltip_needs_input', { count: vm.needsInputCount });
+      return;
+    }
+
+    if (vm.mode === 'just_completed') {
+      const dot = document.createElement('span');
+      dot.className = 'cr-dot tone-ok';
+      triggerBtn.appendChild(dot);
+
+      const textEl = document.createElement('span');
+      textEl.className = 'cr-seg-ok';
+      textEl.textContent = vm.label;
+      triggerBtn.appendChild(textEl);
+      appendTriggerProgressBar(vm);
+      triggerBtn.title = vm.tooltip || t('tooltip_label', { label: vm.label });
       return;
     }
 
@@ -1418,6 +1937,7 @@ export function buildInjectScript(initialOptions = {}) {
         segWrap.appendChild(fallback);
       }
       triggerBtn.appendChild(segWrap);
+      appendTriggerProgressBar(vm);
       triggerBtn.title = t('tooltip_label', { label: vm.label });
       return;
     }
@@ -1432,18 +1952,487 @@ export function buildInjectScript(initialOptions = {}) {
     triggerBtn.title = t('tooltip_label', { label: vm.label || t('idle') });
   }
 
+  function renderHoverBubble() {
+    const vm = currentVm;
+    const iState = interactionCtrl.getState();
+    const hb = vm.hoverBubble;
+    if (!vm.visible || !vm.hover.enabled || !iState.tier1Open || iState.tier2Open || !hb || !hb.visible) {
+      hoverBubbleEl.classList.remove('is-open');
+      return;
+    }
+    ensurePortalMounted();
+    hoverBubbleEl.className = 'cr-hover-bubble is-open';
+    if (hb.tone) {
+      hoverBubbleEl.classList.add('tone-' + String(hb.tone).replace(/_/g, '-'));
+    }
+    hoverBubbleEl.textContent = '';
+
+    if (hb.badge) {
+      const bEl = document.createElement('span');
+      bEl.className = 'cr-hover-badge';
+      bEl.textContent = hb.badge;
+      hoverBubbleEl.appendChild(bEl);
+    }
+    if (hb.roleLabel) {
+      const rEl = document.createElement('span');
+      rEl.className = 'cr-hover-role';
+      rEl.textContent = hb.roleLabel;
+      hoverBubbleEl.appendChild(rEl);
+    }
+    const textEl = document.createElement('span');
+    textEl.className = 'cr-hover-text';
+    textEl.textContent = hb.text || '';
+    hoverBubbleEl.appendChild(textEl);
+
+    positionFloatingEl(hoverBubbleEl, 320);
+  }
+
+  function formatActorCaption(actor) {
+    if (!actor || typeof actor !== 'object') return '';
+    const role = actor.roleLabel || actor.taskId || actor.role || '';
+    const detail = actor.latestTitle || actor.statusBubble || '';
+    const worker = actor.worker ? ' (' + actor.worker + ')' : '';
+    if (role && detail) return role + ' · ' + detail + worker;
+    return (role || detail) + worker;
+  }
+
+  function refreshStageCaption() {
+    if (!stageCaptionEl) return;
+    stageCaptionEl.textContent = tempStageCaption || hoverStageCaption || defaultStageCaption;
+  }
+
+  function clearTempStageCaption() {
+    tempStageCaption = '';
+    if (tempCaptionTimer !== null) {
+      clearTimeout(tempCaptionTimer);
+      tempCaptionTimer = null;
+    }
+  }
+
+  function setTempStageCaption(text, durationMs) {
+    tempStageCaption = String(text || '');
+    refreshStageCaption();
+    if (tempCaptionTimer !== null) {
+      clearTimeout(tempCaptionTimer);
+      tempCaptionTimer = null;
+    }
+    if (tempStageCaption) {
+      const ms = Number.isFinite(Number(durationMs)) && Number(durationMs) > 0 ? Number(durationMs) : 2400;
+      tempCaptionTimer = setTimeout(() => {
+        tempCaptionTimer = null;
+        tempStageCaption = '';
+        if (!unmounted) {
+          refreshStageCaption();
+        }
+      }, ms);
+    }
+  }
+
+  function triggerStageFlash() {
+    if (!stageEl) return;
+    stageEl.classList.add('is-flash');
+    if (stageFlashTimer !== null) {
+      clearTimeout(stageFlashTimer);
+    }
+    stageFlashTimer = setTimeout(() => {
+      stageFlashTimer = null;
+      if (stageEl) {
+        stageEl.classList.remove('is-flash');
+      }
+    }, 180);
+  }
+
+  function getCanvasLogicalPoint(ev) {
+    if (!ev || !officeCanvasEl) return { x: NaN, y: NaN };
+    if (typeof ev.officeX === 'number' && typeof ev.officeY === 'number') {
+      return { x: ev.officeX, y: ev.officeY };
+    }
+    if (
+      typeof officeCanvasEl.getBoundingClientRect === 'function' &&
+      typeof ev.clientX === 'number' &&
+      typeof ev.clientY === 'number'
+    ) {
+      const rect = officeCanvasEl.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        return {
+          x: ((ev.clientX - rect.left) / rect.width) * MINI_OFFICE_WIDTH,
+          y: ((ev.clientY - rect.top) / rect.height) * MINI_OFFICE_HEIGHT,
+        };
+      }
+    }
+    if (typeof ev.offsetX === 'number' && typeof ev.offsetY === 'number') {
+      return { x: ev.offsetX, y: ev.offsetY };
+    }
+    return { x: NaN, y: NaN };
+  }
+
+  function applyStageHoverHit(hit) {
+    if (!officeCanvasEl) return;
+    const hitKey =
+      hit && hit.kind === 'actor' && hit.actor
+        ? 'actor:' + String(hit.actor.key || hit.actor.taskId || '')
+        : hit && hit.kind
+          ? String(hit.kind)
+          : '';
+    if (hitKey && hitKey !== lastHoverHitKey && tempStageCaption) {
+      clearTempStageCaption();
+    }
+    lastHoverHitKey = hitKey;
+    if (hit && hit.kind === 'actor' && hit.actor) {
+      officeCanvasEl.style.cursor = 'pointer';
+      hoverStageCaption = formatActorCaption(hit.actor);
+      refreshStageCaption();
+    } else if (hit && hit.kind === 'cat') {
+      officeCanvasEl.style.cursor = 'pointer';
+      hoverStageCaption = t('idle_gitcat_hint');
+      refreshStageCaption();
+    } else if (hit && hit.kind === 'coffee') {
+      officeCanvasEl.style.cursor = 'pointer';
+      hoverStageCaption = t('coffee_brewing');
+      refreshStageCaption();
+    } else {
+      officeCanvasEl.style.cursor = 'default';
+      hoverStageCaption = '';
+      refreshStageCaption();
+    }
+  }
+
+  function onOfficeMouseMove(ev) {
+    if (!miniOfficeCtrl) return;
+    const pt = getCanvasLogicalPoint(ev);
+    const hit = miniOfficeCtrl.hitTest(pt.x, pt.y);
+    applyStageHoverHit(hit);
+  }
+
+  function onOfficeMouseLeave() {
+    if (officeCanvasEl) {
+      officeCanvasEl.style.cursor = 'default';
+    }
+    hoverStageCaption = '';
+    lastHoverHitKey = '';
+    refreshStageCaption();
+  }
+
+  function onOfficeClick(ev) {
+    if (ev && typeof ev.stopPropagation === 'function') {
+      ev.stopPropagation();
+    }
+    if (!miniOfficeCtrl) return;
+    const pt = getCanvasLogicalPoint(ev);
+    const hit = miniOfficeCtrl.handleClick(pt.x, pt.y);
+    if (!stageEl || !hit) return;
+    if (hit.kind === 'cat') {
+      stageEl.setAttribute('data-last-action', 'pet_cat');
+    } else if (hit.kind === 'coffee') {
+      stageEl.setAttribute('data-last-action', 'brew_coffee');
+    } else if (hit.kind === 'actor' && hit.actor && hit.actor.clickableAction === 'startle') {
+      stageEl.setAttribute('data-last-action', 'startle');
+    }
+  }
+
+  function ensureMiniOfficeStage() {
+    if (stageWrapEl && miniOfficeCtrl) {
+      return stageWrapEl;
+    }
+
+    stageWrapEl = document.createElement('div');
+    stageWrapEl.className = 'cr-stage-wrap';
+
+    stageEl = document.createElement('div');
+    stageEl.className = 'cr-stage';
+    stageEl.setAttribute('data-stage-mode', 'canvas-mini-office');
+
+    officeCanvasEl = document.createElement('canvas');
+    officeCanvasEl.className = 'cr-office-canvas';
+    officeCanvasEl.width = MINI_OFFICE_WIDTH;
+    officeCanvasEl.height = MINI_OFFICE_HEIGHT;
+    officeCanvasEl.setAttribute('width', String(MINI_OFFICE_WIDTH));
+    officeCanvasEl.setAttribute('height', String(MINI_OFFICE_HEIGHT));
+    officeCanvasEl.setAttribute('aria-label', t('aria_popover'));
+    officeCanvasEl.addEventListener('mousemove', onOfficeMouseMove);
+    officeCanvasEl.addEventListener('mouseleave', onOfficeMouseLeave);
+    officeCanvasEl.addEventListener('click', onOfficeClick);
+
+    stageHitLayerEl = document.createElement('div');
+    stageHitLayerEl.className = 'cr-stage-hit-layer';
+
+    stageOverflowEl = document.createElement('div');
+    stageOverflowEl.className = 'cr-stage-overflow';
+
+    stageFlashEl = document.createElement('div');
+    stageFlashEl.className = 'cr-stage-flash';
+
+    stageCaptionEl = document.createElement('div');
+    stageCaptionEl.className = 'cr-stage-caption';
+
+    stageEl.appendChild(officeCanvasEl);
+    stageEl.appendChild(stageHitLayerEl);
+    stageEl.appendChild(stageOverflowEl);
+    stageEl.appendChild(stageFlashEl);
+    stageWrapEl.appendChild(stageEl);
+    stageWrapEl.appendChild(stageCaptionEl);
+
+    miniOfficeCtrl = createMiniOfficeRenderer({
+      canvas: officeCanvasEl,
+      sprites: CAPSULE_SPRITES,
+      getTheme: () => currentHostTheme,
+      getMotionMode: () => resolveMotionMode(currentVm),
+      t: (key, params) => t(key, params),
+      onCaptionChange: (text, meta) => {
+        const dur = meta && typeof meta.durationMs === 'number' ? meta.durationMs : 2400;
+        setTempStageCaption(text, dur);
+      },
+      onOpenTask: (actor) => {
+        triggerStageFlash();
+        if (stageEl) {
+          stageEl.setAttribute('data-last-action', 'open_panel');
+        }
+        emitOpenPanel({
+          runId: actor && actor.runId ? actor.runId : null,
+          taskId: actor && actor.taskId ? actor.taskId : null,
+        });
+      },
+    });
+
+    return stageWrapEl;
+  }
+
+  function syncMiniOfficeStage(vm, motionMode) {
+    ensureMiniOfficeStage();
+
+    const stageModel = computeMiniOfficeStageModel(vm.miniAgents, {
+      runningTasks: vm.runningTasks,
+      needsInputCount: vm.needsInputCount,
+      failedTasks: vm.failedTasks,
+      queuedTasks: vm.queuedTasks,
+      completedTasks: vm.completedTasks,
+    });
+
+    stageWrapEl.setAttribute('data-motion', motionMode);
+    stageEl.setAttribute('data-idle', stageModel.isIdle ? 'true' : 'false');
+    stageEl.setAttribute('data-desk-count', String(stageModel.desks.length));
+    stageEl.setAttribute('data-lounge-count', String(stageModel.lounge.length));
+    stageEl.setAttribute('data-overflow-active', String(stageModel.overflowActiveCount));
+    stageEl.setAttribute('data-overflow-queued', String(stageModel.overflowQueuedCount));
+    stageEl.setAttribute('data-overflow-done', String(stageModel.overflowCompletedCount));
+
+    // Update default caption without clobbering active hover or temporary easter-egg caption
+    const primaryActor =
+      stageModel.desks.find((a) => a.statusKey === 'running') ||
+      stageModel.desks.find((a) => a.statusKey === 'needs_input') ||
+      stageModel.desks[0] ||
+      stageModel.lounge[0] ||
+      null;
+    defaultStageCaption = primaryActor ? formatActorCaption(primaryActor) : t('idle_office_hint');
+    refreshStageCaption();
+
+    // Update top-right compact overflow badges
+    stageOverflowEl.textContent = '';
+    if (stageModel.overflowActiveCount > 0) {
+      const pill = document.createElement('span');
+      pill.className = 'cr-stage-overflow-pill is-active';
+      pill.textContent = t('stage_more_active', { count: stageModel.overflowActiveCount });
+      stageOverflowEl.appendChild(pill);
+    }
+    if (stageModel.overflowQueuedCount > 0) {
+      const pill = document.createElement('span');
+      pill.className = 'cr-stage-overflow-pill is-queued';
+      pill.textContent = t('stage_more_queued', { count: stageModel.overflowQueuedCount });
+      stageOverflowEl.appendChild(pill);
+    }
+    if (stageModel.overflowCompletedCount > 0) {
+      const pill = document.createElement('span');
+      pill.className = 'cr-stage-overflow-pill is-done';
+      pill.textContent = t('stage_more_done', { count: stageModel.overflowCompletedCount });
+      stageOverflowEl.appendChild(pill);
+    }
+
+    // Sync lightweight semantic interaction layer for MiniDOM & accessible testing
+    stageHitLayerEl.textContent = '';
+    const deskAnchorXs = [16, 84, 152];
+    for (let i = 0; i < stageModel.desks.length; i += 1) {
+      const actor = stageModel.desks[i];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cr-stage-hotspot cr-stage-actor';
+      btn.setAttribute('data-slot-type', 'desk');
+      btn.setAttribute('data-slot-index', String(actor.slotIndex ?? i));
+      btn.setAttribute('data-actor-key', String(actor.key || ''));
+      btn.setAttribute('data-run-id', String(actor.runId || ''));
+      btn.setAttribute('data-task-id', String(actor.taskId || ''));
+      btn.setAttribute('data-status', String(actor.statusKey || ''));
+      btn.setAttribute('data-role', String(actor.role || ''));
+      btn.setAttribute('data-sprite-key', String(actor.spriteKey || ''));
+      btn.setAttribute('data-action', 'open_panel');
+      btn.style.left = (deskAnchorXs[actor.slotIndex] ?? deskAnchorXs[i] ?? 16) + 'px';
+      btn.style.top = '18px';
+      btn.style.width = '48px';
+      btn.style.height = '48px';
+      btn.addEventListener('mouseenter', () => applyStageHoverHit({ kind: 'actor', actor }));
+      btn.addEventListener('mouseleave', onOfficeMouseLeave);
+      btn.addEventListener('click', (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        triggerStageFlash();
+        stageEl.setAttribute('data-last-action', 'open_panel');
+        emitOpenPanel({ runId: actor.runId, taskId: actor.taskId });
+      });
+      stageHitLayerEl.appendChild(btn);
+    }
+
+    for (let i = 0; i < stageModel.lounge.length; i += 1) {
+      const actor = stageModel.lounge[i];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cr-stage-hotspot cr-stage-actor';
+      btn.setAttribute('data-slot-type', 'lounge');
+      btn.setAttribute('data-slot-index', String(actor.slotIndex ?? i));
+      btn.setAttribute('data-actor-key', String(actor.key || ''));
+      btn.setAttribute('data-run-id', String(actor.runId || ''));
+      btn.setAttribute('data-task-id', String(actor.taskId || ''));
+      btn.setAttribute('data-status', String(actor.statusKey || ''));
+      btn.setAttribute('data-role', String(actor.role || ''));
+      btn.setAttribute('data-sprite-key', String(actor.spriteKey || ''));
+      btn.setAttribute('data-action', 'startle');
+      btn.style.left = (i === 0 ? 264 : 294) + 'px';
+      btn.style.top = '31px';
+      btn.style.width = '20px';
+      btn.style.height = '36px';
+      btn.addEventListener('mouseenter', () => applyStageHoverHit({ kind: 'actor', actor }));
+      btn.addEventListener('mouseleave', onOfficeMouseLeave);
+      btn.addEventListener('click', (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        stageEl.setAttribute('data-last-action', 'startle');
+        if (miniOfficeCtrl) {
+          miniOfficeCtrl.triggerStartle(actor.key);
+        }
+      });
+      stageHitLayerEl.appendChild(btn);
+    }
+
+    const coffeeBtn = document.createElement('button');
+    coffeeBtn.type = 'button';
+    coffeeBtn.className = 'cr-stage-hotspot cr-stage-coffee';
+    coffeeBtn.setAttribute('data-hotspot', 'coffee');
+    coffeeBtn.style.left = '234px';
+    coffeeBtn.style.top = '24px';
+    coffeeBtn.style.width = '22px';
+    coffeeBtn.style.height = '30px';
+    coffeeBtn.addEventListener('mouseenter', () => applyStageHoverHit({ kind: 'coffee' }));
+    coffeeBtn.addEventListener('mouseleave', onOfficeMouseLeave);
+    coffeeBtn.addEventListener('click', (ev) => {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      stageEl.setAttribute('data-last-action', 'brew_coffee');
+      if (miniOfficeCtrl) {
+        miniOfficeCtrl.triggerBrewCoffee();
+      }
+    });
+    stageHitLayerEl.appendChild(coffeeBtn);
+
+    const catBtn = document.createElement('button');
+    catBtn.type = 'button';
+    catBtn.className = 'cr-stage-hotspot cr-stage-cat';
+    catBtn.setAttribute('data-hotspot', 'cat');
+    catBtn.style.left = '325px';
+    catBtn.style.top = '36px';
+    catBtn.style.width = '32px';
+    catBtn.style.height = '30px';
+    catBtn.addEventListener('mouseenter', () => applyStageHoverHit({ kind: 'cat' }));
+    catBtn.addEventListener('mouseleave', onOfficeMouseLeave);
+    catBtn.addEventListener('click', (ev) => {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      stageEl.setAttribute('data-last-action', 'pet_cat');
+      if (miniOfficeCtrl) {
+        miniOfficeCtrl.triggerPetCat();
+      }
+    });
+    stageHitLayerEl.appendChild(catBtn);
+
+    miniOfficeCtrl.updateState(stageModel, {
+      completedTasks: vm.completedTasks,
+      justCompleted: Boolean(vm.justCompleted || vm.state === 'just_completed'),
+    });
+    miniOfficeCtrl.start();
+    stageEl.setAttribute('data-running', motionMode === 'static' ? 'static' : 'true');
+  }
+
+  function stopMiniOffice() {
+    hoverStageCaption = '';
+    lastHoverHitKey = '';
+    if (miniOfficeCtrl) {
+      miniOfficeCtrl.setHoveredRunId(null, false);
+      miniOfficeCtrl.stop();
+    }
+    if (stageEl) {
+      stageEl.setAttribute('data-running', 'false');
+      stageEl.setAttribute('data-hovered-run-id', '');
+      stageEl.setAttribute('data-hovered-run-active', 'false');
+    }
+  }
+
+  function destroyMiniOffice() {
+    if (tempCaptionTimer !== null) {
+      clearTimeout(tempCaptionTimer);
+      tempCaptionTimer = null;
+    }
+    if (stageFlashTimer !== null) {
+      clearTimeout(stageFlashTimer);
+      stageFlashTimer = null;
+    }
+    if (officeCanvasEl) {
+      officeCanvasEl.removeEventListener('mousemove', onOfficeMouseMove);
+      officeCanvasEl.removeEventListener('mouseleave', onOfficeMouseLeave);
+      officeCanvasEl.removeEventListener('click', onOfficeClick);
+    }
+    if (miniOfficeCtrl) {
+      miniOfficeCtrl.destroy();
+      miniOfficeCtrl = null;
+    }
+    stageWrapEl = null;
+    stageEl = null;
+    officeCanvasEl = null;
+    stageOverflowEl = null;
+    stageHitLayerEl = null;
+    stageFlashEl = null;
+    stageCaptionEl = null;
+    defaultStageCaption = '';
+    hoverStageCaption = '';
+    lastHoverHitKey = '';
+    tempStageCaption = '';
+  }
+
   function renderPopover() {
     const vm = currentVm;
-    const hState = hoverCtrl.getState();
-    if (!vm.visible || !vm.hover.enabled || !hState.open) {
+    const iState = interactionCtrl.getState();
+    if (!vm.visible || !iState.tier2Open) {
       popoverEl.classList.remove('is-open');
+      stopMiniOffice();
       return;
     }
     ensurePortalMounted();
 
+    // Preserve active input focus/caret across polling re-renders
+    let focusedDraftKey = null;
+    let focusedSelStart = null;
+    let focusedSelEnd = null;
+    try {
+      const ae = portalShadow.activeElement;
+      if (ae && typeof ae.getAttribute === 'function' && ae.getAttribute('data-draft-key')) {
+        focusedDraftKey = ae.getAttribute('data-draft-key');
+        if (typeof ae.selectionStart === 'number') focusedSelStart = ae.selectionStart;
+        if (typeof ae.selectionEnd === 'number') focusedSelEnd = ae.selectionEnd;
+      }
+    } catch (_err) {
+      // ignore
+    }
+
+    const motionMode = resolveMotionMode(vm);
+    popoverEl.setAttribute('data-motion', motionMode);
+    if (stageWrapEl && stageWrapEl.parentNode) {
+      stageWrapEl.parentNode.removeChild(stageWrapEl);
+    }
     popoverEl.textContent = '';
 
-    // 1. Header
+    // 1. Compact Header
     const header = document.createElement('div');
     header.className = 'cr-header';
 
@@ -1478,37 +2467,56 @@ export function buildInjectScript(initialOptions = {}) {
     const headerRight = document.createElement('div');
     headerRight.className = 'cr-header-right';
 
+    const pauseBtn = document.createElement('button');
+    pauseBtn.type = 'button';
+    pauseBtn.className = 'cr-icon-btn' + (vm.isPaused ? ' is-warn' : '');
+    pauseBtn.setAttribute('data-action', 'togglePause');
+    pauseBtn.title = vm.isPaused ? t('resume_writes') : t('pause_writes');
+    pauseBtn.setAttribute('aria-label', pauseBtn.title);
+    pauseBtn.appendChild(createPauseToggleSvg(vm.isPaused));
+    pauseBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      callRpc({ action: 'togglePause', paused: !vm.isPaused, origin: vm.origin });
+    });
+
     const settingsBtn = document.createElement('button');
     settingsBtn.type = 'button';
     settingsBtn.className = 'cr-icon-btn';
+    settingsBtn.setAttribute('data-action', 'openSettings');
     settingsBtn.title = t('open_settings');
     settingsBtn.setAttribute('aria-label', t('open_settings'));
     settingsBtn.appendChild(createSettingsIconSvg());
     settingsBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      hoverCtrl.closeImmediate();
+      interactionCtrl.closeTier2();
       callRpc({ action: 'openSettings', origin: vm.origin, ...readHostWorkspaceHint() });
     });
 
     const openPanelBtn = document.createElement('button');
     openPanelBtn.type = 'button';
     openPanelBtn.className = 'cr-link-btn';
-    openPanelBtn.textContent = t('open_panel');
+    openPanelBtn.textContent = t('full_panel');
     openPanelBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      hoverCtrl.closeImmediate();
-      callRpc({ action: 'openPanel', origin: vm.origin, ...readHostWorkspaceHint() });
+      emitOpenPanel();
     });
 
+    headerRight.appendChild(pauseBtn);
     headerRight.appendChild(settingsBtn);
     headerRight.appendChild(openPanelBtn);
     header.appendChild(headerLeft);
     header.appendChild(headerRight);
     popoverEl.appendChild(header);
 
-    // 1.5. Needs-Input Summary Section
+    // 2. Accordion Needs-Input Inline Reply Section
+    let restoreInputEl = null;
     if (Array.isArray(vm.needsInputTasks) && vm.needsInputTasks.length > 0) {
-      const motionMode = resolveMotionMode(vm);
+      const niKeys = vm.needsInputTasks.map((q) => q.key);
+      suppressPopoverRender = true;
+      interactionCtrl.reconcileQuestions(niKeys);
+      suppressPopoverRender = false;
+      const expandedKey = interactionCtrl.getState().expandedQuestionKey || niKeys[0];
+
       const niSection = document.createElement('div');
       niSection.className = 'cr-needs-input-section';
 
@@ -1537,103 +2545,181 @@ export function buildInjectScript(initialOptions = {}) {
 
       const niList = document.createElement('div');
       niList.className = 'cr-needs-input-list';
-      for (const item of vm.needsInputTasks.slice(0, 3)) {
-        const itemBtn = document.createElement('button');
-        itemBtn.type = 'button';
-        itemBtn.className = 'cr-needs-input-item';
-        if (item.run_id) itemBtn.setAttribute('data-run-id', item.run_id);
-        if (item.task_id) itemBtn.setAttribute('data-task-id', item.task_id);
 
-        const topRow = document.createElement('div');
-        topRow.className = 'cr-needs-input-item-top';
+      for (const item of vm.needsInputTasks) {
+        if (item.key === expandedKey) {
+          const rState = replyStateByKey[item.key] || null;
+          const isSending = Boolean(rState && rState.status === 'sending');
 
-        const labelEl = document.createElement('span');
-        labelEl.className = 'cr-needs-input-item-label';
-        const taskName = item.task_id || item.run_name || t('unnamed_run');
-        labelEl.textContent =
-          item.run_name && item.task_id && item.run_name !== item.task_id
-            ? item.task_id + ' · ' + item.run_name
-            : taskName;
+          const card = document.createElement('div');
+          card.className = 'cr-ni-card';
+          card.setAttribute('data-question-key', item.key);
 
-        const ctaEl = document.createElement('span');
-        ctaEl.className = 'cr-needs-input-cta';
-        ctaEl.textContent = t('reply_in_panel');
+          const topRow = document.createElement('div');
+          topRow.className = 'cr-ni-card-top';
 
-        topRow.appendChild(labelEl);
-        topRow.appendChild(ctaEl);
-        itemBtn.appendChild(topRow);
+          const metaEl = document.createElement('span');
+          metaEl.className = 'cr-ni-meta';
+          metaEl.textContent = (item.role_label || item.task_id || t('unnamed_run')) + ' · ' + (item.run_name || item.run_id || t('unnamed_run'));
 
-        if (item.question) {
-          const qEl = document.createElement('div');
-          qEl.className = 'cr-needs-input-question';
-          qEl.textContent = item.question;
-          itemBtn.appendChild(qEl);
-        }
-
-        itemBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          hoverCtrl.closeImmediate();
-          callRpc({
-            action: 'openPanel',
-            origin: vm.origin,
-            runId: item.run_id || null,
-            taskId: item.task_id || null,
-            ...readHostWorkspaceHint(),
+          const detailBtn = document.createElement('button');
+          detailBtn.type = 'button';
+          detailBtn.className = 'cr-ni-detail-btn';
+          detailBtn.textContent = t('reply_detail');
+          detailBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            emitOpenPanel({
+              runId: item.run_id || null,
+              taskId: item.task_id || null,
+            });
           });
-        });
-        niList.appendChild(itemBtn);
+
+          topRow.appendChild(metaEl);
+          topRow.appendChild(detailBtn);
+          card.appendChild(topRow);
+
+          if (item.question) {
+            const qEl = document.createElement('div');
+            qEl.className = 'cr-ni-question';
+            qEl.textContent = item.question;
+            card.appendChild(qEl);
+          }
+
+          if (item.context) {
+            const ctxEl = document.createElement('div');
+            ctxEl.className = 'cr-ni-context';
+            ctxEl.textContent = item.context;
+            card.appendChild(ctxEl);
+          }
+
+          if (Array.isArray(item.options) && item.options.length > 0) {
+            const optWrap = document.createElement('div');
+            optWrap.className = 'cr-ni-options';
+            for (const opt of item.options) {
+              const optBtn = document.createElement('button');
+              optBtn.type = 'button';
+              optBtn.className = 'cr-ni-opt-btn' + (opt.recommended ? ' is-recommended' : '');
+              optBtn.disabled = isSending;
+              optBtn.textContent = opt.label + (opt.recommended ? t('recommended_tag') : '');
+              optBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                submitInlineReply(item, opt.id, '');
+              });
+              optWrap.appendChild(optBtn);
+            }
+            card.appendChild(optWrap);
+          }
+
+          if (item.allow_free_text !== false) {
+            const formRow = document.createElement('div');
+            formRow.className = 'cr-ni-form';
+
+            const inputEl = document.createElement('input');
+            inputEl.type = 'text';
+            inputEl.className = 'cr-ni-input';
+            inputEl.setAttribute('data-draft-key', item.key);
+            inputEl.placeholder = t('reply_placeholder');
+            inputEl.value = interactionCtrl.getDraft(item.key);
+            inputEl.disabled = isSending;
+
+            const sendBtn = document.createElement('button');
+            sendBtn.type = 'button';
+            sendBtn.className = 'cr-ni-send-btn';
+            sendBtn.textContent = isSending ? t('reply_sending') : t('reply_send');
+            sendBtn.disabled = isSending || !String(inputEl.value || '').trim();
+
+            inputEl.addEventListener('input', () => {
+              suppressPopoverRender = true;
+              interactionCtrl.setDraft(item.key, inputEl.value);
+              suppressPopoverRender = false;
+              sendBtn.disabled = isSending || !String(inputEl.value || '').trim();
+            });
+
+            inputEl.addEventListener('keydown', (ev) => {
+              if (ev && ev.key === 'Enter' && !ev.shiftKey) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                const val = String(inputEl.value || '').trim();
+                if (val && !isSending) {
+                  submitInlineReply(item, '', val);
+                }
+              }
+            });
+
+            sendBtn.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              const val = String(inputEl.value || '').trim();
+              if (val && !isSending) {
+                submitInlineReply(item, '', val);
+              }
+            });
+
+            formRow.appendChild(inputEl);
+            formRow.appendChild(sendBtn);
+            card.appendChild(formRow);
+
+            if (focusedDraftKey && focusedDraftKey === item.key) {
+              restoreInputEl = inputEl;
+            }
+          }
+
+          if (rState && rState.status === 'ok') {
+            const fb = document.createElement('div');
+            fb.className = 'cr-ni-feedback is-ok';
+            fb.textContent = t('reply_sent_ok');
+            card.appendChild(fb);
+          } else if (rState && rState.status === 'error') {
+            const fb = document.createElement('div');
+            fb.className = 'cr-ni-feedback is-err';
+            fb.textContent = t('reply_sent_err', { error: rState.error || 'error' });
+            card.appendChild(fb);
+          }
+
+          niList.appendChild(card);
+        } else {
+          const rowBtn = document.createElement('button');
+          rowBtn.type = 'button';
+          rowBtn.className = 'cr-ni-collapsed';
+          rowBtn.setAttribute('data-question-key', item.key);
+
+          const textWrap = document.createElement('span');
+          textWrap.className = 'cr-ni-collapsed-text';
+          const roleSpan = document.createElement('span');
+          roleSpan.className = 'cr-ni-collapsed-role';
+          roleSpan.textContent = item.role_label || item.task_id || '';
+          const qSpan = document.createElement('span');
+          qSpan.textContent = item.question || item.run_name || '';
+          textWrap.appendChild(roleSpan);
+          textWrap.appendChild(qSpan);
+
+          const expTag = document.createElement('span');
+          expTag.className = 'cr-ni-expand-tag';
+          expTag.textContent = t('reply_expand');
+
+          rowBtn.appendChild(textWrap);
+          rowBtn.appendChild(expTag);
+          rowBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            interactionCtrl.setExpandedQuestion(item.key);
+          });
+          niList.appendChild(rowBtn);
+        }
       }
+
       niSection.appendChild(niList);
       popoverEl.appendChild(niSection);
     }
 
-    // 2. 38px Mini Pixel Office Bar
-    if (vm.hover.showMiniOffice) {
-      const miniBar = document.createElement('div');
-      miniBar.className = 'cr-mini-office';
-      miniBar.setAttribute('data-motion', resolveMotionMode(vm));
-
-      if (vm.miniAgents.length > 0) {
-        for (const agent of vm.miniAgents) {
-          const itemBtn = document.createElement('button');
-          itemBtn.type = 'button';
-          itemBtn.className = 'cr-agent';
-          itemBtn.setAttribute('data-status', agent.statusKey);
-          itemBtn.title = agent.tooltip;
-          itemBtn.appendChild(createPixelAgentSvg(agent.workerColor));
-
-          const bubble = document.createElement('span');
-          bubble.className = 'cr-bubble';
-          bubble.textContent = agent.statusBubble;
-          itemBtn.appendChild(bubble);
-
-          itemBtn.addEventListener('click', (ev) => {
-            ev.stopPropagation();
-            hoverCtrl.closeImmediate();
-            callRpc({
-              action: 'openPanel',
-              origin: vm.origin,
-              runId: agent.runId,
-              taskId: agent.taskId,
-            });
-          });
-          miniBar.appendChild(itemBtn);
-        }
-      } else {
-        const idleEl = document.createElement('div');
-        idleEl.className = 'cr-agent is-empty';
-        idleEl.setAttribute('data-status', 'idle');
-        idleEl.appendChild(createPixelAgentSvg('#64748b'));
-        const idleBubble = document.createElement('span');
-        idleBubble.className = 'cr-bubble';
-        idleBubble.textContent = t('status_idle');
-        idleEl.appendChild(idleBubble);
-        miniBar.appendChild(idleEl);
-      }
-      popoverEl.appendChild(miniBar);
+    // 3. 364x76px Miniature Pixel-Office Canvas Stage (persisted across polling updates)
+    if (vm.hover.showMiniOffice !== false) {
+      const stageWrap = ensureMiniOfficeStage();
+      popoverEl.appendChild(stageWrap);
+      syncMiniOfficeStage(vm, motionMode);
+    } else {
+      stopMiniOffice();
     }
 
-    // 3. Run / Task List
+    // 4. Deduplicated Run List with Hover Inline Actions
     const runsBox = document.createElement('div');
     runsBox.className = 'cr-runs';
     if (vm.runs.length === 0) {
@@ -1643,70 +2729,162 @@ export function buildInjectScript(initialOptions = {}) {
       runsBox.appendChild(emptyEl);
     } else {
       for (const run of vm.runs) {
+        const isArmed = Boolean(iState.confirmLocked && iState.armedKillRunId === run.runId);
         const card = document.createElement('div');
-        card.className = 'cr-run-card';
+        card.className = 'cr-run-row-card' + (isArmed ? ' is-armed' : '');
+        card.setAttribute('data-run-id', run.runId);
 
-        const rowBtn = document.createElement('button');
-        rowBtn.type = 'button';
-        rowBtn.className = 'cr-run-row';
-        rowBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          hoverCtrl.closeImmediate();
-          callRpc({ action: 'openPanel', origin: vm.origin, runId: run.runId });
+        const isActiveRun = Boolean(run.isActive || run.isNeedsInput);
+        card.addEventListener('mouseenter', () => {
+          if (miniOfficeCtrl) {
+            miniOfficeCtrl.setHoveredRunId(run.runId, isActiveRun);
+          }
+          if (stageEl) {
+            stageEl.setAttribute('data-hovered-run-id', String(run.runId || ''));
+            stageEl.setAttribute('data-hovered-run-active', isActiveRun ? 'true' : 'false');
+          }
+        });
+        card.addEventListener('mouseleave', () => {
+          if (miniOfficeCtrl) {
+            miniOfficeCtrl.setHoveredRunId(null, false);
+          }
+          if (stageEl) {
+            stageEl.setAttribute('data-hovered-run-id', '');
+            stageEl.setAttribute('data-hovered-run-active', 'false');
+          }
         });
 
-        const nameWrap = document.createElement('span');
-        nameWrap.className = 'cr-run-name';
+        const topRow = document.createElement('div');
+        topRow.className = 'cr-run-top';
+
+        const mainBtn = document.createElement('button');
+        mainBtn.type = 'button';
+        mainBtn.className = 'cr-run-main-btn';
+        mainBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          emitOpenPanel({ runId: run.runId });
+        });
+
         const statusDot = document.createElement('span');
         statusDot.className = 'cr-worker-dot';
-        statusDot.style.background = run.isNeedsInput
+        const runColor = run.isNeedsInput
           ? '#f59e0b'
           : run.isActive
             ? '#3b82f6'
             : run.isFailed
               ? '#ef4444'
               : '#22c55e';
+        statusDot.style.background = runColor;
+
         const nameText = document.createElement('span');
+        nameText.className = 'cr-run-name-text';
         nameText.textContent = run.runName;
-        nameWrap.appendChild(statusDot);
-        nameWrap.appendChild(nameText);
+
+        mainBtn.appendChild(statusDot);
+        mainBtn.appendChild(nameText);
+
+        if (run.isCurrentWorkspace) {
+          const wsBadge = document.createElement('span');
+          wsBadge.className = 'cr-ws-badge';
+          wsBadge.textContent = t('current_workspace');
+          mainBtn.appendChild(wsBadge);
+        }
+
+        const rightWrap = document.createElement('div');
+        rightWrap.className = 'cr-run-right';
 
         const meta = document.createElement('span');
         meta.className = 'cr-run-meta';
         meta.textContent = run.completedCount + '/' + run.taskCount + ' · ' + run.elapsedText;
+        rightWrap.appendChild(meta);
 
-        rowBtn.appendChild(nameWrap);
-        rowBtn.appendChild(meta);
-        card.appendChild(rowBtn);
+        const actions = document.createElement('div');
+        actions.className = 'cr-run-actions';
 
-        if (run.activeTasks.length > 0) {
-          const chips = document.createElement('div');
-          chips.className = 'cr-task-chips';
-          for (const task of run.activeTasks.slice(0, 3)) {
-            const chipBtn = document.createElement('button');
-            chipBtn.type = 'button';
-            chipBtn.className = 'cr-task-chip';
-            chipBtn.title = task.latestTitle || task.roleLabel;
-            const wDot = document.createElement('span');
-            wDot.className = 'cr-worker-dot';
-            wDot.style.background = task.workerColor;
-            const tLabel = document.createElement('span');
-            tLabel.textContent = task.roleLabel + ' · ' + task.statusBubble;
-            chipBtn.appendChild(wDot);
-            chipBtn.appendChild(tLabel);
-            chipBtn.addEventListener('click', (ev) => {
-              ev.stopPropagation();
-              hoverCtrl.closeImmediate();
-              callRpc({
-                action: 'openPanel',
-                origin: vm.origin,
-                runId: run.runId,
-                taskId: task.taskId,
-              });
-            });
-            chips.appendChild(chipBtn);
+        const isCopied = copiedRunId === run.runId;
+        const handoffBtn = document.createElement('button');
+        handoffBtn.type = 'button';
+        handoffBtn.className = 'cr-mini-btn cr-run-action-handoff' + (isCopied ? ' is-copied' : '');
+        handoffBtn.textContent = isCopied ? t('copied') : t('copy_handoff');
+        handoffBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          callRpc({ action: 'copyHandoff', runId: run.runId, origin: vm.origin });
+          copiedRunId = run.runId;
+          if (copiedTimer !== null) {
+            clearTimeout(copiedTimer);
           }
-          card.appendChild(chips);
+          copiedTimer = setTimeout(() => {
+            copiedTimer = null;
+            copiedRunId = null;
+            if (!unmounted) renderPopover();
+          }, 1800);
+          renderPopover();
+        });
+        actions.appendChild(handoffBtn);
+
+        const diffBtn = document.createElement('button');
+        diffBtn.type = 'button';
+        diffBtn.className = 'cr-mini-btn cr-run-action-diff';
+        diffBtn.textContent = t('open_diff');
+        diffBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          emitOpenPanel({ runId: run.runId, tab: 'diff' });
+        });
+        actions.appendChild(diffBtn);
+
+        if (run.isActive || run.isNeedsInput) {
+          if (isArmed) {
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'cr-mini-btn';
+            cancelBtn.textContent = t('cancel');
+            cancelBtn.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              interactionCtrl.cancelKill();
+            });
+            actions.appendChild(cancelBtn);
+          }
+
+          const killBtn = document.createElement('button');
+          killBtn.type = 'button';
+          killBtn.className = 'cr-mini-btn cr-run-action-kill ' + (isArmed ? 'is-danger-armed' : 'is-danger');
+          killBtn.textContent = isArmed ? t('confirm_kill') : t('kill_run');
+          killBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            if (isArmed) {
+              interactionCtrl.confirmKill(run.runId);
+            } else {
+              interactionCtrl.armKill(run.runId);
+            }
+          });
+          actions.appendChild(killBtn);
+        }
+
+        rightWrap.appendChild(actions);
+        topRow.appendChild(mainBtn);
+        topRow.appendChild(rightWrap);
+        card.appendChild(topRow);
+
+        // 2.5px progress bar
+        const barTrack = document.createElement('div');
+        barTrack.className = 'cr-run-bar-track';
+        const barFill = document.createElement('div');
+        barFill.className = 'cr-run-bar-fill';
+        const ratio = run.taskCount > 0 ? Math.min(1, Math.max(0, run.completedCount / run.taskCount)) : run.isActive ? 0.12 : 1;
+        barFill.style.width = Math.round(ratio * 100) + '%';
+        barFill.style.background = runColor;
+        barTrack.appendChild(barFill);
+        card.appendChild(barTrack);
+
+        // Concise subtitle
+        const primaryTask = Array.isArray(run.activeTasks) && run.activeTasks.length > 0
+          ? run.activeTasks.find((tk) => tk.statusKey === 'needs_input' || tk.statusKey === 'running') || run.activeTasks[0]
+          : null;
+        if (primaryTask) {
+          const subEl = document.createElement('div');
+          subEl.className = 'cr-run-sub';
+          subEl.textContent = primaryTask.roleLabel + ' · ' + (primaryTask.latestTitle || primaryTask.statusBubble);
+          card.appendChild(subEl);
         }
 
         runsBox.appendChild(card);
@@ -1714,88 +2892,19 @@ export function buildInjectScript(initialOptions = {}) {
     }
     popoverEl.appendChild(runsBox);
 
-    // 4. Quick Actions
-    if (vm.hover.showQuickActions) {
-      const actionsBar = document.createElement('div');
-      actionsBar.className = 'cr-actions';
-
-      const leftGroup = document.createElement('div');
-      leftGroup.className = 'cr-actions-group';
-
-      const pauseBtn = document.createElement('button');
-      pauseBtn.type = 'button';
-      pauseBtn.className = 'cr-btn' + (vm.isPaused ? ' is-warn' : '');
-      pauseBtn.textContent = vm.isPaused ? t('resume_writes') : t('pause_writes');
-      pauseBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        callRpc({ action: 'togglePause', paused: !vm.isPaused, origin: vm.origin });
-      });
-
-      const copyBtn = document.createElement('button');
-      copyBtn.type = 'button';
-      copyBtn.className = 'cr-btn' + (copiedFeedback ? ' is-copied' : '');
-      copyBtn.disabled = !vm.canCopyHandoff;
-      copyBtn.textContent = copiedFeedback ? t('copied') : t('copy_handoff');
-      copyBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        if (!vm.canCopyHandoff || !vm.handoffRunId) return;
-        callRpc({ action: 'copyHandoff', runId: vm.handoffRunId, origin: vm.origin });
-        copiedFeedback = true;
-        if (copiedTimer !== null) {
-          clearTimeout(copiedTimer);
-        }
-        copiedTimer = setTimeout(() => {
-          copiedTimer = null;
-          copiedFeedback = false;
-          if (!unmounted) renderPopover();
-        }, 1800);
-        renderPopover();
-      });
-
-      leftGroup.appendChild(pauseBtn);
-      leftGroup.appendChild(copyBtn);
-
-      const rightGroup = document.createElement('div');
-      rightGroup.className = 'cr-actions-group';
-
-      const isArmed = Boolean(hState.confirmLocked && hState.armedKillRunId && hState.armedKillRunId === vm.activeRunId);
-      if (isArmed) {
-        const cancelBtn = document.createElement('button');
-        cancelBtn.type = 'button';
-        cancelBtn.className = 'cr-btn';
-        cancelBtn.textContent = t('cancel');
-        cancelBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          hoverCtrl.disarmKillConfirm();
-        });
-        rightGroup.appendChild(cancelBtn);
-      }
-
-      const killBtn = document.createElement('button');
-      killBtn.type = 'button';
-      killBtn.className = 'cr-btn ' + (isArmed ? 'is-danger-armed' : 'is-danger');
-      killBtn.disabled = !vm.activeRunId;
-      killBtn.textContent = isArmed ? t('confirm_kill') : t('kill_run');
-      killBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        if (!vm.activeRunId) return;
-        const st = hoverCtrl.getState();
-        if (st.confirmLocked && st.armedKillRunId === vm.activeRunId) {
-          hoverCtrl.disarmKillConfirm();
-          callRpc({ action: 'killRun', runId: vm.activeRunId, origin: vm.origin });
-        } else {
-          hoverCtrl.armKillConfirm(vm.activeRunId);
-        }
-      });
-      rightGroup.appendChild(killBtn);
-
-      actionsBar.appendChild(leftGroup);
-      actionsBar.appendChild(rightGroup);
-      popoverEl.appendChild(actionsBar);
-    }
-
     popoverEl.classList.add('is-open');
-    positionFloatingEl(popoverEl, 360);
+    positionFloatingEl(popoverEl, 364);
+
+    if (restoreInputEl && typeof restoreInputEl.focus === 'function') {
+      try {
+        restoreInputEl.focus();
+        if (focusedSelStart !== null && typeof restoreInputEl.setSelectionRange === 'function') {
+          restoreInputEl.setSelectionRange(focusedSelStart, focusedSelEnd ?? focusedSelStart);
+        }
+      } catch (_err) {
+        // ignore focus restore failure
+      }
+    }
   }
 
   function renderAll() {
@@ -1804,6 +2913,7 @@ export function buildInjectScript(initialOptions = {}) {
     popoverEl.setAttribute('aria-label', t('aria_popover'));
     detectHostTheme();
     renderTrigger();
+    renderHoverBubble();
     renderPopover();
     if (contextMenuOpen) {
       renderContextMenu(lastMenuPos.x, lastMenuPos.y);
@@ -1815,18 +2925,22 @@ export function buildInjectScript(initialOptions = {}) {
     syncHostWorkspaceContextIfChanged(false);
     if (!currentVm.hover.enabled) return;
     hideContextMenu();
-    hoverCtrl.onTriggerEnter();
+    interactionCtrl.onTriggerMouseEnter();
   };
-  const onTriggerLeave = () => hoverCtrl.onTriggerLeave();
-  const onPopoverEnter = () => hoverCtrl.onPopoverEnter();
-  const onPopoverLeave = () => hoverCtrl.onPopoverLeave();
+  const onTriggerLeave = () => interactionCtrl.onTriggerMouseLeave();
 
   const onTriggerClick = (ev) => {
     if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
     if (ev) ev.stopPropagation();
     hideContextMenu();
-    hoverCtrl.closeImmediate();
-    callRpc({ action: 'openPanel', origin: currentVm.origin, ...readHostWorkspaceHint() });
+    const now = Date.now();
+    if (lastTriggerClickAt > 0 && (now - lastTriggerClickAt) <= 260) {
+      lastTriggerClickAt = 0;
+      emitOpenPanel();
+      return;
+    }
+    lastTriggerClickAt = now;
+    interactionCtrl.onTriggerClick();
   };
 
   const onTriggerContextMenu = (ev) => {
@@ -1834,7 +2948,8 @@ export function buildInjectScript(initialOptions = {}) {
       ev.preventDefault();
       ev.stopPropagation();
     }
-    hoverCtrl.closeImmediate();
+    interactionCtrl.closeTier2();
+    hoverBubbleEl.classList.remove('is-open');
     const x = ev && typeof ev.clientX === 'number' ? ev.clientX : undefined;
     const y = ev && typeof ev.clientY === 'number' ? ev.clientY : undefined;
     renderContextMenu(x, y);
@@ -1843,16 +2958,16 @@ export function buildInjectScript(initialOptions = {}) {
   const onGlobalClick = (ev) => {
     const path = ev && typeof ev.composedPath === 'function' ? ev.composedPath() : [];
     if (path.includes(host) || path.includes(portalHost)) return;
+    lastTriggerClickAt = 0;
     hideContextMenu();
-    if (!hoverCtrl.getState().confirmLocked) {
-      hoverCtrl.closeImmediate();
-    }
+    interactionCtrl.onOutsideClick();
   };
 
   const onGlobalKeyDown = (ev) => {
     if (ev && ev.key === 'Escape') {
+      lastTriggerClickAt = 0;
       hideContextMenu();
-      hoverCtrl.closeImmediate();
+      interactionCtrl.onEscape();
     }
   };
 
@@ -1861,8 +2976,11 @@ export function buildInjectScript(initialOptions = {}) {
     if (moved) {
       detectHostTheme();
     }
-    if (hoverCtrl.getState().open) {
-      positionFloatingEl(popoverEl, 360);
+    const st = interactionCtrl.getState();
+    if (st.tier2Open) {
+      positionFloatingEl(popoverEl, 364);
+    } else if (st.tier1Open) {
+      positionFloatingEl(hoverBubbleEl, 300);
     }
     hideContextMenu();
   };
@@ -1871,8 +2989,6 @@ export function buildInjectScript(initialOptions = {}) {
   triggerBtn.addEventListener('mouseleave', onTriggerLeave);
   triggerBtn.addEventListener('click', onTriggerClick);
   triggerBtn.addEventListener('contextmenu', onTriggerContextMenu);
-  popoverEl.addEventListener('mouseenter', onPopoverEnter);
-  popoverEl.addEventListener('mouseleave', onPopoverLeave);
 
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('click', onGlobalClick, true);
@@ -1905,8 +3021,7 @@ export function buildInjectScript(initialOptions = {}) {
     }
   }
 
-  // Avoid full-document DOM observers to prevent main-thread storms on streaming React hosts.
-
+  // Host panel reveal helpers (Antigravity Desktop aux pane)
   function sleepMs(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
@@ -2064,12 +3179,18 @@ export function buildInjectScript(initialOptions = {}) {
     let floatingMarker = null;
     try {
       floatingMarker = document.querySelector(
-        '[data-testid="side-panel-new-tab-button"], [data-testid="new-tab-card-extensions"]'
+        '[data-testid="side-panel-new-tab-button"], [data-testid="new-tab-card-extensions"], [aria-label="Overview"], [aria-label="\\u6982\\u89c8"]'
       );
     } catch (_err) {
       floatingMarker = null;
     }
     if (floatingMarker && isElVisible(floatingMarker)) {
+      const mr = typeof floatingMarker.getBoundingClientRect === 'function'
+        ? floatingMarker.getBoundingClientRect()
+        : null;
+      if (mr && mr.width >= 120 && mr.height >= 120) {
+        return floatingMarker;
+      }
       let cur = floatingMarker.parentElement;
       while (cur && cur !== document.body && cur !== document.documentElement) {
         const r = typeof cur.getBoundingClientRect === 'function' ? cur.getBoundingClientRect() : null;
@@ -2078,6 +3199,40 @@ export function buildInjectScript(initialOptions = {}) {
       }
     }
     return null;
+  }
+
+  function normalizeAuxButtonText(el) {
+    if (!el) return '';
+    const raw = String(el.textContent || '')
+      .replace(/[>\\u203a\\u25b8\\u25b6]/g, ' ')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (raw) return raw;
+    if (typeof el.getAttribute === 'function') {
+      return String(el.getAttribute('aria-label') || el.getAttribute('title') || '')
+        .replace(/\\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+    }
+    return '';
+  }
+
+  function isPluginsTriggerButton(btn) {
+    if (!btn || !isElVisible(btn)) return false;
+    if (typeof btn.closest === 'function') {
+      try {
+        if (btn.closest('[data-testid="conversation-view"]')) return false;
+      } catch (_err) {
+        // ignore
+      }
+    }
+    const text = normalizeAuxButtonText(btn);
+    const hp = typeof btn.getAttribute === 'function' ? String(btn.getAttribute('aria-haspopup') || '') : '';
+    return (
+      (text === 'plugins' || text === 'extensions' || text === '\\u63d2\\u4ef6') &&
+      (!hp || hp === 'menu' || hp === 'listbox' || hp === 'true')
+    );
   }
 
   function findAuxPluginsButton(auxPane) {
@@ -2093,14 +3248,25 @@ export function buildInjectScript(initialOptions = {}) {
     }
     if (auxPane && typeof auxPane.querySelectorAll === 'function') {
       try {
-        const candidates = auxPane.querySelectorAll('button, [role="button"]');
+        const candidates = auxPane.querySelectorAll('button, [role="button"], [aria-haspopup="menu"], [aria-haspopup="listbox"]');
         for (const btn of candidates) {
-          if (!isElVisible(btn)) continue;
-          const text = String(btn.textContent || '').trim().toLowerCase();
-          const hp = typeof btn.getAttribute === 'function' ? btn.getAttribute('aria-haspopup') : '';
-          if ((text === 'plugins' || text === 'extensions' || text === '\u63d2\u4ef6') && (!hp || hp === 'menu' || hp === 'listbox')) {
-            return btn;
+          if (isPluginsTriggerButton(btn)) return btn;
+        }
+      } catch (_err) {
+        // ignore
+      }
+    }
+    if (typeof document.querySelectorAll === 'function') {
+      try {
+        const winW = typeof window.innerWidth === 'number' && window.innerWidth > 0 ? window.innerWidth : 0;
+        const candidates = document.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="listbox"], button, [role="button"]');
+        for (const btn of candidates) {
+          if (!isPluginsTriggerButton(btn)) continue;
+          if (winW > 0 && typeof btn.getBoundingClientRect === 'function') {
+            const r = btn.getBoundingClientRect();
+            if (r && r.left < winW * 0.4) continue;
           }
+          return btn;
         }
       } catch (_err) {
         // ignore
@@ -2233,18 +3399,112 @@ export function buildInjectScript(initialOptions = {}) {
     return null;
   }
 
-  async function tryOpenCastRunViaPluginsButton(auxPane) {
-    const pluginsBtn = findAuxPluginsButton(auxPane);
-    if (!pluginsBtn || typeof pluginsBtn.click !== 'function') return false;
-    pluginsBtn.click();
-    for (let i = 0; i < 10; i += 1) {
+  function dispatchPointerClickSequence(el) {
+    if (!el || typeof el.dispatchEvent !== 'function') return;
+    const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    const cx = rect ? rect.left + rect.width / 2 : 0;
+    const cy = rect ? rect.top + rect.height / 2 : 0;
+    const baseOpts = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      button: 0,
+      buttons: 1,
+      clientX: cx,
+      clientY: cy,
+    };
+    try {
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, baseOpts, { pointerId: 1, pointerType: 'mouse', isPrimary: true })));
+      } else if (typeof Event === 'function') {
+        el.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      }
+    } catch (_err) {
+      // ignore
+    }
+    try {
+      if (typeof MouseEvent === 'function') {
+        el.dispatchEvent(new MouseEvent('mousedown', baseOpts));
+      } else if (typeof Event === 'function') {
+        el.dispatchEvent(new Event('mousedown', { bubbles: true, cancelable: true }));
+      }
+    } catch (_err) {
+      // ignore
+    }
+    try {
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, baseOpts, { buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true })));
+      } else if (typeof Event === 'function') {
+        el.dispatchEvent(new Event('pointerup', { bubbles: true, cancelable: true }));
+      }
+    } catch (_err) {
+      // ignore
+    }
+    try {
+      if (typeof MouseEvent === 'function') {
+        el.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, baseOpts, { buttons: 0 })));
+      } else if (typeof Event === 'function') {
+        el.dispatchEvent(new Event('mouseup', { bubbles: true, cancelable: true }));
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  function clickMenuItemRobustly(menuItem) {
+    if (!menuItem) return false;
+    dispatchPointerClickSequence(menuItem);
+    if (typeof menuItem.click === 'function') {
+      menuItem.click();
+    }
+    return true;
+  }
+
+  async function waitForCastRunMenuItem(attempts) {
+    for (let i = 0; i < attempts; i += 1) {
       await sleepMs(50);
       const menuItem = findCastRunMenuItem();
       if (menuItem && typeof menuItem.click === 'function') {
-        menuItem.click();
-        return true;
+        return menuItem;
       }
     }
+    return null;
+  }
+
+  async function tryOpenCastRunViaPluginsButton(auxPane) {
+    const pluginsBtn = findAuxPluginsButton(auxPane);
+    if (!pluginsBtn) return false;
+
+    // 1) Try standard click first (fast path & avoids toggling twice when click opens the menu)
+    if (typeof pluginsBtn.click === 'function') {
+      pluginsBtn.click();
+    }
+    let menuItem = await waitForCastRunMenuItem(5);
+    if (menuItem) {
+      return clickMenuItemRobustly(menuItem);
+    }
+
+    // 2) Radix / Base UI DropdownMenu.Trigger often listens to pointerdown/mousedown rather than click
+    dispatchPointerClickSequence(pluginsBtn);
+    menuItem = await waitForCastRunMenuItem(6);
+    if (menuItem) {
+      return clickMenuItemRobustly(menuItem);
+    }
+
+    // 3) Keyboard fallback for accessible menu triggers
+    try {
+      if (typeof pluginsBtn.focus === 'function') pluginsBtn.focus();
+      if (typeof pluginsBtn.dispatchEvent === 'function' && typeof KeyboardEvent === 'function') {
+        pluginsBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      }
+    } catch (_err) {
+      // ignore
+    }
+    menuItem = await waitForCastRunMenuItem(5);
+    if (menuItem) {
+      return clickMenuItemRobustly(menuItem);
+    }
+
     if (typeof document.dispatchEvent === 'function' && typeof KeyboardEvent === 'function') {
       try {
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
@@ -2331,7 +3591,7 @@ export function buildInjectScript(initialOptions = {}) {
             await sleepMs(50);
             const menuItem = findCastRunMenuItem();
             if (menuItem && typeof menuItem.click === 'function') {
-              menuItem.click();
+              clickMenuItemRobustly(menuItem);
               return { ok: true, mode: 'aux_menu' };
             }
             if (findAuxPluginsButton(auxPane)) {
@@ -2349,6 +3609,10 @@ export function buildInjectScript(initialOptions = {}) {
             }
           }
         }
+      } else if (hasAuxToggle) {
+        if (await tryOpenCastRunViaPluginsButton(null)) {
+          return { ok: true, mode: 'aux_plugins_menu' };
+        }
       }
 
       if (!hasAuxToggle) {
@@ -2364,6 +3628,42 @@ export function buildInjectScript(initialOptions = {}) {
       return { ok: false, reason: String(err && err.message ? err.message : err) };
     } finally {
       revealInFlight = false;
+    }
+  };
+
+  window[REPLY_RESULT_NAME] = function onOverlayReplyResult(res) {
+    if (unmounted || !res || typeof res !== 'object') return;
+    const reqId = typeof res.requestId === 'string' ? res.requestId : '';
+    let key = '';
+    if (reqId && pendingReplies[reqId]) {
+      key = pendingReplies[reqId].key;
+      delete pendingReplies[reqId];
+    } else if (res.runId || res.taskId) {
+      key = String(res.runId || '') + ':' + String(res.taskId || '');
+    }
+    if (!key) return;
+
+    if (res.ok) {
+      suppressPopoverRender = true;
+      interactionCtrl.clearDraft(key);
+      suppressPopoverRender = false;
+      replyStateByKey[key] = { status: 'ok', requestId: reqId, error: null };
+      renderPopover();
+      const timerId = setTimeout(() => {
+        replyOkTimers.delete(timerId);
+        if (replyStateByKey[key] && replyStateByKey[key].status === 'ok') {
+          delete replyStateByKey[key];
+          if (!unmounted) renderPopover();
+        }
+      }, 1600);
+      replyOkTimers.add(timerId);
+    } else {
+      replyStateByKey[key] = {
+        status: 'error',
+        requestId: reqId,
+        error: String(res.error || 'reply_failed'),
+      };
+      renderPopover();
     }
   };
 
@@ -2399,6 +3699,7 @@ export function buildInjectScript(initialOptions = {}) {
         }
       }
     }
+
     const nextSig = JSON.stringify({
       s: currentSnapshot,
       c: currentConfig,
@@ -2409,8 +3710,11 @@ export function buildInjectScript(initialOptions = {}) {
     if (nextSig === lastPayloadSignature && hostConnected && portalConnected) {
       if (mountHostElement(currentVm.position)) {
         detectHostTheme();
-        if (hoverCtrl.getState().open) {
-          positionFloatingEl(popoverEl, 360);
+        const st = interactionCtrl.getState();
+        if (st.tier2Open) {
+          positionFloatingEl(popoverEl, 364);
+        } else if (st.tier1Open) {
+          positionFloatingEl(hoverBubbleEl, 300);
         }
       }
       scheduleReconcile();
@@ -2418,18 +3722,84 @@ export function buildInjectScript(initialOptions = {}) {
     }
     lastPayloadSignature = nextSig;
 
-    currentVm = computeCapsuleViewModel(currentSnapshot, currentConfig, {
-      hostLang: readHostLanguage(),
-    });
+    // Evaluate preliminary VM to detect active -> all-completed transition for 20s doneLatch
+    const prelimVm = computeCapsuleViewModel(currentSnapshot, currentConfig, buildRuntimeOpts());
+    if (prelimVm.activeCount > 0) {
+      clearDoneLatch();
+      prevHadActiveRun = true;
+      const activeRun = prelimVm.runs.find((r) => r.isActive) || prelimVm.runs[0] || null;
+      lastActiveRunMeta = activeRun
+        ? {
+            runId: activeRun.runId,
+            runName: activeRun.runName,
+            completedCount: activeRun.completedCount,
+            totalCount: activeRun.taskCount,
+          }
+        : {
+            runId: prelimVm.activeRunId || '',
+            runName: '',
+            completedCount: prelimVm.completedTasks,
+            totalCount: prelimVm.totalTasks,
+          };
+    } else if (
+      prevHadActiveRun &&
+      prelimVm.activeCount === 0 &&
+      prelimVm.needsInputCount === 0 &&
+      !prelimVm.isPaused &&
+      !prelimVm.hasUnreadFailure
+    ) {
+      prevHadActiveRun = false;
+      const matchedRun =
+        (lastActiveRunMeta &&
+          lastActiveRunMeta.runId &&
+          prelimVm.runs.find((r) => r.runId === lastActiveRunMeta.runId)) ||
+        prelimVm.runs[0] ||
+        null;
+      if (!matchedRun || !matchedRun.isFailed) {
+        const completedCount = matchedRun
+          ? matchedRun.completedCount
+          : Math.max(prelimVm.completedTasks, lastActiveRunMeta ? lastActiveRunMeta.completedCount : 0);
+        const totalCount = matchedRun
+          ? Math.max(completedCount, matchedRun.taskCount)
+          : Math.max(completedCount, prelimVm.totalTasks, lastActiveRunMeta ? lastActiveRunMeta.totalCount : 0);
+        doneLatch = {
+          runId: (matchedRun && matchedRun.runId) || (lastActiveRunMeta && lastActiveRunMeta.runId) || '',
+          runName: (matchedRun && matchedRun.runName) || (lastActiveRunMeta && lastActiveRunMeta.runName) || '',
+          completedCount,
+          totalCount,
+          expiresAtMs: Date.now() + 20000,
+        };
+        if (doneLatchTimer !== null) {
+          clearTimeout(doneLatchTimer);
+        }
+        doneLatchTimer = setTimeout(() => {
+          doneLatchTimer = null;
+          doneLatch = null;
+          if (!unmounted) {
+            currentVm = computeCapsuleViewModel(currentSnapshot, currentConfig, buildRuntimeOpts());
+            renderAll();
+          }
+        }, 20000);
+      }
+      lastActiveRunMeta = null;
+    } else if (prelimVm.needsInputCount > 0 || prelimVm.hasUnreadFailure || prelimVm.isPaused) {
+      clearDoneLatch();
+    }
 
-    const hState = hoverCtrl.getState();
-    if (hState.armedKillRunId && hState.armedKillRunId !== currentVm.activeRunId) {
-      hoverCtrl.disarmKillConfirm();
+    currentVm = computeCapsuleViewModel(currentSnapshot, currentConfig, buildRuntimeOpts());
+
+    const iState = interactionCtrl.getState();
+    if (iState.armedKillRunId) {
+      const stillActive = currentVm.runs.some(
+        (r) => r.runId === iState.armedKillRunId && (r.isActive || r.isNeedsInput)
+      );
+      if (!stillActive) {
+        interactionCtrl.cancelKill();
+      }
     }
 
     mountHostElement(currentVm.position);
     scheduleReconcile();
-
     renderAll();
   };
 
@@ -2437,11 +3807,17 @@ export function buildInjectScript(initialOptions = {}) {
     if (unmounted) return;
     unmounted = true;
 
-    hoverCtrl.dispose();
+    destroyMiniOffice();
+    interactionCtrl.destroy();
+    clearDoneLatch();
     if (copiedTimer !== null) {
       clearTimeout(copiedTimer);
       copiedTimer = null;
     }
+    for (const timerId of replyOkTimers) {
+      clearTimeout(timerId);
+    }
+    replyOkTimers.clear();
     if (reconcileTimer !== null) {
       clearTimeout(reconcileTimer);
       reconcileTimer = null;
@@ -2455,8 +3831,6 @@ export function buildInjectScript(initialOptions = {}) {
     triggerBtn.removeEventListener('mouseleave', onTriggerLeave);
     triggerBtn.removeEventListener('click', onTriggerClick);
     triggerBtn.removeEventListener('contextmenu', onTriggerContextMenu);
-    popoverEl.removeEventListener('mouseenter', onPopoverEnter);
-    popoverEl.removeEventListener('mouseleave', onPopoverLeave);
 
     if (typeof document.removeEventListener === 'function') {
       document.removeEventListener('click', onGlobalClick, true);
@@ -2496,6 +3870,11 @@ export function buildInjectScript(initialOptions = {}) {
       delete window[REVEAL_NAME];
     } catch (_err) {
       window[REVEAL_NAME] = undefined;
+    }
+    try {
+      delete window[REPLY_RESULT_NAME];
+    } catch (_err) {
+      window[REPLY_RESULT_NAME] = undefined;
     }
   };
 

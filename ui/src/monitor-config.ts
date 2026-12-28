@@ -239,6 +239,7 @@ export interface MonitorFocusDirective {
   task_id: string | null;
   open_settings: boolean;
   ts: number;
+  tab?: ViewTab | null;
   workspace_context?: Record<string, unknown> | null;
   passive?: boolean;
 }
@@ -351,6 +352,12 @@ function normEnum<T extends string>(value: unknown, allowed: readonly T[], fallb
   return typeof value === 'string' && (allowed as readonly string[]).includes(value)
     ? (value as T)
     : fallback;
+}
+
+export function normalizeViewTab(value: unknown): ViewTab | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return (VIEW_TABS as readonly string[]).includes(trimmed) ? (trimmed as ViewTab) : null;
 }
 
 function normInt(value: unknown, low: number, high: number, fallback: number): number {
@@ -798,6 +805,7 @@ export function parseMonitorFocusDirective(raw: unknown): MonitorFocusDirective 
   const hasFields =
     'run_id' in target ||
     'task_id' in target ||
+    'tab' in target ||
     'open_settings' in target ||
     'workspace_context' in target ||
     'ts' in target;
@@ -805,6 +813,7 @@ export function parseMonitorFocusDirective(raw: unknown): MonitorFocusDirective 
 
   const runId = typeof target.run_id === 'string' && target.run_id.trim() ? target.run_id.trim() : null;
   const taskId = typeof target.task_id === 'string' && target.task_id.trim() ? target.task_id.trim() : null;
+  const tab = normalizeViewTab(target.tab);
   const openSettings = Boolean(target.open_settings);
   const ts = typeof target.ts === 'number' && Number.isFinite(target.ts) ? target.ts : 0;
   const wsCtx =
@@ -818,7 +827,7 @@ export function parseMonitorFocusDirective(raw: unknown): MonitorFocusDirective 
         ? obj.origin.trim()
         : '';
 
-  if (!runId && !taskId && !openSettings && !wsCtx && ts === 0) return null;
+  if (!runId && !taskId && !tab && !openSettings && !wsCtx && ts === 0) return null;
 
   const result: MonitorFocusDirective = {
     origin,
@@ -827,6 +836,9 @@ export function parseMonitorFocusDirective(raw: unknown): MonitorFocusDirective 
     open_settings: openSettings,
     ts,
   };
+  if (tab) {
+    result.tab = tab;
+  }
   if (wsCtx) {
     result.workspace_context = wsCtx;
   }

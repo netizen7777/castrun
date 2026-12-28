@@ -338,7 +338,15 @@ export function classifyHostTarget(hostId, target, options = {}) {
   };
 }
 
-function buildPanelQueryString({ origin, runId, taskId, openSettings }) {
+export const VALID_PANEL_TABS = Object.freeze(['timeline', 'diff', 'logs']);
+const VALID_PANEL_TAB_SET = new Set(VALID_PANEL_TABS);
+
+export function normalizePanelTab(raw) {
+  const cleaned = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return VALID_PANEL_TAB_SET.has(cleaned) ? cleaned : null;
+}
+
+function buildPanelQueryString({ origin, runId, taskId, openSettings, tab }) {
   const params = new URLSearchParams();
   if (origin && String(origin).trim()) {
     params.set('origin', String(origin).trim());
@@ -348,6 +356,10 @@ function buildPanelQueryString({ origin, runId, taskId, openSettings }) {
   }
   if (taskId && String(taskId).trim()) {
     params.set('task', String(taskId).trim());
+  }
+  const validTab = normalizePanelTab(tab);
+  if (validTab) {
+    params.set('tab', validTab);
   }
   if (openSettings) {
     params.set('settings', '1');
@@ -366,6 +378,7 @@ function buildPanelQueryString({ origin, runId, taskId, openSettings }) {
  *   adminPort?: number,
  *   runId?: string | null,
  *   taskId?: string | null,
+ *   tab?: 'timeline' | 'diff' | 'logs' | null,
  *   openSettings?: boolean,
  * }} options
  */
@@ -377,6 +390,7 @@ export function buildPanelOpenPlan(options = {}) {
     adminPort = 28891,
     runId = null,
     taskId = null,
+    tab = null,
     openSettings = false,
     portFile = '',
     schemeOverride = '',
@@ -393,6 +407,7 @@ export function buildPanelOpenPlan(options = {}) {
     origin: resolvedOrigin,
     runId,
     taskId,
+    tab,
     openSettings: Boolean(openSettings),
   });
 

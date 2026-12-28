@@ -86,9 +86,11 @@ import {
   deepMergeMonitorConfig,
   mergeMonitorConfigPatches,
   normalizeMonitorConfig,
+  normalizeViewTab,
   parseMonitorFocusDirective,
   resolveReducedMotion,
   type OfficeHeightMode,
+  type ViewTab,
 } from './monitor-config.ts';
 import {hashString, reconcileKeyedList, type KeyedItem} from './reconcile.ts';
 import {createSettingsDrawer, type SettingsDrawerController} from './settings.ts';
@@ -295,6 +297,7 @@ export interface MonitorLocationParams {
   runId: string | null;
   taskId: string | null;
   openSettings: boolean;
+  tab?: ViewTab;
 }
 
 function firstNonEmptyParam(params: URLSearchParams, keys: readonly string[]): string | null {
@@ -316,6 +319,7 @@ export function parseMonitorLocationParams(
     const origin = firstNonEmptyParam(params, ['origin']);
     const runId = firstNonEmptyParam(params, ['run_id', 'runId', 'run']);
     const taskId = firstNonEmptyParam(params, ['task_id', 'taskId', 'task']);
+    const tab = normalizeViewTab(firstNonEmptyParam(params, ['tab']));
     const rawSettingsKey = params.has('open_settings')
       ? 'open_settings'
       : params.has('openSettings')
@@ -328,7 +332,9 @@ export function parseMonitorLocationParams(
       const rawVal = (params.get(rawSettingsKey) ?? '').trim().toLowerCase();
       openSettings = rawVal !== '0' && rawVal !== 'false' && rawVal !== 'no' && rawVal !== 'off';
     }
-    return {origin, runId, taskId, openSettings};
+    return tab
+      ? {origin, runId, taskId, openSettings, tab}
+      : {origin, runId, taskId, openSettings};
   } catch {
     return {origin: null, runId: null, taskId: null, openSettings: false};
   }
@@ -417,6 +423,7 @@ const state = {
   scopeMode: 'workspace' as ScopeMode,
   projectFilter: '' as string,
   pendingFocusRunId: '' as string,
+  pendingFocusTab: null as ViewTab | null,
   hasExplicitToolRunId: false,
   isWideViewport:
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -949,7 +956,7 @@ function applyMonitorConfig(
     state.scopeMode = cfg.view.default_scope;
   }
   if (opts?.isInitial || cfg.view.default_tab !== prev.view.default_tab) {
-    state.activeTab = cfg.view.default_tab;
+    state.activeTab = state.pendingFocusTab ?? cfg.view.default_tab;
     if (dom.mounted && state.activeTab !== 'timeline' && state.selectedRunId && state.selectedTaskId) {
       void refreshTaskArtifactsIfNeeded(false);
     }
@@ -1038,6 +1045,13 @@ function applyFocusDirective(
       }
     }
   }
+  const focusTab = normalizeViewTab(focus.tab);
+  if (focusTab) {
+    state.activeTab = focusTab;
+    if (opts?.deferRefresh) {
+      state.pendingFocusTab = focusTab;
+    }
+  }
   if (focus.run_id) {
     if (focus.task_id) {
       state.pendingOfficeTaskId = focus.task_id;
@@ -1058,6 +1072,11 @@ function applyFocusDirective(
       state.selectedTaskId = focus.task_id;
     } else {
       selectTaskInCurrentRun(focus.task_id);
+    }
+  } else if (focusTab && !opts?.deferRefresh) {
+    render();
+    if (state.activeTab !== 'timeline' && state.selectedRunId && state.selectedTaskId) {
+      void refreshTaskArtifactsIfNeeded(false);
     }
   }
   if (focus.open_settings) {
@@ -1347,6 +1366,13 @@ function applyStructuredPayload(sc: unknown): void {
     if (focus.task_id) {
       state.selectedTaskId = focus.task_id;
       state.pendingOfficeTaskId = focus.task_id;
+    }
+    const focusTab = normalizeViewTab(focus.tab);
+    if (focusTab) {
+      state.activeTab = focusTab;
+      if (!dom.mounted) {
+        state.pendingFocusTab = focusTab;
+      }
     }
   }
   if ('workspace_context' in obj || 'workspaceContext' in obj) {
@@ -5952,6 +5978,10 @@ async function boot(): Promise<void> {
     state.selectedTaskId = locParams.taskId;
     state.pendingOfficeTaskId = locParams.taskId;
   }
+  if (locParams.tab) {
+    state.activeTab = locParams.tab;
+    state.pendingFocusTab = locParams.tab;
+  }
   if (locParams.openSettings) {
     state.pendingOpenSettings = true;
   }
@@ -6027,7 +6057,19 @@ async function boot(): Promise<void> {
   const finishInitialBoot = (): void => {
     state.bootReady = true;
     bootSplashStageKey = '';
+    if (state.pendingFocusTab) {
+      state.activeTab = state.pendingFocusTab;
+      state.pendingFocusTab = null;
+    }
     render();
+    if (
+      state.activeTab !== 'timeline' &&
+      state.selectedRunId &&
+      state.selectedTaskId &&
+      state.artifactsKey !== `${state.selectedRunId}:${state.selectedTaskId}`
+    ) {
+      void refreshTaskArtifactsIfNeeded(false);
+    }
     if (state.dropdownOpen) renderPickerMenu();
     if (state.pendingOpenSettings) {
       const tab = state.pendingOpenSettingsTab || undefined;
@@ -6175,21 +6217,38 @@ async function boot(): Promise<void> {
     },
     onHostCommand: (cmd: HostCommand) => {
       if (cmd.type === 'focusRun') {
+        const focusTab = normalizeViewTab((cmd as {tab?: unknown}).tab);
+        const runId = typeof cmd.runId === 'string' ? cmd.runId.trim() : '';
+        if (focusTab) {
+          state.activeTab = focusTab;
+          if (!dom.mounted) {
+            state.pendingFocusTab = focusTab;
+          }
+        }
         if (cmd.taskId) {
           state.pendingOfficeTaskId = cmd.taskId;
         }
         if (!dom.mounted) {
-          state.selectedRunId = cmd.runId;
-          state.pendingFocusRunId = cmd.runId;
-          state.hasExplicitToolRunId = true;
+          if (runId) {
+            state.selectedRunId = runId;
+            state.pendingFocusRunId = runId;
+            state.hasExplicitToolRunId = true;
+          }
           if (cmd.taskId) state.selectedTaskId = cmd.taskId;
           return;
         }
-        if (cmd.runId === state.selectedRunId && cmd.taskId) {
-          state.pendingOfficeTaskId = '';
-          selectTaskInCurrentRun(cmd.taskId);
-        } else {
-          selectRun(cmd.runId, {fromFocus: true});
+        if (runId) {
+          if (runId === state.selectedRunId && cmd.taskId) {
+            state.pendingOfficeTaskId = '';
+            selectTaskInCurrentRun(cmd.taskId);
+          } else {
+            selectRun(runId, {fromFocus: true});
+          }
+        } else if (focusTab) {
+          render();
+          if (state.activeTab !== 'timeline' && state.selectedRunId && state.selectedTaskId) {
+            void refreshTaskArtifactsIfNeeded(false);
+          }
         }
       } else if (cmd.type === 'openSettings') {
         if (!dom.mounted) {
@@ -6478,6 +6537,7 @@ function resetMonitorRuntimeForRemount(): void {
   state.scopeMode = 'workspace';
   state.projectFilter = '';
   state.pendingFocusRunId = '';
+  state.pendingFocusTab = null;
   state.hasExplicitToolRunId = false;
   state.pollInFlight = false;
   state.actionInFlight = false;

@@ -9,12 +9,16 @@ import {
   DEFAULT_CAPSULE_CONFIG,
   WORKER_COLORS,
   computeCapsuleViewModel,
+  computeFailureSignature,
+  createCapsuleInteractionController,
   createHoverController,
   mapTaskStatusBubble,
   normalizeOverlayLocale,
+  normalizeRoleKey,
   resolveAnchorPlacement,
   resolveOverlayLocale,
 } from '../capsule-state.mjs';
+import { CAPSULE_SPRITES } from '../capsule-sprites.mjs';
 import {
   buildLocalHandoff,
   clearLocalManifestCache,
@@ -22,6 +26,7 @@ import {
 } from '../local-store.mjs';
 import {
   PORTAL_ELEMENT_ID,
+  REPLY_RESULT_HOOK_NAME,
   REVEAL_HOOK_NAME,
   ROOT_ELEMENT_ID,
   RPC_BINDING_NAME,
@@ -87,7 +92,12 @@ function createMiniDom() {
       this.shadowRoot = null;
       this.disabled = false;
       this.title = '';
+      this.value = '';
+      this.type = '';
+      this.placeholder = '';
     }
+    focus() {}
+    setSelectionRange() {}
     get parentElement() { return this.parentNode; }
     get firstChild() { return this.children[0] || null; }
     get nextSibling() {
@@ -557,11 +567,14 @@ test('buildInjectScript produces valid JS with Shadow DOM, hooks, coexistence, R
   assert.match(script, new RegExp(RPC_BINDING_NAME));
   assert.match(script, new RegExp(UPDATE_HOOK_NAME));
   assert.match(script, new RegExp(UNMOUNT_HOOK_NAME));
+  assert.match(script, new RegExp(REPLY_RESULT_HOOK_NAME));
   assert.match(script, /attachShadow/);
-  assert.match(script, /360px/);
-  assert.match(script, /38px/);
-  assert.match(script, /打开完整面板/);
+  assert.match(script, /364px/);
+  assert.match(script, /56px/);
+  assert.match(script, /完整面板 ↗/);
   assert.match(script, /已复制/);
+  assert.equal(script.includes('createPixelAgentSvg'), false, 'legacy 7x8 block sprite helper must be removed');
+  assert.match(script, /data:image\/png;base64,/);
 
   // Execute inside a lightweight stub window/document to verify mount, update, RPC, and clean unmount
   const { MockNode, doc, win } = createMiniDom();
@@ -579,17 +592,25 @@ test('buildInjectScript produces valid JS with Shadow DOM, hooks, coexistence, R
   runner(win, doc);
 
   const mountedHost = doc.getElementById(ROOT_ELEMENT_ID);
+  const portalHost = doc.getElementById(PORTAL_ELEMENT_ID);
   assert.ok(mountedHost, 'capsule root should be mounted');
   assert.ok(mountedHost.shadowRoot, 'capsule should use Shadow DOM');
   assert.equal(titlebar.children[0], mountedHost, 'auto position should insert before usage-monitor');
   assert.equal(titlebar.children[1], usageCapsule);
   assert.equal(typeof win[UPDATE_HOOK_NAME], 'function');
   assert.equal(typeof win[UNMOUNT_HOOK_NAME], 'function');
+  assert.equal(typeof win[REPLY_RESULT_HOOK_NAME], 'function');
 
-  // Trigger left-click -> emits openPanel RPC
+  // Single left-click toggles Tier 2 popover; rapid second click (double-click <= 260ms) emits openPanel RPC
   const triggerBtn = mountedHost.shadowRoot.children.find((n) => n.className.includes('cr-capsule'));
+  const popoverEl = portalHost.shadowRoot.children.find((n) => n.className.includes('cr-popover'));
   assert.ok(triggerBtn, 'capsule trigger button should exist');
+  assert.ok(popoverEl, 'tier 2 popover should exist');
   triggerBtn.dispatch('click');
+  assert.equal(popoverEl.classList.contains('is-open'), true, 'single click should open Tier 2 popover');
+  assert.equal(rpcCalls.length, 0);
+  triggerBtn.dispatch('click');
+  assert.equal(popoverEl.classList.contains('is-open'), false, 'double click should close Tier 2 and open panel');
   assert.equal(rpcCalls.length, 1);
   assert.deepEqual(rpcCalls[0], { action: 'openPanel', origin: 'antigravity_desktop' });
 
@@ -606,6 +627,7 @@ test('buildInjectScript produces valid JS with Shadow DOM, hooks, coexistence, R
   assert.equal(doc.getElementById(ROOT_ELEMENT_ID), null);
   assert.equal(win[UPDATE_HOOK_NAME], undefined);
   assert.equal(win[UNMOUNT_HOOK_NAME], undefined);
+  assert.equal(win[REPLY_RESULT_HOOK_NAME], undefined);
   assert.equal(doc._listenerCount(), 0);
   assert.equal(win._listenerCount(), 0);
 });
@@ -707,7 +729,7 @@ test('computeCapsuleViewModel renders en/auto locales, precedence, and builtin r
   assert.equal(enVm.locale, 'en');
   assert.deepEqual(
     enVm.segments.map((s) => s.text),
-    ['2 running', '1/4', '1m30s', '⏸ Paused']
+    ['1/4', '1m30s', '⏸ Paused']
   );
   assert.equal(enVm.runs[0].activeTasks[0].roleLabel, 'Scout');
   assert.equal(enVm.runs[0].activeTasks[0].statusBubble, 'Coding');
@@ -813,18 +835,15 @@ test('buildInjectScript supports auto hostLang detection and hot language switch
     const menuEl = findByClass(portalHost.shadowRoot, 'cr-context-menu');
 
     assert.equal(triggerBtn.getAttribute('aria-label'), 'CastRun Monitor');
-    assert.ok(collectTexts(triggerBtn).includes('1 running'));
+    assert.ok(collectTexts(triggerBtn).includes('1/2'));
 
-    // Open hover popover after 180ms
-    triggerBtn.dispatch('mouseenter');
-    timers.advanceBy(180);
+    // Click opens Tier 2 popover directly
+    triggerBtn.dispatch('click');
     assert.ok(popoverEl.classList.contains('is-open'));
     let popTexts = collectTexts(popoverEl);
-    assert.ok(popTexts.includes('Open Monitor ↗'));
-    assert.ok(popTexts.includes('Coding'));
-    assert.ok(popTexts.includes('Builder · Coding'));
-    assert.ok(popTexts.includes('Pause writes'));
+    assert.ok(popTexts.includes('Full Panel ↗'));
     assert.ok(popTexts.includes('Copy handoff'));
+    assert.ok(popTexts.includes('Diff'));
     assert.ok(popTexts.includes('Kill Run'));
 
     // Arm 4s kill-confirm lock in English
@@ -859,20 +878,18 @@ test('buildInjectScript supports auto hostLang detection and hot language switch
     });
 
     assert.equal(triggerBtn.getAttribute('aria-label'), 'CastRun 监控');
-    assert.ok(collectTexts(triggerBtn).includes('1 运行中'));
+    assert.ok(collectTexts(triggerBtn).includes('1/2'));
     popTexts = collectTexts(popoverEl);
-    assert.ok(popTexts.includes('打开完整面板 ↗'));
-    assert.ok(popTexts.includes('敲代码'));
-    assert.ok(popTexts.includes('一线搬砖侠 · 敲代码'));
-    assert.ok(popTexts.includes('暂停写入'));
+    assert.ok(popTexts.includes('完整面板 ↗'));
     assert.ok(popTexts.includes('复制交接'));
+    assert.ok(popTexts.includes('Diff'));
     assert.ok(popTexts.includes('取消'));
     assert.ok(popTexts.includes('确认终止?'));
 
     // Open context menu in zh-CN, then hot-switch back to en
     triggerBtn.dispatch('contextmenu', { clientX: 800, clientY: 30 });
     assert.ok(menuEl.classList.contains('is-open'));
-    assert.deepEqual(collectTexts(menuEl), ['刷新状态', '暂停写入', '打开设置']);
+    assert.deepEqual(collectTexts(menuEl), ['刷新状态', '暂停写入', '打开设置', '打开完整面板 ↗']);
 
     win[UPDATE_HOOK_NAME]({
       snapshot: {
@@ -883,7 +900,7 @@ test('buildInjectScript supports auto hostLang detection and hot language switch
       },
       config: { enabled: true, appearance: { language: 'en' } },
     });
-    assert.deepEqual(collectTexts(menuEl), ['Refresh status', 'Pause writes', 'Open settings']);
+    assert.deepEqual(collectTexts(menuEl), ['Refresh status', 'Pause writes', 'Open settings', 'Open Monitor ↗']);
 
     win[UNMOUNT_HOOK_NAME]();
   } finally {
@@ -1012,9 +1029,9 @@ test('capsule auto-reanchors from fixed_fallback to delayed Antigravity toolbar,
     config: { enabled: true, idle_mode: 'icon', position: 'auto', appearance: { language: 'zh-CN' } },
   });
 
-  // 1. Borderless capsule trigger CSS & 16px SVG icon button CSS
-  assert.match(script, /\.cr-capsule\s*\{[^}]*border:\s*none;/);
-  assert.equal(/\.cr-capsule\.tone-(?:active|warn|bad)\s*\{[^}]*border-color:/.test(script), false);
+  // 1. Subtle 1px pill border, tabular-nums, & 16px SVG icon button CSS
+  assert.match(script, /\.cr-capsule\s*\{[^}]*border:\s*1px solid var\(--cr-pill-border\);/);
+  assert.match(script, /font-variant-numeric:\s*tabular-nums;/);
   assert.match(script, /\.cr-icon-btn svg\s*\{[^}]*width:\s*16px;[^}]*height:\s*16px;/);
 
   // 2. resolveAnchorPlacement prioritizes visible pane-titlebar-toolbar and skips hidden 0x0 containers
@@ -1088,17 +1105,18 @@ test('capsule auto-reanchors from fixed_fallback to delayed Antigravity toolbar,
     assert.equal(host.parentNode, toolbar);
     assert.equal(host.nextSibling, usagePeer);
 
-    // Hover popover renders a 16x16 SVG gear icon inside .cr-icon-btn (no tiny '⚙' glyph)
+    // Click opens Tier 2 popover with 16x16 SVG icon buttons inside header
     const portalHost = doc.getElementById(PORTAL_ELEMENT_ID);
     assert.ok(portalHost, 'portal host should exist on document.body');
     assert.equal(portalHost.parentNode, doc.body, 'portal must stay on body even after trigger anchors into titlebar');
     assert.equal(portalHost.getAttribute('data-theme'), host.getAttribute('data-theme'));
     const triggerBtn = findByClass(host.shadowRoot, 'cr-capsule');
     const popoverEl = findByClass(portalHost.shadowRoot, 'cr-popover');
-    triggerBtn.dispatch('mouseenter');
-    timers.advanceBy(180);
+    triggerBtn.dispatch('click');
     assert.ok(popoverEl.classList.contains('is-open'));
-    const settingsBtn = findByClass(popoverEl, 'cr-icon-btn');
+    const settingsBtn = popoverEl.children[0].children[1].children.find(
+      (n) => n.className && n.className.includes('cr-icon-btn') && n.getAttribute('data-action') === 'openSettings'
+    );
     assert.ok(settingsBtn, 'settings icon button should exist');
     assert.equal(settingsBtn.textContent, '');
     assert.equal(settingsBtn.children.length, 1);
@@ -1306,6 +1324,61 @@ test('revealHostPanel locates Antigravity aux-pane-split, clicks side-panel-new-
     assert.equal(castRunClicked, true);
     win[UNMOUNT_HOOK_NAME]();
   }
+
+  // Case E: Antigravity Overview aux panel (aria-label="概览") with Radix/Base UI pointerdown-only "插件 >" menu trigger
+  {
+    const { MockNode, doc, win } = createMiniDom();
+    let pointerDownTriggered = false;
+    let castRunClicked = false;
+
+    const overviewPane = new MockNode('div');
+    overviewPane.setAttribute('aria-label', '概览');
+    overviewPane.getBoundingClientRect = () => ({ left: 1080, top: 44, width: 320, height: 760, right: 1400, bottom: 804 });
+
+    const pluginsBtn = new MockNode('button');
+    pluginsBtn.setAttribute('aria-haspopup', 'menu');
+    pluginsBtn.textContent = '插件 >';
+    pluginsBtn.getBoundingClientRect = () => ({ left: 1100, top: 210, width: 280, height: 32, right: 1380, bottom: 242 });
+    // Simulate Radix DropdownMenu.Trigger: ignores plain .click(), opens menu on pointerdown
+    pluginsBtn.click = () => {};
+    pluginsBtn.dispatchEvent = (ev) => {
+      const fns = pluginsBtn.listeners.get(ev && ev.type) || [];
+      for (const fn of fns) fn(ev);
+      return true;
+    };
+    pluginsBtn.addEventListener('pointerdown', () => {
+      pointerDownTriggered = true;
+    });
+
+    const castRunItem = new MockNode('div');
+    castRunItem.setAttribute('role', 'menuitem');
+    castRunItem.textContent = 'CastRun';
+    castRunItem.getBoundingClientRect = () => ({ left: 960, top: 250, width: 140, height: 32, right: 1100, bottom: 282 });
+    castRunItem.click = () => {
+      castRunClicked = true;
+    };
+
+    overviewPane.querySelectorAll = (sel) => (sel.includes('aria-haspopup') ? [pluginsBtn] : []);
+    doc._registerSelector('[data-testid="side-panel-new-tab-button"], [data-testid="new-tab-card-extensions"], [aria-label="Overview"], [aria-label="\\u6982\\u89c8"]', overviewPane);
+    const origQuerySel = doc.querySelector.bind(doc);
+    doc.querySelector = (sel) => {
+      if (typeof sel === 'string' && sel.includes('[aria-label="Overview"]')) return overviewPane;
+      return origQuerySel(sel);
+    };
+    doc.querySelectorAll = (sel) => {
+      if (pointerDownTriggered && sel === '[role="menuitem"]') return [castRunItem];
+      return [];
+    };
+
+    const runner = new Function('window', 'document', script);
+    runner(win, doc);
+
+    const res = await win[REVEAL_HOOK_NAME]({});
+    assert.deepEqual(res, { ok: true, mode: 'aux_plugins_menu' });
+    assert.equal(pointerDownTriggered, true);
+    assert.equal(castRunClicked, true);
+    win[UNMOUNT_HOOK_NAME]();
+  }
 });
 
 test('buildInjectScript forwards Antigravity Desktop workspace hints (conversationId, projectId, projectLabel) on openPanel/openSettings RPC', () => {
@@ -1334,6 +1407,8 @@ test('buildInjectScript forwards Antigravity Desktop workspace hints (conversati
   try {
     const host = doc.getElementById(ROOT_ELEMENT_ID);
     const triggerBtn = host.shadowRoot.children.find((n) => n.className.includes('cr-capsule'));
+    // Double-click within 260ms triggers openPanel with workspace hints
+    triggerBtn.dispatch('click');
     triggerBtn.dispatch('click');
     assert.equal(rpcCalls.length, 1);
     assert.deepEqual(rpcCalls[0], {
@@ -1468,7 +1543,7 @@ test('computeCapsuleViewModel enforces priority paused > needs_input > failed > 
   assert.equal(needsInputWins.badgeTone, 'needs_input');
   assert.equal(needsInputWins.visible, true);
   assert.equal(needsInputWins.collapsed, false);
-  assert.equal(needsInputWins.label, '❓ 4 待回复');
+  assert.equal(needsInputWins.label, '❓4');
   assert.equal(needsInputWins.tooltip, 'CastRun · 4 待回复');
   assert.equal(needsInputWins.needsInputCount, 4);
   assert.equal(needsInputWins.needsInputTasks.length, 3);
@@ -1488,7 +1563,7 @@ test('computeCapsuleViewModel enforces priority paused > needs_input > failed > 
     );
     assert.equal(vm.visible, true, `idle_mode=${idleMode} must stay visible for needs_input`);
     assert.equal(vm.tone, 'needs_input');
-    assert.equal(vm.label, '❓ 1 needs you');
+    assert.equal(vm.label, '❓1');
     assert.equal(vm.tooltip, 'CastRun · 1 needs you');
   }
 
@@ -1506,7 +1581,7 @@ test('computeCapsuleViewModel enforces priority paused > needs_input > failed > 
   assert.equal(legacyVm.tone, 'needs_input');
   assert.equal(legacyVm.visible, true);
   assert.equal(legacyVm.needsInputCount, 3);
-  assert.equal(legacyVm.label, '❓ 3 待回复');
+  assert.equal(legacyVm.label, '❓3');
 
   // 3. failed > running
   const failedWins = computeCapsuleViewModel(
@@ -1721,16 +1796,15 @@ test('buildInjectScript renders amber breathing dot, respects reduced_motion, av
     assert.equal(host.style.display, 'inline-flex');
     assert.ok(triggerBtn.classList.contains('tone-needs-input'));
     assert.equal(triggerBtn.title, 'CastRun · 2 待回复');
-    assert.ok(collectTexts(triggerBtn).includes('❓ 2 待回复'));
+    assert.ok(collectTexts(triggerBtn).includes('❓2'));
 
     const dot = findAllByClass(triggerBtn, 'cr-dot')[0];
     assert.ok(dot, 'amber dot should exist');
     assert.ok(dot.classList.contains('tone-needs-input'));
     assert.ok(dot.classList.contains('is-pulsing'), 'dot should pulse when reduced_motion is not active');
 
-    // Hover opens popover with top needs-input summary section
-    triggerBtn.dispatch('mouseenter');
-    timers.advanceBy(180);
+    // Click opens Tier 2 popover with top accordion needs-input section
+    triggerBtn.dispatch('click');
     assert.ok(popoverEl.classList.contains('is-open'));
 
     const niSection = findAllByClass(popoverEl, 'cr-needs-input-section')[0];
@@ -1740,12 +1814,13 @@ test('buildInjectScript renders amber breathing dot, respects reduced_motion, av
     const niTexts = collectTexts(niSection);
     assert.ok(niTexts.includes('需要你拍板'));
     assert.ok(niTexts.includes('Choose Option A or Option B?'));
-    assert.ok(niTexts.includes('去回复 ↗'));
+    assert.ok(niTexts.includes('详情 ↗'));
+    assert.ok(niTexts.includes('展开'));
 
-    // Click first needs-input item -> emits openPanel with runId + taskId
-    const items = findAllByClass(niSection, 'cr-needs-input-item');
-    assert.equal(items.length, 2);
-    items[0].dispatch('click');
+    // Click '详情 ↗' button on first expanded needs-input card -> emits openPanel with runId + taskId
+    const detailBtn = findAllByClass(niSection, 'cr-ni-detail-btn')[0];
+    assert.ok(detailBtn, 'expanded needs-input card should have detail link button');
+    detailBtn.dispatch('click');
     assert.equal(rpcCalls.length, 1);
     assert.deepEqual(rpcCalls[0], {
       action: 'openPanel',
@@ -1762,12 +1837,1036 @@ test('buildInjectScript renders amber breathing dot, respects reduced_motion, av
     const dotStatic = findAllByClass(triggerBtn, 'cr-dot')[0];
     assert.ok(dotStatic.classList.contains('tone-needs-input'));
     assert.equal(dotStatic.classList.contains('is-pulsing'), false, 'reduced_motion=always must disable pulse');
-    assert.ok(collectTexts(triggerBtn).includes('❓ 2 needs you'));
+    assert.ok(collectTexts(triggerBtn).includes('❓2'));
     assert.equal(triggerBtn.title, 'CastRun · 2 needs you');
 
     win[UNMOUNT_HOOK_NAME]();
   } finally {
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test('CAPSULE_SPRITES contains all 39 frozen PNG data URIs', () => {
+  assert.equal(Object.isFrozen(CAPSULE_SPRITES), true);
+  const expectedKeys = [
+    'scout', 'planner', 'builder', 'qa', 'chief', 'reviewer', 'gitcat',
+    'scout_0', 'scout_1', 'scout_2',
+    'planner_0', 'planner_1', 'planner_2',
+    'builder_0', 'builder_1', 'builder_2',
+    'qa_0', 'qa_1', 'qa_2',
+    'chief_0', 'chief_1', 'chief_2',
+    'reviewer_0', 'reviewer_1', 'reviewer_2',
+    'desk_front', 'monitor_off', 'monitor_on_1', 'monitor_on_2', 'monitor_on_3',
+    'coffee_machine_1', 'coffee_machine_2', 'coffee_machine_3',
+    'window_day', 'window_night', 'desk_lamp_off', 'desk_lamp_on',
+    'plant', 'sofa_front',
+  ];
+  assert.deepEqual(Object.keys(CAPSULE_SPRITES), expectedKeys);
+  for (const key of expectedKeys) {
+    assert.equal(typeof CAPSULE_SPRITES[key], 'string');
+    assert.ok(CAPSULE_SPRITES[key].startsWith('data:image/png;base64,'), `${key} must be PNG data URI`);
+    assert.ok(CAPSULE_SPRITES[key].length > 100, `${key} payload should be non-trivial`);
+  }
+});
+
+test('normalizeRoleKey maps builtin role keys, zh/en aliases, and defaults to builder', () => {
+  assert.equal(normalizeRoleKey('scout'), 'scout');
+  assert.equal(normalizeRoleKey('代码摸底员'), 'scout');
+  assert.equal(normalizeRoleKey('Codebase Scout'), 'scout');
+  assert.equal(normalizeRoleKey('planner'), 'planner');
+  assert.equal(normalizeRoleKey('技术架构师'), 'planner');
+  assert.equal(normalizeRoleKey('Architect'), 'planner');
+  assert.equal(normalizeRoleKey('builder'), 'builder');
+  assert.equal(normalizeRoleKey('一线搬砖侠'), 'builder');
+  assert.equal(normalizeRoleKey('qa'), 'qa');
+  assert.equal(normalizeRoleKey('找茬测开'), 'qa');
+  assert.equal(normalizeRoleKey('QA Engineer'), 'qa');
+  assert.equal(normalizeRoleKey('chief'), 'chief');
+  assert.equal(normalizeRoleKey('救火大队长'), 'chief');
+  assert.equal(normalizeRoleKey('reviewer'), 'reviewer');
+  assert.equal(normalizeRoleKey('终审主程'), 'reviewer');
+  assert.equal(normalizeRoleKey('Code Reviewer'), 'reviewer');
+  assert.equal(normalizeRoleKey('unknown-role'), 'builder');
+  assert.equal(normalizeRoleKey(''), 'builder');
+  assert.equal(normalizeRoleKey(null), 'builder');
+});
+
+test('computeFailureSignature returns empty string when healthy and deterministic signature on failures', () => {
+  assert.equal(computeFailureSignature({ active_count: 0, runs: [] }), '');
+  assert.equal(
+    computeFailureSignature({
+      active_count: 1,
+      runs: [{ run_id: 'r1', status: 'running', failed_count: 0, updated_at: '2026-12-28T00:00:00Z' }],
+    }),
+    ''
+  );
+
+  const sigA = computeFailureSignature({
+    failed_tasks: 2,
+    runs: [
+      { run_id: 'r2', status: 'failed', failed_count: 1, updated_at: '2026-12-28T00:02:00Z' },
+      { run_id: 'r1', status: 'verify_failed', failed_count: 1, updated_at: '2026-12-28T00:01:00Z' },
+    ],
+  });
+  const sigB = computeFailureSignature({
+    failed_tasks: 2,
+    runs: [
+      { run_id: 'r1', status: 'verify_failed', failed_count: 1, updated_at: '2026-12-28T00:01:00Z' },
+      { run_id: 'r2', status: 'failed', failed_count: 1, updated_at: '2026-12-28T00:02:00Z' },
+    ],
+  });
+  assert.ok(sigA.length > 0);
+  assert.equal(sigA, sigB, 'signature must be deterministic regardless of run order');
+
+  const sigChanged = computeFailureSignature({
+    failed_tasks: 3,
+    runs: [
+      { run_id: 'r1', status: 'verify_failed', failed_count: 2, updated_at: '2026-12-28T00:03:00Z' },
+      { run_id: 'r2', status: 'failed', failed_count: 1, updated_at: '2026-12-28T00:02:00Z' },
+    ],
+  });
+  assert.notEqual(sigA, sigChanged);
+});
+
+test('computeCapsuleViewModel v2 supports compact running progress, needs_input co-display, 20s doneLatch, failure ack, idle-silent hoverBubble, and current workspace pinning', () => {
+  // 1. Running state: compact progress + elapsed (omits verbose "N 运行中" when default slots apply) & progressRatio
+  const runningVm = computeCapsuleViewModel(
+    {
+      active_count: 2,
+      completed_tasks: 2,
+      total_tasks: 4,
+      elapsed_seconds: 85,
+      mini_office_agents: [
+        { key: 'r1:t1', run_id: 'r1', task_id: 't1', role: '架构师', worker: 'cursor', status: 'running', latest_title: 'Designing API' },
+        { key: 'r1:t2', run_id: 'r1', task_id: 't2', role: 'qa', worker: 'antigravity', status: 'completed', latest_title: 'Tests green' },
+        { key: 'r1:t3', run_id: 'r1', task_id: 't3', role: 'builder', worker: 'codebuddy', status: 'needs_input', latest_title: 'Waiting choice' },
+      ],
+    },
+    { enabled: true, language: 'zh-CN' }
+  );
+  assert.equal(runningVm.label, '2/4 · 1m25s');
+  assert.equal(runningVm.progressRatio, 0.5);
+  assert.equal(runningVm.justCompleted, false);
+  assert.ok(runningVm.hoverBubble);
+  assert.equal(runningVm.hoverBubble.visible, true);
+  assert.equal(runningVm.hoverBubble.tone, 'running');
+  assert.equal(runningVm.hoverBubble.badge, '⌨');
+  assert.equal(runningVm.hoverBubble.text, 'Designing API');
+
+  // miniAgents include normalized role, badge, statusKey ('completed', 'needs_input')
+  assert.equal(runningVm.miniAgents[0].role, 'planner');
+  assert.equal(runningVm.miniAgents[0].badge, '⌨');
+  assert.equal(runningVm.miniAgents[1].role, 'qa');
+  assert.equal(runningVm.miniAgents[1].statusKey, 'completed');
+  assert.equal(runningVm.miniAgents[1].badge, '✓');
+  assert.equal(runningVm.miniAgents[2].role, 'builder');
+  assert.equal(runningVm.miniAgents[2].statusKey, 'needs_input');
+  assert.equal(runningVm.miniAgents[2].badge, '❓');
+
+  // Running with totalTasks=0 -> indeterminate 0.12 progressRatio
+  const indetVm = computeCapsuleViewModel(
+    { active_count: 1, completed_tasks: 0, total_tasks: 0, elapsed_seconds: 10 },
+    { enabled: true, language: 'en' }
+  );
+  assert.equal(indetVm.progressRatio, 0.12);
+
+  // 2. needs_input co-display with progress & rich Tier 2 fields
+  const niVm = computeCapsuleViewModel(
+    {
+      active_count: 1,
+      completed_tasks: 2,
+      total_tasks: 5,
+      needs_input_count: 2,
+      needs_input_tasks: [
+        {
+          run_id: 'r-ni',
+          run_name: 'Auth Flow',
+          task_id: 't-1',
+          role: '技术架构师',
+          role_label: '技术架构师',
+          worker: 'cursor',
+          question: 'Use JWT or Session?',
+          context: 'Comparing stateless vs stateful auth',
+          options: [
+            { id: 'jwt', label: 'JWT', recommended: true },
+            { id: 'sess', label: 'Session', recommended: false },
+          ],
+          allow_free_text: true,
+          asked_at: '2026-12-28T10:00:00Z',
+        },
+      ],
+    },
+    { enabled: true, language: 'zh-CN' }
+  );
+  assert.equal(niVm.state, 'needs_input');
+  assert.equal(niVm.label, '❓2 · 2/5');
+  assert.equal(niVm.progressRatio, 0.4);
+  assert.equal(niVm.needsInputTasks[0].key, 'r-ni:t-1');
+  assert.equal(niVm.needsInputTasks[0].role, 'planner');
+  assert.equal(niVm.needsInputTasks[0].role_label, '技术架构师');
+  assert.equal(niVm.needsInputTasks[0].worker, 'cursor');
+  assert.equal(niVm.needsInputTasks[0].context, 'Comparing stateless vs stateful auth');
+  assert.equal(niVm.needsInputTasks[0].options.length, 2);
+  assert.equal(niVm.needsInputTasks[0].options[0].recommended, true);
+  assert.equal(niVm.needsInputTasks[0].allow_free_text, true);
+  assert.ok(niVm.hoverBubble && niVm.hoverBubble.visible);
+  assert.equal(niVm.hoverBubble.tone, 'needs_input');
+  assert.equal(niVm.hoverBubble.badge, '❓');
+
+  // needs_input with totalTasks=0 -> no progress suffix & null progressRatio
+  const niNoTotalVm = computeCapsuleViewModel(
+    { active_count: 0, needs_input_count: 1, needs_input_tasks: [{ run_id: 'r1', task_id: 't1', question: 'Confirm?' }] },
+    { enabled: true, language: 'en' }
+  );
+  assert.equal(niNoTotalVm.label, '❓1');
+  assert.equal(niNoTotalVm.progressRatio, null);
+
+  // 3. 20s just_completed doneLatch
+  const doneLatch = {
+    runId: 'r-done',
+    runName: 'Release v2',
+    completedCount: 4,
+    totalCount: 4,
+    expiresAtMs: 120000,
+  };
+  const justDoneVm = computeCapsuleViewModel(
+    { active_count: 0, runs: [{ run_id: 'r-done', run_name: 'Release v2', status: 'completed' }] },
+    { enabled: true, idle_mode: 'icon', language: 'zh-CN' },
+    { nowMs: 110000, doneLatch }
+  );
+  assert.equal(justDoneVm.state, 'just_completed');
+  assert.equal(justDoneVm.tone, 'ok');
+  assert.equal(justDoneVm.justCompleted, true);
+  assert.equal(justDoneVm.label, '✓ 4/4');
+  assert.equal(justDoneVm.progressRatio, 1);
+  assert.equal(justDoneVm.visible, true);
+  assert.ok(justDoneVm.hoverBubble && justDoneVm.hoverBubble.visible);
+  assert.equal(justDoneVm.hoverBubble.tone, 'ok');
+  assert.match(justDoneVm.hoverBubble.text, /Release v2/);
+
+  // After 20s expires -> falls back to pure idle with silent hoverBubble: null
+  const expiredVm = computeCapsuleViewModel(
+    { active_count: 0, runs: [{ run_id: 'r-done', run_name: 'Release v2', status: 'completed' }] },
+    { enabled: true, idle_mode: 'icon', language: 'zh-CN' },
+    { nowMs: 120000, doneLatch }
+  );
+  assert.equal(expiredVm.state, 'idle');
+  assert.equal(expiredVm.justCompleted, false);
+  assert.equal(expiredVm.hoverBubble, null);
+
+  // 4. Unread failure signature acknowledgement clears red dot
+  const failSnap = {
+    active_count: 0,
+    has_unread_failure: true,
+    failed_tasks: 1,
+    runs: [{ run_id: 'r-fail', status: 'failed', failed_count: 1, updated_at: '2026-12-28T11:00:00Z' }],
+  };
+  const unackedVm = computeCapsuleViewModel(failSnap, { enabled: true, idle_mode: 'icon', language: 'zh-CN' });
+  assert.equal(unackedVm.hasUnreadFailure, true);
+  assert.equal(unackedVm.badgeTone, 'bad');
+  assert.ok(unackedVm.failureSignature.length > 0);
+  assert.ok(unackedVm.hoverBubble && unackedVm.hoverBubble.visible);
+
+  const ackedVm = computeCapsuleViewModel(
+    failSnap,
+    { enabled: true, idle_mode: 'icon', language: 'zh-CN' },
+    { acknowledgedFailureSig: unackedVm.failureSignature }
+  );
+  assert.equal(ackedVm.hasUnreadFailure, false);
+  assert.equal(ackedVm.state, 'idle');
+  assert.equal(ackedVm.badgeTone, 'none');
+  assert.equal(ackedVm.hoverBubble, null);
+
+  // 5. Current workspace pinning sorts matching project runs to top while preserving active-first & recency
+  const pinnedVm = computeCapsuleViewModel(
+    {
+      active_count: 1,
+      runs: [
+        { run_id: 'other-active', run_name: 'Other Active', status: 'running', project_path: '/Users/demo/other', project_key: 'other', project_label: 'other' },
+        { run_id: 'other-done', run_name: 'Other Done', status: 'completed', project_path: '/Users/demo/other', project_key: 'other', project_label: 'other' },
+        { run_id: 'cur-done', run_name: 'Current Done', status: 'completed', project_path: '/Users/demo/sample-app', project_key: 'sample-app', project_label: 'sample-app' },
+        { run_id: 'cur-active', run_name: 'Current Active', status: 'running', project_path: '/Users/demo/sample-app', project_key: 'sample-app', project_label: 'sample-app' },
+      ],
+    },
+    { enabled: true, hover: { recent_runs_limit: 4 }, language: 'zh-CN' },
+    { workspaceHint: { workspace: '/Users/demo/sample-app/', projectLabel: 'sample-app' } }
+  );
+  assert.deepEqual(
+    pinnedVm.runs.map((r) => r.runId),
+    ['cur-active', 'cur-done', 'other-active', 'other-done']
+  );
+  assert.equal(pinnedVm.runs[0].isCurrentWorkspace, true);
+  assert.equal(pinnedVm.runs[1].isCurrentWorkspace, true);
+  assert.equal(pinnedVm.runs[2].isCurrentWorkspace, false);
+});
+
+test('createCapsuleInteractionController manages 3-tier hover/click, drafts, accordion, and 4s kill lock', () => {
+  const timers = createFakeTimerHarness();
+  let ackCount = 0;
+  const confirmedKills = [];
+  const ctrl = createCapsuleInteractionController({
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    onAcknowledge: () => { ackCount += 1; },
+    onConfirmKill: (runId) => { confirmedKills.push(runId); },
+  });
+
+  // 1. Tier 1 hover enter (220ms) and leave (160ms)
+  ctrl.onTriggerMouseEnter();
+  timers.advanceBy(219);
+  assert.equal(ctrl.getState().tier1Open, false);
+  timers.advanceBy(1);
+  assert.equal(ctrl.getState().tier1Open, true);
+
+  ctrl.onTriggerMouseLeave();
+  timers.advanceBy(159);
+  assert.equal(ctrl.getState().tier1Open, true);
+  timers.advanceBy(1);
+  assert.equal(ctrl.getState().tier1Open, false);
+
+  // 2. Click opens Tier 2, forces Tier 1 closed, triggers onAcknowledge
+  ctrl.onTriggerMouseEnter();
+  timers.advanceBy(220);
+  assert.equal(ctrl.getState().tier1Open, true);
+
+  ctrl.onTriggerClick();
+  assert.equal(ctrl.getState().tier2Open, true);
+  assert.equal(ctrl.getState().tier1Open, false);
+  assert.equal(ackCount, 1);
+
+  // Hovering while Tier 2 is open does not open Tier 1
+  ctrl.onTriggerMouseEnter();
+  timers.advanceBy(300);
+  assert.equal(ctrl.getState().tier1Open, false);
+
+  // 3. Accordion question management & draft persistence across accidental close
+  ctrl.reconcileQuestions(['r1:t1', 'r1:t2']);
+  assert.equal(ctrl.getState().expandedQuestionKey, 'r1:t1');
+  ctrl.setExpandedQuestion('r1:t2');
+  assert.equal(ctrl.getState().expandedQuestionKey, 'r1:t2');
+  ctrl.reconcileQuestions(['r1:t2', 'r1:t3']);
+  assert.equal(ctrl.getState().expandedQuestionKey, 'r1:t2');
+  ctrl.reconcileQuestions(['r1:t3']);
+  assert.equal(ctrl.getState().expandedQuestionKey, 'r1:t3');
+
+  ctrl.setDraft('r1:t3', 'Use option A with rollback');
+  assert.equal(ctrl.getDraft('r1:t3'), 'Use option A with rollback');
+
+  // Outside click closes Tier 2 but preserves drafts
+  ctrl.onOutsideClick();
+  assert.equal(ctrl.getState().tier2Open, false);
+  assert.equal(ctrl.getDraft('r1:t3'), 'Use option A with rollback');
+
+  // Reopen Tier 2, draft still there; clearDraft removes it
+  ctrl.onTriggerClick();
+  assert.equal(ctrl.getState().tier2Open, true);
+  assert.equal(ackCount, 2);
+  assert.equal(ctrl.getDraft('r1:t3'), 'Use option A with rollback');
+  ctrl.clearDraft('r1:t3');
+  assert.equal(ctrl.getDraft('r1:t3'), '');
+
+  // 4. 4s kill lock blocks outside click, Esc disarms first then closes on second Esc
+  ctrl.armKill('run-danger');
+  assert.equal(ctrl.getState().confirmLocked, true);
+  assert.equal(ctrl.getState().armedKillRunId, 'run-danger');
+
+  ctrl.onOutsideClick();
+  assert.equal(ctrl.getState().tier2Open, true, 'outside click must not close while confirmLocked');
+
+  ctrl.onEscape();
+  assert.equal(ctrl.getState().confirmLocked, false, 'first Escape disarms kill lock');
+  assert.equal(ctrl.getState().tier2Open, true, 'first Escape keeps Tier 2 open');
+
+  ctrl.onEscape();
+  assert.equal(ctrl.getState().tier2Open, false, 'second Escape closes Tier 2');
+
+  // 5. Auto-unlock at 4000ms and confirmKill
+  ctrl.onTriggerClick();
+  ctrl.armKill('run-auto-expire');
+  timers.advanceBy(3999);
+  assert.equal(ctrl.getState().confirmLocked, true);
+  timers.advanceBy(1);
+  assert.equal(ctrl.getState().confirmLocked, false);
+  assert.equal(ctrl.getState().armedKillRunId, null);
+
+  ctrl.armKill('run-confirm');
+  assert.equal(ctrl.confirmKill('wrong-id'), false);
+  assert.equal(ctrl.confirmKill('run-confirm'), true);
+  assert.deepEqual(confirmedKills, ['run-confirm']);
+  assert.equal(ctrl.getState().confirmLocked, false);
+
+  ctrl.destroy();
+  assert.equal(timers.pendingCount(), 0);
+});
+
+test('Topbar Capsule v2 Tier 0: 2px micro-progress bar, 20s doneLatch transition, and failure badge acknowledgement', () => {
+  const script = buildInjectScript({
+    origin: 'cursor',
+    snapshot: {
+      origin: 'cursor',
+      active_count: 1,
+      completed_tasks: 2,
+      total_tasks: 4,
+      elapsed_seconds: 30,
+      runs: [
+        {
+          run_id: 'run-v2-prog',
+          run_name: 'Build Feature',
+          status: 'running',
+          completed_count: 2,
+          task_count: 4,
+          elapsed_seconds: 30,
+        },
+      ],
+    },
+    config: { enabled: true, idle_mode: 'icon', appearance: { language: 'zh-CN' } },
+  });
+
+  const { MockNode, doc, win } = createMiniDom();
+  doc.createElementNS = (_ns, tag) => new MockNode(tag);
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const origDateNow = Date.now;
+  let fakeNow = 100000;
+  const timers = createFakeTimerHarness();
+  globalThis.setTimeout = (fn, ms) => timers.setTimer(fn, ms);
+  globalThis.clearTimeout = timers.clearTimer;
+  Date.now = () => fakeNow;
+  const advance = (ms) => {
+    fakeNow += ms;
+    timers.advanceBy(ms);
+  };
+
+  const findAllByClass = (root, cls, acc = []) => {
+    if (root.className && root.className.split(/\s+/).includes(cls)) acc.push(root);
+    for (const ch of root.children || []) findAllByClass(ch, cls, acc);
+    return acc;
+  };
+  const collectTexts = (node) => {
+    const out = [];
+    if (node._textContent) out.push(node._textContent);
+    for (const ch of node.children || []) out.push(...collectTexts(ch));
+    return out;
+  };
+
+  try {
+    new Function('window', 'document', script)(win, doc);
+
+    const host = doc.getElementById(ROOT_ELEMENT_ID);
+    const triggerBtn = findAllByClass(host.shadowRoot, 'cr-capsule')[0];
+
+    // Running state shows 2px bottom progress track & 50% fill
+    let fill = findAllByClass(triggerBtn, 'cr-progress-fill')[0];
+    assert.ok(fill, 'running pill should render .cr-progress-fill');
+    assert.equal(fill.style.width, '50%');
+
+    // Transition from active -> all completed starts 20s doneLatch (✓ 4/4, 100% emerald bar)
+    win[UPDATE_HOOK_NAME]({
+      snapshot: {
+        origin: 'cursor',
+        active_count: 0,
+        completed_tasks: 4,
+        total_tasks: 4,
+        runs: [
+          {
+            run_id: 'run-v2-prog',
+            run_name: 'Build Feature',
+            status: 'completed',
+            completed_count: 4,
+            task_count: 4,
+            elapsed_seconds: 50,
+          },
+        ],
+      },
+      config: { enabled: true, idle_mode: 'icon', appearance: { language: 'zh-CN' } },
+    });
+
+    assert.ok(triggerBtn.classList.contains('tone-ok'), 'just_completed should apply tone-ok');
+    assert.ok(collectTexts(triggerBtn).includes('✓ 4/4'));
+    fill = findAllByClass(triggerBtn, 'cr-progress-fill')[0];
+    assert.ok(fill);
+    assert.equal(fill.style.width, '100%');
+
+    // After 20s, doneLatch expires and pill collapses to pure idle icon
+    advance(20000);
+    assert.ok(triggerBtn.classList.contains('is-icon'));
+    assert.equal(findAllByClass(triggerBtn, 'cr-progress-fill').length, 0);
+
+    // Unread failure shows red badge; opening Tier 2 acknowledges failureSignature and clears red dot
+    win[UPDATE_HOOK_NAME]({
+      snapshot: {
+        origin: 'cursor',
+        active_count: 0,
+        failed_tasks: 1,
+        has_unread_failure: true,
+        runs: [
+          {
+            run_id: 'run-fail-1',
+            run_name: 'Broken Build',
+            status: 'failed',
+            failed_count: 1,
+            updated_at: '2026-12-28T12:00:00Z',
+          },
+        ],
+      },
+      config: { enabled: true, idle_mode: 'icon', appearance: { language: 'zh-CN' } },
+    });
+    assert.ok(triggerBtn.classList.contains('tone-bad'));
+    assert.equal(findAllByClass(triggerBtn, 'cr-badge').length, 1);
+
+    // Click to open Tier 2 -> immediately acknowledges failure signature
+    triggerBtn.dispatch('click');
+    assert.equal(triggerBtn.classList.contains('tone-bad'), false);
+    assert.equal(findAllByClass(triggerBtn, 'cr-badge').length, 0);
+
+    win[UNMOUNT_HOOK_NAME]();
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    Date.now = origDateNow;
+  }
+});
+
+test('Topbar Capsule v2 Tier 1: hover bubble is strictly silent on pure idle, visible on active, and hidden when Tier 2 opens', () => {
+  const script = buildInjectScript({
+    origin: 'cursor',
+    snapshot: { origin: 'cursor', active_count: 0, runs: [] },
+    config: { enabled: true, idle_mode: 'icon', appearance: { language: 'zh-CN' } },
+  });
+
+  const { MockNode, doc, win } = createMiniDom();
+  doc.createElementNS = (_ns, tag) => new MockNode(tag);
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const timers = createFakeTimerHarness();
+  globalThis.setTimeout = timers.setTimer;
+  globalThis.clearTimeout = timers.clearTimer;
+
+  const findByClass = (root, cls) => {
+    if (root.className && root.className.split(/\s+/).includes(cls)) return root;
+    for (const ch of root.children || []) {
+      const hit = findByClass(ch, cls);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const collectTexts = (node) => {
+    const out = [];
+    if (node._textContent) out.push(node._textContent);
+    for (const ch of node.children || []) out.push(...collectTexts(ch));
+    return out;
+  };
+
+  try {
+    new Function('window', 'document', script)(win, doc);
+
+    const host = doc.getElementById(ROOT_ELEMENT_ID);
+    const portalHost = doc.getElementById(PORTAL_ELEMENT_ID);
+    const triggerBtn = findByClass(host.shadowRoot, 'cr-capsule');
+    const hoverBubble = findByClass(portalHost.shadowRoot, 'cr-hover-bubble');
+    const popoverEl = findByClass(portalHost.shadowRoot, 'cr-popover');
+    assert.ok(hoverBubble, 'portal should contain .cr-hover-bubble element');
+
+    // Pure idle: hovering 300ms must NOT open Tier 1 bubble
+    triggerBtn.dispatch('mouseenter');
+    timers.advanceBy(300);
+    assert.equal(hoverBubble.classList.contains('is-open'), false, 'pure idle must stay silent on hover');
+    triggerBtn.dispatch('mouseleave');
+    timers.advanceBy(200);
+
+    // Active run: hovering 220ms opens single-line Tier 1 bubble
+    win[UPDATE_HOOK_NAME]({
+      snapshot: {
+        origin: 'cursor',
+        active_count: 1,
+        completed_tasks: 1,
+        total_tasks: 3,
+        elapsed_seconds: 20,
+        mini_office_agents: [
+          { key: 'r1:t1', run_id: 'r1', task_id: 't1', role: 'builder', worker: 'cursor', status: 'running', latest_title: 'Implementing Tier 1 bubble' },
+        ],
+        runs: [{ run_id: 'r1', run_name: 'Overlay v2', status: 'running', completed_count: 1, task_count: 3 }],
+      },
+      config: { enabled: true, idle_mode: 'icon', appearance: { language: 'zh-CN' } },
+    });
+
+    triggerBtn.dispatch('mouseenter');
+    timers.advanceBy(219);
+    assert.equal(hoverBubble.classList.contains('is-open'), false);
+    timers.advanceBy(1);
+    assert.equal(hoverBubble.classList.contains('is-open'), true);
+    assert.ok(collectTexts(hoverBubble).join(' ').includes('Implementing Tier 1 bubble'));
+
+    // Clicking trigger opens Tier 2 and immediately hides Tier 1 bubble
+    triggerBtn.dispatch('click');
+    assert.equal(popoverEl.classList.contains('is-open'), true);
+    assert.equal(hoverBubble.classList.contains('is-open'), false);
+
+    win[UNMOUNT_HOOK_NAME]();
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test('Topbar Capsule v2 Tier 2: click stability, accordion inline reply, draft persistence, replyTask RPC & __castrunOverlayReplyResult', () => {
+  const snapshot = {
+    origin: 'cursor',
+    active_count: 1,
+    completed_tasks: 1,
+    total_tasks: 3,
+    needs_input_count: 2,
+    needs_input_tasks: [
+      {
+        run_id: 'run-q',
+        run_name: 'Auth Refactor',
+        task_id: 't-auth',
+        role: 'planner',
+        role_label: '技术架构师',
+        worker: 'cursor',
+        question: 'Choose token storage strategy?',
+        context: 'Cookie vs LocalStorage tradeoff',
+        options: [
+          { id: 'opt_cookie', label: 'HttpOnly Cookie', recommended: true },
+          { id: 'opt_ls', label: 'LocalStorage', recommended: false },
+        ],
+        allow_free_text: true,
+        asked_at: '2026-12-28T10:00:00Z',
+      },
+      {
+        run_id: 'run-q',
+        run_name: 'Auth Refactor',
+        task_id: 't-migrate',
+        role: 'builder',
+        role_label: '一线搬砖侠',
+        worker: 'codebuddy',
+        question: 'Apply DB index now?',
+        options: [],
+        allow_free_text: true,
+        asked_at: '2026-12-28T10:01:00Z',
+      },
+    ],
+    runs: [
+      { run_id: 'run-q', run_name: 'Auth Refactor', status: 'needs_input', completed_count: 1, task_count: 3 },
+    ],
+  };
+
+  const script = buildInjectScript({
+    origin: 'cursor',
+    snapshot,
+    config: { enabled: true, appearance: { language: 'zh-CN' } },
+  });
+
+  const { MockNode, doc, win } = createMiniDom();
+  doc.createElementNS = (_ns, tag) => new MockNode(tag);
+  const docHandlers = { click: [], keydown: [] };
+  const origAdd = doc.addEventListener;
+  doc.addEventListener = (type, fn, cap) => {
+    if (docHandlers[type]) docHandlers[type].push(fn);
+    return origAdd(type, fn, cap);
+  };
+
+  const rpcCalls = [];
+  win[RPC_BINDING_NAME] = (raw) => rpcCalls.push(JSON.parse(raw));
+
+  const findAllByClass = (root, cls, acc = []) => {
+    if (root.className && root.className.split(/\s+/).includes(cls)) acc.push(root);
+    for (const ch of root.children || []) findAllByClass(ch, cls, acc);
+    return acc;
+  };
+  const collectTexts = (node) => {
+    const out = [];
+    if (node._textContent) out.push(node._textContent);
+    for (const ch of node.children || []) out.push(...collectTexts(ch));
+    return out;
+  };
+
+  try {
+    new Function('window', 'document', script)(win, doc);
+
+    const host = doc.getElementById(ROOT_ELEMENT_ID);
+    const portalHost = doc.getElementById(PORTAL_ELEMENT_ID);
+    const triggerBtn = findAllByClass(host.shadowRoot, 'cr-capsule')[0];
+    const popoverEl = findAllByClass(portalHost.shadowRoot, 'cr-popover')[0];
+
+    // Open Tier 2 via click; mouseleave must NEVER close Tier 2
+    triggerBtn.dispatch('click');
+    assert.equal(popoverEl.classList.contains('is-open'), true);
+    popoverEl.dispatch('mouseleave');
+    triggerBtn.dispatch('mouseleave');
+    assert.equal(popoverEl.classList.contains('is-open'), true, 'Tier 2 must stay open on mouseleave');
+
+    // First question is expanded by default, second is collapsed
+    assert.equal(findAllByClass(popoverEl, 'cr-ni-card').length, 1);
+    assert.equal(findAllByClass(popoverEl, 'cr-ni-collapsed').length, 1);
+    const optBtns = findAllByClass(popoverEl, 'cr-ni-opt-btn');
+    assert.equal(optBtns.length, 2);
+    assert.ok(optBtns[0].classList.contains('is-recommended'));
+
+    // Type draft into free-text input, close via Escape, reopen, and verify draft persists
+    let inputEl = findAllByClass(popoverEl, 'cr-ni-input')[0];
+    assert.ok(inputEl);
+    inputEl.value = 'Use HttpOnly Cookie with SameSite=Lax';
+    inputEl.dispatch('input');
+
+    for (const fn of docHandlers.keydown) fn({ key: 'Escape' });
+    assert.equal(popoverEl.classList.contains('is-open'), false, 'Escape should close Tier 2');
+
+    // Reopen after snapshot polling update -> draft must survive!
+    win[UPDATE_HOOK_NAME]({
+      snapshot: { ...snapshot, elapsed_seconds: 99 },
+      config: { enabled: true, appearance: { language: 'zh-CN' } },
+    });
+    triggerBtn.dispatch('click');
+    assert.equal(popoverEl.classList.contains('is-open'), true);
+    inputEl = findAllByClass(popoverEl, 'cr-ni-input')[0];
+    assert.equal(inputEl.value, 'Use HttpOnly Cookie with SameSite=Lax');
+
+    // Submit via Enter key -> emits replyTask RPC with requestId & disables input
+    inputEl.dispatch('keydown', { key: 'Enter', shiftKey: false });
+    assert.equal(rpcCalls.length, 1);
+    assert.equal(rpcCalls[0].action, 'replyTask');
+    assert.equal(rpcCalls[0].runId, 'run-q');
+    assert.equal(rpcCalls[0].taskId, 't-auth');
+    assert.equal(rpcCalls[0].answer, 'Use HttpOnly Cookie with SameSite=Lax');
+    assert.ok(rpcCalls[0].requestId, 'replyTask RPC must include requestId');
+
+    // Failed reply result keeps draft and displays inline error
+    win[REPLY_RESULT_HOOK_NAME]({
+      requestId: rpcCalls[0].requestId,
+      ok: false,
+      runId: 'run-q',
+      taskId: 't-auth',
+      error: 'task already answered',
+    });
+    inputEl = findAllByClass(popoverEl, 'cr-ni-input')[0];
+    assert.equal(inputEl.value, 'Use HttpOnly Cookie with SameSite=Lax', 'failed reply must preserve draft');
+    assert.ok(collectTexts(popoverEl).join(' ').includes('task already answered'));
+
+    // Click recommended option -> emits replyTask with optionId and empty answer, then ok:true clears draft
+    const recBtn = findAllByClass(popoverEl, 'is-recommended')[0];
+    recBtn.dispatch('click');
+    assert.equal(rpcCalls.length, 2);
+    assert.equal(rpcCalls[1].action, 'replyTask');
+    assert.equal(rpcCalls[1].optionId, 'opt_cookie');
+    assert.equal(rpcCalls[1].answer, '');
+
+    win[REPLY_RESULT_HOOK_NAME]({
+      requestId: rpcCalls[1].requestId,
+      ok: true,
+      runId: 'run-q',
+      taskId: 't-auth',
+      error: null,
+    });
+    inputEl = findAllByClass(popoverEl, 'cr-ni-input')[0];
+    assert.equal(inputEl.value, '', 'successful reply must clear draft');
+    assert.ok(collectTexts(popoverEl).join(' ').includes('已发送回复'));
+
+    // Expand second collapsed question
+    const collapsedRow = findAllByClass(popoverEl, 'cr-ni-collapsed')[0];
+    collapsedRow.dispatch('click');
+    assert.ok(collectTexts(popoverEl).join(' ').includes('Apply DB index now?'));
+
+    win[UNMOUNT_HOOK_NAME]();
+  } finally {
+    // cleanup
+  }
+});
+
+test('Topbar Capsule v2 Stage & Deduplicated Run List: 364x76 canvas mini-office, overflow badges, hotspots, run hover link, stop on close, Diff/Handoff/Kill-lock', () => {
+  const script = buildInjectScript({
+    origin: 'cursor',
+    snapshot: {
+      origin: 'cursor',
+      active_count: 4,
+      running_tasks: 4,
+      queued_tasks: 3,
+      completed_tasks: 2,
+      total_tasks: 9,
+      elapsed_seconds: 65,
+      mini_office_agents: [
+        {
+          key: 'r-cur:t-1',
+          run_id: 'r-cur',
+          task_id: 't-1',
+          role: 'scout',
+          worker: 'antigravity',
+          status: 'running',
+          latest_title: 'Scanning overlay modules',
+        },
+        {
+          key: 'r-cur:t-2',
+          run_id: 'r-cur',
+          task_id: 't-2',
+          role: 'builder',
+          worker: 'cursor',
+          status: 'running',
+          latest_title: 'Updating stage renderer',
+        },
+        {
+          key: 'r-cur:t-3',
+          run_id: 'r-cur',
+          task_id: 't-3',
+          role: 'qa',
+          worker: 'codebuddy',
+          status: 'running',
+          latest_title: 'Running smoke checks',
+        },
+        {
+          key: 'r-cur:t-4',
+          run_id: 'r-cur',
+          task_id: 't-4',
+          role: 'chief',
+          worker: 'gemini-cli',
+          status: 'running',
+          latest_title: 'Checking overflow queue',
+        },
+        {
+          key: 'r-cur:t-q1',
+          run_id: 'r-cur',
+          task_id: 't-q1',
+          role: 'builder',
+          worker: 'cursor',
+          status: 'queued',
+          latest_title: 'Waiting in lounge',
+        },
+        {
+          key: 'r-cur:t-d1',
+          run_id: 'r-cur',
+          task_id: 't-d1',
+          role: 'reviewer',
+          worker: 'antigravity',
+          status: 'completed',
+          latest_title: 'Done sipping coffee',
+        },
+      ],
+      runs: [
+        {
+          run_id: 'r-cur',
+          run_name: 'Overlay v2',
+          status: 'running',
+          completed_count: 2,
+          task_count: 9,
+          elapsed_seconds: 65,
+          project_path: '/Users/demo/sample-app',
+          project_key: 'sample-app',
+          project_label: 'sample-app',
+          active_tasks: [
+            { task_id: 't-1', role: 'scout', worker: 'antigravity', status: 'running', latest_title: 'Scanning overlay modules' },
+          ],
+        },
+        {
+          run_id: 'r-hist',
+          run_name: 'Previous Run',
+          status: 'completed',
+          completed_count: 3,
+          task_count: 3,
+          elapsed_seconds: 40,
+          project_path: '/Users/demo/other-app',
+          project_key: 'other-app',
+          project_label: 'other-app',
+        },
+      ],
+    },
+    config: { enabled: true, appearance: { language: 'zh-CN' } },
+  });
+
+  const { MockNode, doc, win } = createMiniDom();
+  doc.createElementNS = (_ns, tag) => new MockNode(tag);
+  const crumb = new MockNode('a');
+  crumb.setAttribute('data-testid', 'breadcrumb-segment');
+  crumb.textContent = 'sample-app';
+  doc._registerSelector('[data-testid="breadcrumb-segment"]', crumb);
+
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const origDateNow = Date.now;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  const timers = createFakeTimerHarness();
+  let fakeNow = 10000;
+  let nextRafId = 1;
+  const rafQueue = new Map();
+  globalThis.setTimeout = timers.setTimer;
+  globalThis.clearTimeout = timers.clearTimer;
+  Date.now = () => fakeNow;
+  const advance = (ms) => {
+    fakeNow += ms;
+    timers.advanceBy(ms);
+  };
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = nextRafId++;
+    rafQueue.set(id, fn);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+
+  const rpcCalls = [];
+  win[RPC_BINDING_NAME] = (raw) => rpcCalls.push(JSON.parse(raw));
+
+  const findAllByClass = (root, cls, acc = []) => {
+    if (root.className && root.className.split(/\s+/).includes(cls)) acc.push(root);
+    for (const ch of root.children || []) findAllByClass(ch, cls, acc);
+    return acc;
+  };
+  const collectTexts = (node) => {
+    const out = [];
+    if (node._textContent) out.push(node._textContent);
+    for (const ch of node.children || []) out.push(...collectTexts(ch));
+    return out;
+  };
+
+  try {
+    new Function('window', 'document', script)(win, doc);
+
+    const host = doc.getElementById(ROOT_ELEMENT_ID);
+    const portalHost = doc.getElementById(PORTAL_ELEMENT_ID);
+    const triggerBtn = findAllByClass(host.shadowRoot, 'cr-capsule')[0];
+    const popoverEl = findAllByClass(portalHost.shadowRoot, 'cr-popover')[0];
+
+    triggerBtn.dispatch('click');
+    assert.ok(popoverEl.classList.contains('is-open'));
+
+    // Old bottom action bar, task chips, and legacy round-badge sprite DOM must NOT exist
+    assert.equal(findAllByClass(popoverEl, 'cr-actions').length, 0, 'old bottom action bar must be removed');
+    assert.equal(findAllByClass(popoverEl, 'cr-task-chips').length, 0, 'duplicate task chips must be removed');
+    assert.equal(findAllByClass(popoverEl, 'cr-char-sprite').length, 0, 'legacy DOM sprite must be removed');
+    assert.equal(findAllByClass(popoverEl, 'cr-actor-glow').length, 0, 'legacy blurred round badge glow must be removed');
+    assert.equal(findAllByClass(popoverEl, 'cr-gitcat-btn').length, 0, 'legacy DOM gitcat button must be removed');
+
+    // New 364x76 Canvas miniature pixel-office stage is mounted and running
+    const stageEl = findAllByClass(popoverEl, 'cr-stage')[0];
+    const canvasEl = findAllByClass(popoverEl, 'cr-office-canvas')[0];
+    assert.ok(stageEl && canvasEl, 'canvas mini-office stage must exist');
+    assert.equal(stageEl.getAttribute('data-stage-mode'), 'canvas-mini-office');
+    assert.equal(canvasEl.width, 364);
+    assert.equal(canvasEl.height, 76);
+    assert.equal(stageEl.getAttribute('data-running'), 'true');
+    assert.equal(rafQueue.size, 1, 'opening popover should start canvas rAF loop');
+
+    // Overflow badges accurately reflect trimmed tasks (4 running -> 3 desks +1, 3 queued -> 1 rep +2, 2 done -> 1 rep +1)
+    assert.equal(stageEl.getAttribute('data-desk-count'), '3');
+    assert.equal(stageEl.getAttribute('data-lounge-count'), '2');
+    assert.equal(stageEl.getAttribute('data-overflow-active'), '1');
+    assert.equal(stageEl.getAttribute('data-overflow-queued'), '2');
+    assert.equal(stageEl.getAttribute('data-overflow-done'), '1');
+    const overflowTexts = findAllByClass(popoverEl, 'cr-stage-overflow-pill').map((n) => n.textContent);
+    assert.deepEqual(overflowTexts, ['+1 活跃', '+2 排队', '✓1 已完']);
+
+    // Hovering desk actor updates caption
+    const captionEl = findAllByClass(popoverEl, 'cr-stage-caption')[0];
+    const hotspots = findAllByClass(popoverEl, 'cr-stage-actor');
+    const deskActorBtn = hotspots.find((b) => b.getAttribute('data-slot-type') === 'desk');
+    assert.ok(deskActorBtn && captionEl);
+    deskActorBtn.dispatch('mouseenter');
+    assert.ok(captionEl.textContent.includes('Scanning overlay modules'));
+    assert.ok(captionEl.textContent.includes('antigravity'));
+    deskActorBtn.dispatch('mouseleave');
+
+    // Hovering then clicking lounge slacker actor does NOT open panel and shows startle caption above hover caption
+    const loungeActorBtn = hotspots.find((b) => b.getAttribute('data-slot-type') === 'lounge');
+    assert.ok(loungeActorBtn);
+    loungeActorBtn.dispatch('mouseenter');
+    assert.ok(captionEl.textContent.includes('Waiting in lounge'));
+    loungeActorBtn.dispatch('click');
+    assert.equal(rpcCalls.length, 0, 'clicking lounge slacker must not emit openPanel');
+    assert.equal(stageEl.getAttribute('data-last-action'), 'startle');
+    assert.ok(captionEl.textContent.includes('吓了一跳'), 'startle feedback must override active hover caption');
+
+    // Hovering then clicking cat & coffee machine shows easter-egg captions without being masked by hover hint
+    const catHotspot = findAllByClass(popoverEl, 'cr-stage-cat')[0];
+    const coffeeHotspot = findAllByClass(popoverEl, 'cr-stage-coffee')[0];
+    assert.ok(catHotspot && coffeeHotspot);
+    catHotspot.dispatch('mouseenter');
+    assert.ok(captionEl.textContent.includes('摸摸猫'), 'moving to another hotspot replaces prior temp caption');
+    catHotspot.dispatch('click');
+    assert.equal(stageEl.getAttribute('data-last-action'), 'pet_cat');
+    assert.ok(captionEl.textContent.includes('♥'), 'pet feedback must override hover hint while cursor stays on cat');
+    coffeeHotspot.dispatch('mouseenter');
+    coffeeHotspot.dispatch('click');
+    assert.equal(stageEl.getAttribute('data-last-action'), 'brew_coffee');
+    assert.ok(captionEl.textContent.includes('咖啡'));
+    coffeeHotspot.dispatch('mouseleave');
+
+    // Hovering Run cards links active vs inactive history run to stage
+    const runCards = findAllByClass(popoverEl, 'cr-run-row-card');
+    const activeCard = runCards.find((c) => c.getAttribute('data-run-id') === 'r-cur');
+    const histCard = runCards.find((c) => c.getAttribute('data-run-id') === 'r-hist');
+    assert.ok(activeCard && histCard);
+    activeCard.dispatch('mouseenter');
+    assert.equal(stageEl.getAttribute('data-hovered-run-id'), 'r-cur');
+    assert.equal(stageEl.getAttribute('data-hovered-run-active'), 'true');
+    histCard.dispatch('mouseenter');
+    assert.equal(stageEl.getAttribute('data-hovered-run-id'), 'r-hist');
+    assert.equal(stageEl.getAttribute('data-hovered-run-active'), 'false');
+    histCard.dispatch('mouseleave');
+    assert.equal(stageEl.getAttribute('data-hovered-run-id'), '');
+    assert.equal(stageEl.getAttribute('data-hovered-run-active'), 'false');
+
+    // Run row shows current workspace badge & inline Handoff / 4s Kill actions
+    const wsBadge = findAllByClass(popoverEl, 'cr-ws-badge')[0];
+    assert.ok(wsBadge);
+    assert.equal(wsBadge.textContent, '当前');
+
+    const handoffBtn = findAllByClass(popoverEl, 'cr-run-action-handoff')[0];
+    assert.ok(handoffBtn);
+    handoffBtn.dispatch('click');
+    assert.deepEqual(rpcCalls[0], { action: 'copyHandoff', runId: 'r-cur', origin: 'cursor' });
+    assert.ok(collectTexts(popoverEl).includes('已复制'));
+
+    // Arm & confirm 4s kill lock inline
+    const killBtn = findAllByClass(popoverEl, 'cr-run-action-kill')[0];
+    killBtn.dispatch('click');
+    const armedBtn = findAllByClass(popoverEl, 'is-danger-armed')[0];
+    assert.ok(armedBtn);
+    assert.equal(armedBtn.textContent, '确认终止?');
+    armedBtn.dispatch('click');
+    assert.deepEqual(rpcCalls[1], { action: 'killRun', runId: 'r-cur', origin: 'cursor' });
+
+    // Closing popover stops animation frame loop immediately
+    advance(300);
+    triggerBtn.dispatch('click');
+    assert.equal(popoverEl.classList.contains('is-open'), false);
+    assert.equal(stageEl.getAttribute('data-running'), 'false');
+    assert.equal(rafQueue.size, 0, 'closing popover must cancel canvas rAF loop');
+
+    // Reopen popover, click desk actor -> emits openPanel RPC with runId/taskId/projectLabel and stops rAF
+    advance(300);
+    triggerBtn.dispatch('click');
+    assert.equal(popoverEl.classList.contains('is-open'), true);
+    assert.equal(rafQueue.size, 1);
+    const deskActorBtn2 = findAllByClass(popoverEl, 'cr-stage-actor').find((b) => b.getAttribute('data-slot-type') === 'desk');
+    deskActorBtn2.dispatch('click');
+    assert.equal(stageEl.getAttribute('data-last-action'), 'open_panel');
+    assert.deepEqual(rpcCalls[2], {
+      action: 'openPanel',
+      origin: 'cursor',
+      runId: 'r-cur',
+      taskId: 't-1',
+      projectLabel: 'sample-app',
+    });
+    assert.equal(rafQueue.size, 0, 'openPanel from desk hotspot must close popover and stop rAF');
+
+    // Reopen popover, click Diff button -> emits openPanel with tab: 'diff'
+    advance(300);
+    triggerBtn.dispatch('click');
+    const diffBtn = findAllByClass(popoverEl, 'cr-run-action-diff')[0];
+    diffBtn.dispatch('click');
+    assert.equal(rpcCalls[3].action, 'openPanel');
+    assert.equal(rpcCalls[3].runId, 'r-cur');
+    assert.equal(rpcCalls[3].tab, 'diff');
+    assert.equal(rpcCalls[3].projectLabel, 'sample-app');
+
+    win[UNMOUNT_HOOK_NAME]();
+    assert.equal(rafQueue.size, 0);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    Date.now = origDateNow;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
   }
 });

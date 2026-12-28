@@ -61,6 +61,27 @@ export const CAPSULE_MESSAGES = Object.freeze({
     role_qa: '找茬测开',
     role_chief: '救火大队长',
     role_reviewer: '终审主程',
+    current_workspace: '当前',
+    reply_placeholder: '输入自定义回复，回车发送（误关自动保留草稿）…',
+    reply_send: '发送',
+    reply_sending: '发送中…',
+    reply_detail: '详情 ↗',
+    reply_expand: '展开',
+    reply_sent_ok: '已发送回复',
+    reply_sent_err: '发送失败：{error}',
+    open_diff: 'Diff',
+    full_panel: '完整面板 ↗',
+    just_completed_short: '✓ {completed}/{total}',
+    just_completed_bubble: '刚完成 {name} ({completed}/{total}) · 点击查看或复制交接',
+    idle_gitcat_hint: '空闲待命中 · 点一下摸摸猫',
+    pet_thanks: '被摸得很开心 ♥',
+    recommended_tag: '（推荐）',
+    stage_more_active: '+{count} 活跃',
+    stage_more_queued: '+{count} 排队',
+    stage_more_done: '✓{count} 已完',
+    coffee_brewing: '现磨咖啡冲泡中 ☕',
+    slacker_startled: '{name} 吓了一跳，火速切回终端假装干活！',
+    idle_office_hint: '办公室空闲中 · 可摸猫或点咖啡机',
   }),
   en: Object.freeze({
     status_coding: 'Coding',
@@ -105,6 +126,27 @@ export const CAPSULE_MESSAGES = Object.freeze({
     role_qa: 'QA',
     role_chief: 'Chief',
     role_reviewer: 'Reviewer',
+    current_workspace: 'Current',
+    reply_placeholder: 'Type custom reply, Enter to send (draft saved)…',
+    reply_send: 'Send',
+    reply_sending: 'Sending…',
+    reply_detail: 'Details ↗',
+    reply_expand: 'Expand',
+    reply_sent_ok: 'Reply sent',
+    reply_sent_err: 'Failed: {error}',
+    open_diff: 'Diff',
+    full_panel: 'Full Panel ↗',
+    just_completed_short: '✓ {completed}/{total}',
+    just_completed_bubble: 'Finished {name} ({completed}/{total}) · Click to inspect or copy handoff',
+    idle_gitcat_hint: 'Idle · Click to pet gitcat',
+    pet_thanks: 'Purring happily ♥',
+    recommended_tag: ' (Recommended)',
+    stage_more_active: '+{count} active',
+    stage_more_queued: '+{count} queued',
+    stage_more_done: '✓{count} done',
+    coffee_brewing: 'Brewing fresh coffee ☕',
+    slacker_startled: '{name} jumped and pretended to code!',
+    idle_office_hint: 'Office idle · Pet gitcat or tap coffee machine',
   }),
 });
 
@@ -179,6 +221,59 @@ export function tCapsule(locale, key, params = {}) {
   return String(template).replace(/\{(\w+)\}/g, (match, name) =>
     Object.prototype.hasOwnProperty.call(safeParams, name) ? String(safeParams[name]) : match
   );
+}
+
+export function normalizeRoleKey(role) {
+  const raw = typeof role === 'string' ? role.trim().toLowerCase() : '';
+  if (!raw) {
+    return 'builder';
+  }
+  if (Object.prototype.hasOwnProperty.call(BUILTIN_ROLE_ALIASES, raw)) {
+    return raw;
+  }
+  for (const [key, aliases] of Object.entries(BUILTIN_ROLE_ALIASES)) {
+    if (aliases.includes(raw)) {
+      return key;
+    }
+  }
+  if (raw.includes('scout') || raw.includes('\u6478\u5e95')) return 'scout';
+  if (raw.includes('plan') || raw.includes('arch') || raw.includes('\u67b6\u6784')) return 'planner';
+  if (raw.includes('qa') || raw.includes('test') || raw.includes('\u6d4b\u5f00')) return 'qa';
+  if (raw.includes('chief') || raw.includes('\u6551\u706b') || raw.includes('\u5927\u961f\u957f')) return 'chief';
+  if (raw.includes('review') || raw.includes('\u7ec8\u5ba1') || raw.includes('\u4e3b\u7a0b')) return 'reviewer';
+  return 'builder';
+}
+
+export function computeFailureSignature(snapshot) {
+  const snap = snapshot && typeof snapshot === 'object' ? snapshot : null;
+  if (!snap) {
+    return '';
+  }
+  const failedStatuses = new Set(['failed', 'verify_failed', 'error']);
+  const rawRuns = Array.isArray(snap.runs) ? snap.runs : [];
+  const parts = [];
+  for (const r of rawRuns) {
+    if (!r || typeof r !== 'object') continue;
+    const status = String(r.status || '').trim().toLowerCase();
+    const fc = Number.isFinite(Number(r.failed_count)) ? Math.max(0, Math.trunc(Number(r.failed_count))) : 0;
+    if (failedStatuses.has(status) || fc > 0) {
+      const runId = String(r.run_id || '').trim();
+      const updatedAt = String(r.updated_at || '').trim();
+      parts.push(`${runId}|${status}|${fc}|${updatedAt}`);
+    }
+  }
+  if (parts.length > 0) {
+    parts.sort();
+    return parts.join(';');
+  }
+  const failedTasks = Number.isFinite(Number(snap.failed_tasks))
+    ? Math.max(0, Math.trunc(Number(snap.failed_tasks)))
+    : 0;
+  if (failedTasks > 0 || Boolean(snap.has_unread_failure)) {
+    const updatedAt = String(snap.updated_at || '').trim();
+    return `global|failed|${failedTasks}|${updatedAt}`;
+  }
+  return '';
 }
 
 export function resolveOverlayRoleLabel(role, rawLabel, locale = 'zh-CN') {
@@ -317,8 +412,9 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
       ? capsuleRaw.position
       : 'auto';
 
+  const hasExplicitSlots = Array.isArray(capsuleRaw.slots);
   let slots;
-  if (Array.isArray(capsuleRaw.slots)) {
+  if (hasExplicitSlots) {
     const seen = new Set();
     slots = [];
     for (const item of capsuleRaw.slots) {
@@ -405,6 +501,47 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     ? Math.max(0, Number(snap.elapsed_seconds))
     : 0;
 
+  const _normalizeRole = (roleVal) => {
+    if (typeof normalizeRoleKey === 'function') {
+      return normalizeRoleKey(roleVal);
+    }
+    const raw = typeof roleVal === 'string' ? roleVal.trim().toLowerCase() : '';
+    if (!raw) return 'builder';
+    if (Object.prototype.hasOwnProperty.call(BUILTIN_ROLE_ALIASES, raw)) return raw;
+    for (const [key, aliases] of Object.entries(BUILTIN_ROLE_ALIASES)) {
+      if (aliases.includes(raw)) return key;
+    }
+    if (raw.includes('scout') || raw.includes('\u6478\u5e95')) return 'scout';
+    if (raw.includes('plan') || raw.includes('arch') || raw.includes('\u67b6\u6784')) return 'planner';
+    if (raw.includes('qa') || raw.includes('test') || raw.includes('\u6d4b\u5f00')) return 'qa';
+    if (raw.includes('chief') || raw.includes('\u6551\u706b') || raw.includes('\u5927\u961f\u957f')) return 'chief';
+    if (raw.includes('review') || raw.includes('\u7ec8\u5ba1') || raw.includes('\u4e3b\u7a0b')) return 'reviewer';
+    return 'builder';
+  };
+
+  const _computeFailSig = (targetSnap) => {
+    if (typeof computeFailureSignature === 'function') {
+      return computeFailureSignature(targetSnap);
+    }
+    const parts = [];
+    for (const r of rawRuns) {
+      if (!r || typeof r !== 'object') continue;
+      const st = String(r.status || '').trim().toLowerCase();
+      const fc = Number.isFinite(Number(r.failed_count)) ? Math.max(0, Math.trunc(Number(r.failed_count))) : 0;
+      if (failedStatuses.has(st) || fc > 0) {
+        parts.push(`${String(r.run_id || '').trim()}|${st}|${fc}|${String(r.updated_at || '').trim()}`);
+      }
+    }
+    if (parts.length > 0) {
+      parts.sort();
+      return parts.join(';');
+    }
+    if (failedTasks > 0 || Boolean(targetSnap.has_unread_failure)) {
+      return `global|failed|${failedTasks}|${String(targetSnap.updated_at || '').trim()}`;
+    }
+    return '';
+  };
+
   let runFailedSum = 0;
   for (const r of rawRuns) {
     if (!r || typeof r !== 'object') continue;
@@ -416,7 +553,12 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     }
   }
 
-  const hasUnreadFailure = Boolean(snap.has_unread_failure) || failedTasks > 0;
+  const failureSignature = _computeFailSig(snap);
+  const ackedFailureSig =
+    typeof opts.acknowledgedFailureSig === 'string' ? opts.acknowledgedFailureSig.trim() : '';
+  const rawHasFailure = Boolean(snap.has_unread_failure) || failedTasks > 0;
+  const hasUnreadFailure =
+    rawHasFailure && (!ackedFailureSig || !failureSignature || ackedFailureSig !== failureSignature);
   const failureCount =
     failedTasks > 0
       ? failedTasks
@@ -438,6 +580,23 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     return `${firstLine.slice(0, maxLen - 1).trimEnd()}…`;
   }
 
+  const normalizeOptions = (rawOpts) => {
+    if (!Array.isArray(rawOpts)) return [];
+    const out = [];
+    for (const o of rawOpts) {
+      if (!o || typeof o !== 'object') continue;
+      const id = String(o.id ?? '').trim();
+      const optLabel = String(o.label ?? id).trim();
+      if (!id && !optLabel) continue;
+      out.push({
+        id: id || optLabel,
+        label: optLabel || id,
+        recommended: Boolean(o.recommended),
+      });
+    }
+    return out;
+  };
+
   const hasExplicitNeedsInputTasks = Array.isArray(snap.needs_input_tasks);
   const collectedNeedsInputTasks = [];
   const seenNeedsInputKeys = new Set();
@@ -449,11 +608,22 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     const key = `${runId}:${taskId}`;
     if (seenNeedsInputKeys.has(key)) return;
     seenNeedsInputKeys.add(key);
+    const normRole = _normalizeRole(entry.role || entry.role_label);
+    const resolvedRoleLabel =
+      resolveOverlayRoleLabel(normRole, entry.role_label, locale) ||
+      tCapsule(locale, `role_${normRole}`);
     collectedNeedsInputTasks.push({
+      key,
       run_id: runId,
       run_name: runName,
       task_id: taskId,
+      role: normRole,
+      role_label: resolvedRoleLabel,
+      worker: String(entry.worker || '').trim() || 'unknown',
       question: summarizeQuestionLine(entry.question || ''),
+      context: typeof entry.context === 'string' ? entry.context.trim() : '',
+      options: normalizeOptions(entry.options),
+      allow_free_text: entry.allow_free_text !== false,
       asked_at: typeof entry.asked_at === 'string' ? entry.asked_at : '',
     });
   };
@@ -478,7 +648,13 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
             run_id: item.run_id || rId,
             run_name: item.run_name || rName,
             task_id: item.task_id,
+            role: item.role,
+            role_label: item.role_label,
+            worker: item.worker,
             question: item.question,
+            context: item.context,
+            options: item.options,
+            allow_free_text: item.allow_free_text,
             asked_at: item.asked_at,
           });
           matchedInRun += 1;
@@ -496,7 +672,13 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
             run_id: rId,
             run_name: rName,
             task_id: t.task_id,
+            role: t.role,
+            role_label: t.role_label,
+            worker: t.worker,
             question: (pq && pq.question) || t.question || t.latest_title || '',
+            context: (pq && pq.context) || '',
+            options: (pq && pq.options) || [],
+            allow_free_text: pq && pq.allow_free_text !== undefined ? pq.allow_free_text : true,
             asked_at: (pq && pq.asked_at) || '',
           });
           matchedInRun += 1;
@@ -545,19 +727,56 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
       : Math.max(fallbackRunNeedsInputCount, collectedNeedsInputTasks.length);
   const needsInputTasks = collectedNeedsInputTasks.slice(0, 3);
 
-  const runs = rawRuns.slice(0, recentRunsLimit).map((r) => {
+  const normalizePath = (p) => {
+    if (typeof p !== 'string') return '';
+    return p.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  };
+  const extractBasename = (p) => {
+    const norm = normalizePath(p);
+    if (!norm) return '';
+    const idx = norm.lastIndexOf('/');
+    return idx >= 0 ? norm.slice(idx + 1) : norm;
+  };
+  const normalizeToken = (v) => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+
+  const wsHint =
+    opts.workspaceHint && typeof opts.workspaceHint === 'object' ? opts.workspaceHint : null;
+  const hintPath = wsHint ? normalizePath(wsHint.workspace || wsHint.projectPath || '') : '';
+  const hintBase = hintPath ? extractBasename(hintPath) : '';
+  const hintId = wsHint ? normalizeToken(wsHint.projectId || wsHint.projectKey || '') : '';
+  const hintLabel = wsHint ? normalizeToken(wsHint.projectLabel || '') : '';
+
+  const matchesWorkspaceHint = (item) => {
+    if (!wsHint || (!hintPath && !hintId && !hintLabel)) return false;
+    const runPath = normalizePath(item.project_path || '');
+    const runBase = runPath ? extractBasename(runPath) : '';
+    const runKey = normalizeToken(item.project_key || '');
+    const runLabel = normalizeToken(item.project_label || '');
+    if (hintPath && runPath && hintPath === runPath) return true;
+    if (hintId && (hintId === runKey || hintId === runLabel)) return true;
+    if (hintLabel && (hintLabel === runLabel || hintLabel === runKey || (runBase && hintLabel === runBase))) {
+      return true;
+    }
+    if (hintBase && (hintBase === runBase || hintBase === runKey || hintBase === runLabel)) {
+      return true;
+    }
+    return false;
+  };
+
+  const mappedRunsWithOrder = rawRuns.map((r, idx) => {
     const item = r && typeof r === 'object' ? r : {};
     const status = String(item.status || 'unknown');
     const rawTasks = Array.isArray(item.active_tasks) ? item.active_tasks : [];
-    const activeTasks = rawTasks.map((t, idx) => {
+    const activeTasks = rawTasks.map((t, tIdx) => {
       const task = t && typeof t === 'object' ? t : {};
       const mapped = mapTaskStatusBubble(task.status, locale);
       const worker = String(task.worker || 'unknown');
       const roleLabel =
         resolveOverlayRoleLabel(task.role, task.role_label, locale) ||
-        String(task.task_id || worker || tCapsule(locale, 'task_fallback', { index: idx + 1 }));
+        String(task.task_id || worker || tCapsule(locale, 'task_fallback', { index: tIdx + 1 }));
       return {
         taskId: String(task.task_id || ''),
+        role: _normalizeRole(task.role || task.role_label),
         roleLabel,
         worker,
         workerColor: resolveWorkerColor(worker),
@@ -580,26 +799,52 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
         : status === 'needs_input'
           ? 1
           : 0;
+    const isActive = activeStatuses.has(status);
+    const isNeedsInput = status === 'needs_input' || runNeedsInputCount > 0;
+    const isCurrentWorkspace = matchesWorkspaceHint(item);
     return {
-      runId: String(item.run_id || ''),
-      runName: String(item.run_name || item.run_id || tCapsule(locale, 'unnamed_run')),
-      status,
-      isActive: activeStatuses.has(status),
-      isNeedsInput: status === 'needs_input' || runNeedsInputCount > 0,
-      isFailed: failedStatuses.has(status) || failedCount > 0,
-      completedCount: Number.isFinite(Number(item.completed_count))
-        ? Math.max(0, Math.trunc(Number(item.completed_count)))
-        : 0,
-      taskCount: Number.isFinite(Number(item.task_count))
-        ? Math.max(0, Math.trunc(Number(item.task_count)))
-        : 0,
-      failedCount,
-      needsInputCount: runNeedsInputCount,
-      elapsedSeconds: runElapsed,
-      elapsedText: formatElapsed(runElapsed),
-      activeTasks,
+      order: idx,
+      run: {
+        runId: String(item.run_id || ''),
+        runName: String(item.run_name || item.run_id || tCapsule(locale, 'unnamed_run')),
+        status,
+        isActive,
+        isNeedsInput,
+        isFailed: failedStatuses.has(status) || failedCount > 0,
+        completedCount: Number.isFinite(Number(item.completed_count))
+          ? Math.max(0, Math.trunc(Number(item.completed_count)))
+          : 0,
+        taskCount: Number.isFinite(Number(item.task_count))
+          ? Math.max(0, Math.trunc(Number(item.task_count)))
+          : 0,
+        failedCount,
+        needsInputCount: runNeedsInputCount,
+        elapsedSeconds: runElapsed,
+        elapsedText: formatElapsed(runElapsed),
+        projectPath: typeof item.project_path === 'string' ? item.project_path : '',
+        projectKey: typeof item.project_key === 'string' ? item.project_key : '',
+        projectLabel: typeof item.project_label === 'string' ? item.project_label : '',
+        isCurrentWorkspace,
+        activeTasks,
+      },
     };
   });
+
+  if (wsHint && (hintPath || hintId || hintLabel)) {
+    mappedRunsWithOrder.sort((a, b) => {
+      if (a.run.isCurrentWorkspace !== b.run.isCurrentWorkspace) {
+        return a.run.isCurrentWorkspace ? -1 : 1;
+      }
+      const aActive = a.run.isActive || a.run.isNeedsInput;
+      const bActive = b.run.isActive || b.run.isNeedsInput;
+      if (aActive !== bActive) {
+        return aActive ? -1 : 1;
+      }
+      return a.order - b.order;
+    });
+  }
+
+  const runs = mappedRunsWithOrder.slice(0, recentRunsLimit).map((entry) => entry.run);
 
   const activeRunEntry =
     rawRuns.find((r) => r && activeStatuses.has(String(r.status || '')) && r.run_id) || null;
@@ -629,32 +874,61 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     }
   }
 
+  const resolveAgentBadge = (statusKey) => {
+    if (statusKey === 'needs_input') return '❓';
+    if (statusKey === 'running') return '⌨';
+    if (statusKey === 'failed') return '⚠';
+    if (statusKey === 'completed') return '✓';
+    return '…';
+  };
+
   const miniAgents = rawAgents.slice(0, 10).map((agent, idx) => {
     const a = agent && typeof agent === 'object' ? agent : {};
     const worker = String(a.worker || 'unknown');
     const workerColor = resolveWorkerColor(worker);
+    const normRole = _normalizeRole(a.role || a.role_label);
     const roleLabel =
       resolveOverlayRoleLabel(a.role, a.role_label, locale) ||
       String(a.task_id || worker || tCapsule(locale, 'agent_fallback', { index: idx + 1 }));
+    const rawSt = String(a.status || 'idle').trim().toLowerCase();
     const mapped = mapTaskStatusBubble(a.status, locale);
+    const statusKey =
+      rawSt === 'completed' || rawSt === 'done' || rawSt === 'succeeded'
+        ? 'completed'
+        : mapped.statusKey;
+    const badge = resolveAgentBadge(statusKey);
     const latestTitle = typeof a.latest_title === 'string' ? a.latest_title.trim() : '';
     const tooltip = `${roleLabel} (${worker}) · ${mapped.statusBubble}${latestTitle ? ` — ${latestTitle}` : ''}`;
     return {
       key: String(a.key || `${a.run_id || ''}:${a.task_id || idx}`),
       runId: a.run_id ? String(a.run_id) : null,
       taskId: a.task_id ? String(a.task_id) : null,
+      role: normRole,
       worker,
       workerColor,
       roleLabel,
       status: String(a.status || 'idle'),
-      statusKey: mapped.statusKey,
+      statusKey,
       statusBubble: mapped.statusBubble,
+      badge,
       latestTitle,
       tooltip,
     };
   });
 
-  // Strict aggregation priority: paused > needs_input > failed > running > idle
+  const nowMs = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+  const doneLatch = opts.doneLatch && typeof opts.doneLatch === 'object' ? opts.doneLatch : null;
+  const isDoneLatchActive = Boolean(
+    activeCount === 0 &&
+      needsInputCount === 0 &&
+      !isPaused &&
+      !hasUnreadFailure &&
+      doneLatch &&
+      Number.isFinite(Number(doneLatch.expiresAtMs)) &&
+      nowMs < Number(doneLatch.expiresAtMs)
+  );
+
+  // Strict aggregation priority: paused > needs_input > failed > running > just_completed > idle
   let tone = 'idle';
   if (isPaused) {
     tone = 'paused';
@@ -664,6 +938,8 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     tone = 'failed';
   } else if (activeCount > 0) {
     tone = 'running';
+  } else if (isDoneLatchActive) {
+    tone = 'ok';
   } else {
     tone = 'idle';
   }
@@ -675,6 +951,8 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
   let badgeTone = 'none';
   let label = '';
   let tooltip = '';
+  let progressRatio = null;
+  let justCompleted = false;
   const segments = [];
 
   if (!enabled) {
@@ -688,7 +966,13 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     visible = true;
     collapsed = false;
     badgeTone = 'needs_input';
-    label = tCapsule(locale, 'needs_input_short', { count: needsInputCount });
+    if (totalTasks > 0) {
+      label = `❓${needsInputCount} · ${completedTasks}/${totalTasks}`;
+      progressRatio = Math.min(1, Math.max(0, completedTasks / totalTasks));
+    } else {
+      label = `❓${needsInputCount}`;
+      progressRatio = null;
+    }
     tooltip = tCapsule(locale, 'tooltip_needs_input', { count: needsInputCount });
     segments.push({ key: 'needs_input', text: label, tone: 'needs_input' });
   } else if (activeCount > 0) {
@@ -697,14 +981,18 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     visible = true;
     collapsed = false;
     badgeTone = isPaused ? 'warn' : hasUnreadFailure ? 'bad' : 'active';
+    progressRatio = totalTasks > 0 ? Math.min(1, Math.max(0, completedTasks / totalTasks)) : 0.12;
+    const omitVerboseActiveCount = !hasExplicitSlots && (totalTasks > 0 || completedTasks > 0);
 
     for (const slot of slots) {
       if (slot === 'active_count') {
-        segments.push({
-          key: 'active_count',
-          text: tCapsule(locale, 'active_count', { count: activeCount }),
-          tone: 'active',
-        });
+        if (!omitVerboseActiveCount) {
+          segments.push({
+            key: 'active_count',
+            text: tCapsule(locale, 'active_count', { count: activeCount }),
+            tone: 'active',
+          });
+        }
       } else if (slot === 'progress') {
         if (totalTasks > 0 || completedTasks > 0) {
           segments.push({ key: 'progress', text: `${completedTasks}/${totalTasks}`, tone: 'neutral' });
@@ -760,6 +1048,22 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
       tooltip = tCapsule(locale, 'tooltip_label', { label });
       segments.push({ key: 'alert', text: label, tone: alertBadge });
     }
+  } else if (isDoneLatchActive) {
+    state = 'just_completed';
+    mode = 'just_completed';
+    visible = true;
+    collapsed = false;
+    badgeTone = 'ok';
+    justCompleted = true;
+    progressRatio = 1;
+    const doneCompleted = Math.max(0, Math.trunc(Number(doneLatch.completedCount || 0)));
+    const doneTotal = Math.max(doneCompleted, Math.trunc(Number(doneLatch.totalCount || 0)));
+    label = tCapsule(locale, 'just_completed_short', {
+      completed: doneCompleted,
+      total: doneTotal,
+    });
+    tooltip = tCapsule(locale, 'tooltip_label', { label });
+    segments.push({ key: 'just_completed', text: label, tone: 'ok' });
   } else {
     state = 'idle';
     if (idleMode === 'hidden' || idleMode === 'alert') {
@@ -786,6 +1090,61 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     }
   }
 
+  let hoverBubble = null;
+  if (hover.enabled && state !== 'idle' && state !== 'hidden') {
+    if (state === 'just_completed' && doneLatch) {
+      const doneCompleted = Math.max(0, Math.trunc(Number(doneLatch.completedCount || 0)));
+      const doneTotal = Math.max(doneCompleted, Math.trunc(Number(doneLatch.totalCount || 0)));
+      hoverBubble = {
+        visible: true,
+        tone: 'ok',
+        badge: '✓',
+        roleLabel: '',
+        text: tCapsule(locale, 'just_completed_bubble', {
+          name: String(doneLatch.runName || doneLatch.runId || tCapsule(locale, 'unnamed_run')),
+          completed: doneCompleted,
+          total: doneTotal,
+        }),
+      };
+    } else if (state === 'needs_input') {
+      const firstNi = needsInputTasks[0] || null;
+      hoverBubble = {
+        visible: true,
+        tone: 'needs_input',
+        badge: '❓',
+        roleLabel: firstNi ? firstNi.role_label : '',
+        text:
+          (firstNi && firstNi.question) ||
+          tCapsule(locale, 'needs_input_short', { count: needsInputCount }),
+      };
+    } else if (state === 'active') {
+      const primaryAgent =
+        miniAgents.find((a) => a.statusKey === 'running') ||
+        miniAgents.find((a) => a.statusKey === 'needs_input') ||
+        miniAgents[0] ||
+        null;
+      hoverBubble = {
+        visible: true,
+        tone,
+        badge: isPaused ? '⏸' : hasUnreadFailure ? '⚠' : '⌨',
+        roleLabel: primaryAgent ? primaryAgent.roleLabel : '',
+        text:
+          (primaryAgent && (primaryAgent.latestTitle || primaryAgent.statusBubble)) ||
+          label,
+      };
+    } else if (state === 'alert') {
+      hoverBubble = {
+        visible: true,
+        tone: isPaused ? 'paused' : 'failed',
+        badge: isPaused ? '⏸' : '⚠',
+        roleLabel: '',
+        text: isPaused
+          ? pauseReason || tCapsule(locale, 'paused_label')
+          : tCapsule(locale, 'failed_short', { count: failureCount }),
+      };
+    }
+  }
+
   return {
     origin,
     language,
@@ -799,6 +1158,10 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     label,
     tooltip,
     segments,
+    progressRatio,
+    justCompleted,
+    hoverBubble,
+    failureSignature,
     activeCount,
     runningTasks,
     queuedTasks,
@@ -824,6 +1187,290 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     position,
     reducedMotion,
     fpsMode,
+  };
+}
+
+export function createCapsuleInteractionController(options = {}) {
+  const {
+    hoverEnterDelayMs = 220,
+    hoverLeaveDelayMs = 160,
+    confirmLockMs = 4000,
+    setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+    clearTimer = (id) => globalThis.clearTimeout(id),
+    onChange = null,
+    onAcknowledge = null,
+    onConfirmKill = null,
+  } = options;
+
+  let tier1Open = false;
+  let tier2Open = false;
+  let confirmLocked = false;
+  let armedKillRunId = null;
+  let expandedQuestionKey = null;
+  const drafts = Object.create(null);
+
+  let enterTimer = null;
+  let leaveTimer = null;
+  let confirmTimer = null;
+
+  function getState() {
+    return {
+      tier1Open,
+      tier2Open,
+      confirmLocked,
+      armedKillRunId,
+      expandedQuestionKey,
+      drafts: { ...drafts },
+    };
+  }
+
+  function emit() {
+    if (typeof onChange === 'function') {
+      onChange(getState());
+    }
+  }
+
+  function clearEnter() {
+    if (enterTimer !== null) {
+      clearTimer(enterTimer);
+      enterTimer = null;
+    }
+  }
+
+  function clearLeave() {
+    if (leaveTimer !== null) {
+      clearTimer(leaveTimer);
+      leaveTimer = null;
+    }
+  }
+
+  function clearConfirm() {
+    if (confirmTimer !== null) {
+      clearTimer(confirmTimer);
+      confirmTimer = null;
+    }
+  }
+
+  function onTriggerMouseEnter() {
+    if (tier2Open) {
+      return;
+    }
+    clearLeave();
+    if (tier1Open || enterTimer !== null) {
+      return;
+    }
+    enterTimer = setTimer(() => {
+      enterTimer = null;
+      if (!tier2Open && !tier1Open) {
+        tier1Open = true;
+        emit();
+      }
+    }, hoverEnterDelayMs);
+  }
+
+  function onTriggerMouseLeave() {
+    clearEnter();
+    if (!tier1Open) {
+      return;
+    }
+    clearLeave();
+    leaveTimer = setTimer(() => {
+      leaveTimer = null;
+      if (tier1Open) {
+        tier1Open = false;
+        emit();
+      }
+    }, hoverLeaveDelayMs);
+  }
+
+  function closeTier2() {
+    clearEnter();
+    clearLeave();
+    clearConfirm();
+    const changed = tier2Open || confirmLocked || armedKillRunId !== null;
+    tier2Open = false;
+    confirmLocked = false;
+    armedKillRunId = null;
+    if (changed) {
+      emit();
+    }
+  }
+
+  function onTriggerClick() {
+    clearEnter();
+    clearLeave();
+    tier1Open = false;
+    if (tier2Open) {
+      clearConfirm();
+      tier2Open = false;
+      confirmLocked = false;
+      armedKillRunId = null;
+      emit();
+      return;
+    }
+    tier2Open = true;
+    if (typeof onAcknowledge === 'function') {
+      onAcknowledge();
+    }
+    emit();
+  }
+
+  function cancelKill() {
+    clearConfirm();
+    if (confirmLocked || armedKillRunId !== null) {
+      confirmLocked = false;
+      armedKillRunId = null;
+      emit();
+    }
+  }
+
+  function armKill(runId) {
+    if (!runId) {
+      return;
+    }
+    clearConfirm();
+    confirmLocked = true;
+    armedKillRunId = String(runId);
+    confirmTimer = setTimer(() => {
+      confirmTimer = null;
+      confirmLocked = false;
+      armedKillRunId = null;
+      emit();
+    }, confirmLockMs);
+    emit();
+  }
+
+  function confirmKill(runId) {
+    const targetId = runId !== undefined && runId !== null ? String(runId) : armedKillRunId;
+    if (!confirmLocked || !armedKillRunId || !targetId || armedKillRunId !== targetId) {
+      return false;
+    }
+    clearConfirm();
+    confirmLocked = false;
+    armedKillRunId = null;
+    emit();
+    if (typeof onConfirmKill === 'function') {
+      onConfirmKill(targetId);
+    }
+    return true;
+  }
+
+  function onEscape() {
+    if (confirmLocked) {
+      cancelKill();
+      return;
+    }
+    if (tier2Open) {
+      closeTier2();
+      return;
+    }
+    if (tier1Open) {
+      clearEnter();
+      clearLeave();
+      tier1Open = false;
+      emit();
+    }
+  }
+
+  function onOutsideClick() {
+    if (confirmLocked) {
+      return;
+    }
+    if (tier2Open) {
+      closeTier2();
+      return;
+    }
+    if (tier1Open) {
+      clearEnter();
+      clearLeave();
+      tier1Open = false;
+      emit();
+    }
+  }
+
+  function setExpandedQuestion(key) {
+    const next = key ? String(key) : null;
+    if (expandedQuestionKey !== next) {
+      expandedQuestionKey = next;
+      emit();
+    }
+  }
+
+  function reconcileQuestions(keys) {
+    const list = Array.isArray(keys) ? keys.map((k) => String(k)).filter(Boolean) : [];
+    const next =
+      expandedQuestionKey && list.includes(expandedQuestionKey)
+        ? expandedQuestionKey
+        : list.length > 0
+          ? list[0]
+          : null;
+    if (expandedQuestionKey !== next) {
+      expandedQuestionKey = next;
+      emit();
+    }
+  }
+
+  function setDraft(key, text) {
+    const k = String(key || '').trim();
+    if (!k) return;
+    const val = text === undefined || text === null ? '' : String(text);
+    if (!val) {
+      if (Object.prototype.hasOwnProperty.call(drafts, k)) {
+        delete drafts[k];
+        emit();
+      }
+      return;
+    }
+    if (drafts[k] !== val) {
+      drafts[k] = val;
+      emit();
+    }
+  }
+
+  function getDraft(key) {
+    const k = String(key || '').trim();
+    return k && Object.prototype.hasOwnProperty.call(drafts, k) ? drafts[k] : '';
+  }
+
+  function clearDraft(key) {
+    const k = String(key || '').trim();
+    if (k && Object.prototype.hasOwnProperty.call(drafts, k)) {
+      delete drafts[k];
+      emit();
+    }
+  }
+
+  function destroy() {
+    clearEnter();
+    clearLeave();
+    clearConfirm();
+    tier1Open = false;
+    tier2Open = false;
+    confirmLocked = false;
+    armedKillRunId = null;
+    expandedQuestionKey = null;
+    for (const k of Object.keys(drafts)) {
+      delete drafts[k];
+    }
+  }
+
+  return {
+    getState,
+    onTriggerMouseEnter,
+    onTriggerMouseLeave,
+    onTriggerClick,
+    closeTier2,
+    onEscape,
+    onOutsideClick,
+    setExpandedQuestion,
+    reconcileQuestions,
+    setDraft,
+    getDraft,
+    clearDraft,
+    armKill,
+    cancelKill,
+    confirmKill,
+    destroy,
   };
 }
 

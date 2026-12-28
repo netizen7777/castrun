@@ -20,7 +20,7 @@ from castrun import admin_server, cli, ide_bridge
 from castrun.checkpoint import create_git_checkpoint
 from castrun.config import DEFAULT_CONFIG, save_config
 from castrun.i18n import get_runtime_lang
-from castrun.models import PlanSpec, RouteDecision, TaskResult, TaskSpec
+from castrun.models import PlanSpec, QuestionOption, RouteDecision, TaskQuestion, TaskResult, TaskSpec
 from castrun.store import RunStore
 
 
@@ -869,6 +869,244 @@ class TestAdminMonitorApi(unittest.TestCase):
                 resp_missing = client.get("/assets/katex.js")
             self.assertEqual(resp_missing.status_code, 404)
             self.assertIn("application/javascript", resp_missing.headers["content-type"])
+
+    def test_monitor_capsule_needs_input_details_project_meta_and_office_priority(self) -> None:
+        fake_secret = "sk-proj-fakeSecretValueForRedactionTest1234567890"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / ".castrun"
+            save_config(DEFAULT_CONFIG, home_override=home)
+            repo = root / "sample-app"
+            repo.mkdir()
+
+            long_question = f"Need confirmation for token {fake_secret} " + ("detail " * 25)
+            q_active = TaskQuestion(
+                ask_id="ask-1",
+                round=1,
+                question=long_question,
+                context=f"Context containing {fake_secret}",
+                options=[
+                    QuestionOption(id="opt-1", label=f"Use {fake_secret}", recommended=True),
+                    QuestionOption(id="opt-2", label="Skip", recommended=False),
+                ],
+                allow_free_text=False,
+                asked_at="2026-12-28T10:00:00Z",
+            )
+            tasks = [
+                TaskSpec(id="t-done", prompt="done", workspace=str(repo), role="builder"),
+                TaskSpec(id="t-pending", prompt="pending", workspace=str(repo), role="builder"),
+                TaskSpec(id="t-fail", prompt="fail", workspace=str(repo), role="builder"),
+                TaskSpec(id="t-run", prompt="run", workspace=str(repo), role="builder"),
+                TaskSpec(id="t-ask", prompt="ask", workspace=str(repo), role="builder"),
+            ]
+            results = {
+                "t-done": TaskResult(
+                    task_id="t-done", status="completed", worker="antigravity", model="gemini-flash"
+                ),
+                "t-fail": TaskResult(
+                    task_id="t-fail", status="failed", worker="codebuddy", model="auto", error="boom"
+                ),
+                "t-ask": TaskResult(
+                    task_id="t-ask",
+                    status="needs_input",
+                    worker="cursor",
+                    model="auto",
+                    pending_question=q_active,
+                ),
+            }
+            live_statuses = {
+                "t-pending": {"status": "pending", "worker": "cursor", "model": "auto"},
+                "t-run": {
+                    "status": "running",
+                    "worker": "antigravity",
+                    "model": "gemini-flash",
+                    "started_at": time.time() - 5,
+                },
+                "t-ask": {
+                    "status": "needs_input",
+                    "worker": "cursor",
+                    "model": "auto",
+                    "pending_question": q_active.to_dict(),
+                },
+            }
+            _create_run(
+                home,
+                repo,
+                run_id="run-active-ask",
+                run_name="active-ask-job",
+                origin="antigravity",
+                status="running",
+                tasks=tasks,
+                results=results,
+                live_statuses=live_statuses,
+            )
+
+            # Secondary paused run without active_tasks tests route/plan/result fallbacks
+            q_paused = TaskQuestion(
+                ask_id="ask-2",
+                round=1,
+                question="Proceed with fallback?",
+                context="Fallback context",
+                options=[QuestionOption(id="a", label="Yes", recommended=False)],
+                allow_free_text=True,
+                asked_at="2026-12-28T10:05:00Z",
+            )
+            _create_run(
+                home,
+                repo,
+                run_id="run-paused-ask",
+                run_name="paused-ask-job",
+                origin="antigravity",
+                status="needs_input",
+                tasks=[TaskSpec(id="tf", prompt="fallback", workspace=str(repo), role="builder")],
+                results={
+                    "tf": TaskResult(
+                        task_id="tf",
+                        status="needs_input",
+                        worker="codex",
+                        model="auto",
+                        pending_question=q_paused,
+                    )
+                },
+            )
+
+            app = admin_server.create_admin_app(home_override=home, origin="antigravity")
+            client = TestClient(app, base_url="http://127.0.0.1:28891")
+
+            resp = client.get("/api/monitor/capsule?origin=antigravity")
+            self.assertEqual(resp.status_code, 200)
+            cap = resp.json()
+
+            # runs[] includes project & timestamp fields
+            self.assertGreaterEqual(len(cap["runs"]), 2)
+            for run_item in cap["runs"]:
+                for key in ("project_key", "project_label", "project_path", "created_at", "updated_at"):
+                    self.assertIn(key, run_item)
+                self.assertEqual(run_item["project_label"], "sample-app")
+                self.assertEqual(run_item["project_path"], str(repo))
+                self.assertTrue(run_item["updated_at"])
+
+            # needs_input_tasks carries full redacted metadata
+            ni_by_run = {item["run_id"]: item for item in cap["needs_input_tasks"]}
+            self.assertIn("run-active-ask", ni_by_run)
+            ni = ni_by_run["run-active-ask"]
+            self.assertEqual(ni["task_id"], "t-ask")
+            self.assertEqual(ni["role"], "builder")
+            self.assertEqual(ni["role_label"], "一线搬砖侠")
+            self.assertEqual(ni["worker"], "cursor")
+            self.assertIs(ni["allow_free_text"], False)
+            self.assertIn("Context containing", ni["context"])
+            self.assertNotIn(fake_secret, ni["context"])
+            self.assertNotIn(fake_secret, ni["question"])
+            self.assertEqual(len(ni["options"]), 2)
+            self.assertEqual(ni["options"][0]["id"], "opt-1")
+            self.assertIs(ni["options"][0]["recommended"], True)
+            self.assertIn("Use ", ni["options"][0]["label"])
+            self.assertNotIn(fake_secret, ni["options"][0]["label"])
+            self.assertEqual(ni["options"][1], {"id": "opt-2", "label": "Skip", "recommended": False})
+
+            self.assertIn("run-paused-ask", ni_by_run)
+            ni_fb = ni_by_run["run-paused-ask"]
+            self.assertEqual(ni_fb["role"], "builder")
+            self.assertEqual(ni_fb["role_label"], "一线搬砖侠")
+            self.assertEqual(ni_fb["worker"], "codex")
+            self.assertIs(ni_fb["allow_free_text"], True)
+            self.assertEqual(ni_fb["context"], "Fallback context")
+            self.assertEqual(ni_fb["options"], [{"id": "a", "label": "Yes", "recommended": False}])
+
+            # mini_office_agents places needs_input (including standalone paused runs) at prio 0
+            agents = cap["mini_office_agents"]
+            self.assertEqual(
+                [a["status"] for a in agents],
+                ["needs_input", "needs_input", "running", "failed", "pending", "completed"],
+            )
+            ask_agents_by_tid = {a["task_id"]: a for a in agents[:2]}
+            self.assertIn("t-ask", ask_agents_by_tid)
+            ask_agent = ask_agents_by_tid["t-ask"]
+            self.assertTrue(ask_agent["latest_title"])
+            self.assertLessEqual(len(ask_agent["latest_title"]), 120)
+            self.assertNotIn(fake_secret, ask_agent["latest_title"])
+
+            self.assertIn("tf", ask_agents_by_tid)
+            paused_agent = ask_agents_by_tid["tf"]
+            self.assertEqual(paused_agent["run_id"], "run-paused-ask")
+            self.assertEqual(paused_agent["key"], "run-paused-ask:tf")
+            self.assertEqual(paused_agent["role"], "builder")
+            self.assertEqual(paused_agent["role_label"], "一线搬砖侠")
+            self.assertEqual(paused_agent["worker"], "codex")
+            self.assertEqual(paused_agent["status"], "needs_input")
+            self.assertEqual(paused_agent["latest_title"], "Proceed with fallback?")
+
+    def test_focus_tab_allowlist_and_sanitization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve() / ".castrun"
+            save_config(DEFAULT_CONFIG, home_override=home)
+            app = admin_server.create_admin_app(home_override=home, origin="antigravity")
+            client = TestClient(app, base_url="http://127.0.0.1:28891")
+            csrf_headers = {"X-CSRF-Token": app.state.csrf_token}
+
+            # Valid tab: "diff" persists across POST, GET, and POST /consume
+            r_post = client.post(
+                "/api/monitor/focus?origin=antigravity",
+                json={"run_id": "run-1", "task_id": "t1", "tab": "diff"},
+                headers=csrf_headers,
+            )
+            self.assertEqual(r_post.status_code, 200)
+            self.assertEqual(r_post.json()["focus"]["tab"], "diff")
+
+            r_get = client.get("/api/monitor/focus?origin=antigravity")
+            self.assertEqual(r_get.status_code, 200)
+            self.assertEqual(r_get.json()["focus"]["tab"], "diff")
+
+            r_consume = client.post(
+                "/api/monitor/focus/consume?origin=antigravity",
+                headers=csrf_headers,
+            )
+            self.assertEqual(r_consume.status_code, 200)
+            self.assertEqual(r_consume.json()["focus"]["tab"], "diff")
+
+            # Whitespace is stripped before allowlist check
+            r_logs = client.post(
+                "/api/monitor/focus?origin=antigravity",
+                json={"run_id": "run-1", "tab": "  logs  "},
+                headers=csrf_headers,
+            )
+            self.assertEqual(r_logs.status_code, 200)
+            self.assertEqual(r_logs.json()["focus"]["tab"], "logs")
+
+            # Invalid / empty tab is dropped
+            for bad_tab in ("evil", "", "   ", 123):
+                r_bad = client.post(
+                    "/api/monitor/focus?origin=antigravity",
+                    json={"run_id": "run-1", "tab": bad_tab},
+                    headers=csrf_headers,
+                )
+                self.assertEqual(r_bad.status_code, 200)
+                self.assertNotIn("tab", r_bad.json()["focus"])
+                r_bad_get = client.get("/api/monitor/focus?origin=antigravity")
+                self.assertNotIn("tab", r_bad_get.json()["focus"])
+
+            # Invalid tab already stored on disk is stripped on read
+            focus_file = home / "state" / "monitor_focus.json"
+            focus_file.write_text(
+                json.dumps(
+                    {
+                        "antigravity": {
+                            "origin": "antigravity",
+                            "run_id": "run-2",
+                            "task_id": None,
+                            "open_settings": False,
+                            "tab": "evil",
+                            "ts": time.time(),
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_disk = client.get("/api/monitor/focus?origin=antigravity")
+            self.assertEqual(r_disk.status_code, 200)
+            self.assertEqual(r_disk.json()["focus"]["run_id"], "run-2")
+            self.assertNotIn("tab", r_disk.json()["focus"])
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ import {
   buildPanelOpenPlan,
   classifyHostTarget,
   getHostDevToolsPortPaths,
+  normalizePanelTab,
   openExternalUrl,
   readDevToolsActivePort,
 } from './hosts.mjs';
@@ -44,8 +45,11 @@ import {
   buildLocalHandoff,
   collectLocalCapsuleSnapshot,
   killLocalRun,
+  replyLocalTaskCli,
   writeLocalPauseWritesState,
 } from './local-store.mjs';
+
+const REPLY_RESULT_HOOK_NAME = '__castrunOverlayReplyResult';
 
 const DEFAULT_ADMIN_PORT = 28891;
 const DEFAULT_GRACE_MS = 10000;
@@ -437,23 +441,41 @@ export class AdminLoopbackProxy {
     return this.request('GET', `/api/runs/${encodeURIComponent(runId)}/handoff${qs}`);
   }
 
+  replyTask({ runId, taskId, origin, answer = '', optionId = '' } = {}) {
+    const cleanOptionId = typeof optionId === 'string' ? optionId.trim() : '';
+    const cleanAnswer = typeof answer === 'string' ? answer.trim() : '';
+    const body = {
+      origin: origin || 'local',
+      ...(cleanOptionId ? { option_id: cleanOptionId } : {}),
+      ...(cleanAnswer ? { answer: cleanAnswer } : {}),
+    };
+    return this.request(
+      'POST',
+      `/api/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/reply`,
+      { body },
+    );
+  }
+
   postFocus({
     hostId = null,
     origin,
     runId = null,
     taskId = null,
+    tab = null,
     openSettings = false,
     workspace = null,
     conversationId = null,
     projectId = null,
     projectLabel = null,
   } = {}) {
+    const validTab = normalizePanelTab(tab);
     return this.request('POST', '/api/monitor/focus', {
       body: {
         host_id: hostId || null,
         origin: origin || 'local',
         run_id: runId || null,
         task_id: taskId || null,
+        ...(validTab ? { tab: validTab } : {}),
         open_settings: Boolean(openSettings),
         workspace: workspace || null,
         conversation_id: conversationId || null,
@@ -582,6 +604,11 @@ export class OverlayDaemon {
       typeof options.writeClipboardFn === 'function'
         ? options.writeClipboardFn
         : (text) => writeClipboard(text, this.platform);
+
+    this._replyLocalTaskCli =
+      typeof options.replyLocalTaskCli === 'function'
+        ? options.replyLocalTaskCli
+        : replyLocalTaskCli;
 
     this._onExit =
       typeof options.onExit === 'function' ? options.onExit : null;
@@ -1309,6 +1336,85 @@ export class OverlayDaemon {
       return { handled: true, action, persisted };
     }
 
+    if (action === 'replyTask') {
+      const requestId =
+        typeof message.requestId === 'string' && message.requestId.trim()
+          ? message.requestId.trim()
+          : '';
+      const runId = typeof message.runId === 'string' ? message.runId.trim() : '';
+      const taskId = typeof message.taskId === 'string' ? message.taskId.trim() : '';
+      const optionId = typeof message.optionId === 'string' ? message.optionId.trim() : '';
+      const answer = typeof message.answer === 'string' ? message.answer.trim() : '';
+
+      const emitReplyResult = async (ok, error = null) => {
+        if (!session || !session.client || !session.client.connected) return;
+        const payload = {
+          requestId,
+          ok: Boolean(ok),
+          runId,
+          taskId,
+          error: ok ? null : String(error || 'reply_failed'),
+        };
+        try {
+          await session.client.evaluate(
+            `window.${REPLY_RESULT_HOOK_NAME}?.(${JSON.stringify(payload)})`,
+          );
+        } catch (_evalErr) {
+          // ignore transient evaluate failure
+        }
+      };
+
+      if (!runId || !taskId || (!optionId && !answer)) {
+        const errCode = !runId
+          ? 'missing_run_id'
+          : !taskId
+            ? 'missing_task_id'
+            : 'missing_answer_or_option';
+        await emitReplyResult(false, errCode);
+        return { handled: false, action, ok: false, error: errCode };
+      }
+
+      let ok = false;
+      let result = null;
+      let error = null;
+      try {
+        result = await this.adminProxy.replyTask({
+          runId,
+          taskId,
+          origin,
+          answer,
+          optionId,
+        });
+        ok = true;
+      } catch (err) {
+        if (isAdminUnavailableError(err)) {
+          result = await this._replyLocalTaskCli({
+            homeDir: this.homeDir,
+            origin,
+            runId,
+            taskId,
+            answer,
+            optionId,
+          });
+          ok = Boolean(result && result.ok);
+          if (!ok) {
+            error = (result && result.error) || 'CLI reply failed';
+          }
+        } else {
+          ok = false;
+          error =
+            (err && err.body && typeof err.body === 'object' && err.body.error) ||
+            (err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      await emitReplyResult(ok, error);
+      if (ok) {
+        await this.pollAndPushState(origin, { force: true });
+      }
+      return { handled: true, action, ok, result, error: ok ? null : error };
+    }
+
     if (action === 'openPanel' || action === 'openSettings') {
       const openSettings = action === 'openSettings' || Boolean(message.openSettings);
       const cfg = this.cachedConfig || (await this._loadConfig());
@@ -1321,6 +1427,7 @@ export class OverlayDaemon {
       const taskId = typeof message.taskId === 'string' && message.taskId.trim()
         ? message.taskId.trim()
         : null;
+      const tab = normalizePanelTab(message.tab);
       const workspace = typeof message.workspace === 'string' && message.workspace.trim()
         ? message.workspace.trim()
         : null;
@@ -1341,6 +1448,7 @@ export class OverlayDaemon {
         adminPort: this.adminPort,
         runId,
         taskId,
+        tab,
         openSettings,
         portFile: session ? session.portFile : '',
       });
@@ -1350,6 +1458,7 @@ export class OverlayDaemon {
         origin,
         runId,
         taskId,
+        tab,
         openSettings,
         workspace,
         conversationId,
@@ -1423,6 +1532,7 @@ export class OverlayDaemon {
     origin,
     runId = null,
     taskId = null,
+    tab = null,
     openSettings = false,
     workspace = null,
     conversationId = null,
@@ -1441,11 +1551,13 @@ export class OverlayDaemon {
         cleaned[k] = v;
       }
     }
+    const validTab = normalizePanelTab(tab);
     const entry = {
       origin: originKey,
       ...(hostId ? { host_id: hostId } : {}),
       run_id: runId || null,
       task_id: taskId || null,
+      ...(validTab ? { tab: validTab } : {}),
       open_settings: Boolean(openSettings),
       workspace: workspace || null,
       conversation_id: conversationId || null,
@@ -1469,6 +1581,7 @@ export class OverlayDaemon {
       origin,
       runId,
       taskId,
+      tab = null,
       openSettings,
       workspace = null,
       conversationId = null,
@@ -1498,11 +1611,13 @@ export class OverlayDaemon {
     // focus_and_reveal (Antigravity Desktop / IDE): never silently pop an external localhost browser
     const effectiveHostId = hostId || (session ? session.hostId : '');
     const isDesktop = effectiveHostId === 'antigravity_desktop';
+    const validTab = normalizePanelTab(tab);
     const focusPayload = {
       hostId: effectiveHostId,
       origin,
       runId,
       taskId,
+      ...(validTab ? { tab: validTab } : {}),
       openSettings,
       workspace,
       conversationId,
@@ -1548,6 +1663,7 @@ export class OverlayDaemon {
       origin,
       runId,
       taskId,
+      ...(validTab ? { tab: validTab } : {}),
       openSettings: Boolean(openSettings),
     });
     if (revealed.ok) {

@@ -11,7 +11,6 @@ import {
   type CapsuleClickTarget,
   type CapsuleIdleMode,
   type CapsulePosition,
-  type CapsuleSlot,
   type MonitorConfig,
   type MonitorConfigPatch,
   type OfficeDockMode,
@@ -83,13 +82,6 @@ export const SETTINGS_TABS: readonly SettingsTabMeta[] = [
 const RETENTION_PRESET_IDS: readonly RetentionPresetId[] = ['compact', 'balanced', 'relaxed'];
 
 const VALID_TAB_IDS = new Set<string>(SETTINGS_TABS.map((tab) => tab.id));
-
-const CAPSULE_SLOT_OPTIONS: readonly {id: CapsuleSlot; labelKey: string}[] = [
-  {id: 'active_count', labelKey: 'settings.capsule.slot.active_count'},
-  {id: 'progress', labelKey: 'settings.capsule.slot.progress'},
-  {id: 'elapsed', labelKey: 'settings.capsule.slot.elapsed'},
-  {id: 'alert', labelKey: 'settings.capsule.slot.alert'},
-];
 
 export interface CreateSettingsDrawerOptions {
   initialConfig?: MonitorConfig;
@@ -470,38 +462,6 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
       }),
     ).join('');
 
-    const slotSet = new Set<CapsuleSlot>(cap.slots);
-    const orderedSlots: CapsuleSlot[] = [
-      ...cap.slots,
-      ...CAPSULE_SLOT_OPTIONS.map((s) => s.id).filter((id) => !slotSet.has(id)),
-    ];
-    const slotLabelMap = new Map(CAPSULE_SLOT_OPTIONS.map((s) => [s.id, t(s.labelKey)]));
-    const slotsHtml = orderedSlots
-      .map((slot) => {
-        const enabled = slotSet.has(slot);
-        const activeIdx = cap.slots.indexOf(slot);
-        const canUp = enabled && activeIdx > 0;
-        const canDown = enabled && activeIdx >= 0 && activeIdx < cap.slots.length - 1;
-        return `
-          <div class="settings-slot-item" data-slot-item="${esc(slot)}">
-            <label class="settings-slot-check">
-              <input
-                type="checkbox"
-                class="settings-checkbox"
-                data-capsule-slot="${esc(slot)}"
-                ${enabled ? 'checked' : ''}
-                ${!cap.enabled ? 'disabled' : ''}
-              />
-              <span>${esc(slotLabelMap.get(slot) ?? slot)}</span>
-            </label>
-            <span class="settings-slot-order">
-              <button type="button" class="settings-mini-btn" data-action="slot-up" data-slot="${esc(slot)}" ${canUp && cap.enabled ? '' : 'disabled'} aria-label="${esc(t('settings.capsule.slot.move_up_aria', {slot}))}">↑</button>
-              <button type="button" class="settings-mini-btn" data-action="slot-down" data-slot="${esc(slot)}" ${canDown && cap.enabled ? '' : 'disabled'} aria-label="${esc(t('settings.capsule.slot.move_down_aria', {slot}))}">↓</button>
-            </span>
-          </div>`;
-      })
-      .join('');
-
     return `
       <section class="settings-section">
         <h3 class="settings-section-title">${esc(t('settings.capsule.section.basic'))}</h3>
@@ -559,10 +519,6 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
         })}
       </section>
       <section class="settings-section">
-        <h3 class="settings-section-title">${esc(t('settings.capsule.section.slots'))}</h3>
-        <div class="settings-slot-list">${slotsHtml}</div>
-      </section>
-      <section class="settings-section">
         <h3 class="settings-section-title">${esc(t('settings.capsule.section.hover'))}</h3>
         ${renderToggleRow({
           path: 'capsule.hover.enabled',
@@ -576,14 +532,7 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
           label: t('settings.capsule.hover_mini_office.label'),
           desc: t('settings.capsule.hover_mini_office.desc'),
           checked: cap.hover.show_mini_office,
-          disabled: !cap.enabled || !cap.hover.enabled,
-        })}
-        ${renderToggleRow({
-          path: 'capsule.hover.show_quick_actions',
-          label: t('settings.capsule.hover_quick_actions.label'),
-          desc: t('settings.capsule.hover_quick_actions.desc'),
-          checked: cap.hover.show_quick_actions,
-          disabled: !cap.enabled || !cap.hover.enabled,
+          disabled: !cap.enabled,
         })}
         ${renderNumberRow({
           path: 'capsule.hover.recent_runs_limit',
@@ -594,7 +543,7 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
           max: 5,
           step: 1,
           unit: t('settings.unit.items'),
-          disabled: !cap.enabled || !cap.hover.enabled,
+          disabled: !cap.enabled,
         })}
       </section>
     `;
@@ -1424,29 +1373,6 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
     }, debounceMs);
   }
 
-  function handleSlotToggle(slot: CapsuleSlot, enabled: boolean): void {
-    const existing = [...currentConfig.capsule.slots];
-    let nextSlots: CapsuleSlot[];
-    if (enabled) {
-      nextSlots = existing.includes(slot) ? existing : [...existing, slot];
-    } else {
-      nextSlots = existing.filter((s) => s !== slot);
-    }
-    schedulePatch({capsule: {slots: nextSlots}}, true);
-  }
-
-  function handleSlotMove(slot: CapsuleSlot, delta: -1 | 1): void {
-    const nextSlots = [...currentConfig.capsule.slots];
-    const idx = nextSlots.indexOf(slot);
-    if (idx < 0) return;
-    const targetIdx = idx + delta;
-    if (targetIdx < 0 || targetIdx >= nextSlots.length) return;
-    const tmp = nextSlots[targetIdx];
-    nextSlots[targetIdx] = nextSlots[idx];
-    nextSlots[idx] = tmp;
-    schedulePatch({capsule: {slots: nextSlots}}, true);
-  }
-
   async function runRefreshDiagnostics(): Promise<void> {
     if (!options.onRefreshDiagnostics || refreshingDiagnostics) return;
     refreshingDiagnostics = true;
@@ -1573,11 +1499,6 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
       close();
       return;
     }
-    if (action === 'slot-up' || action === 'slot-down') {
-      const slot = actionEl.getAttribute('data-slot') as CapsuleSlot | null;
-      if (slot) handleSlotMove(slot, action === 'slot-up' ? -1 : 1);
-      return;
-    }
     if (action === 'apply-retention-preset') {
       const preset = actionEl.getAttribute('data-preset') as RetentionPresetId | null;
       if (preset && RETENTION_PRESET_IDS.includes(preset)) {
@@ -1628,12 +1549,6 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
     const target = ev.target as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
     if (!target || typeof target.getAttribute !== 'function') return;
 
-    const slot = target.getAttribute('data-capsule-slot') as CapsuleSlot | null;
-    if (slot) {
-      handleSlotToggle(slot, readCheckboxChecked(target));
-      return;
-    }
-
     const settingPath = target.getAttribute('data-setting-path');
     if (!settingPath) return;
 
@@ -1642,7 +1557,6 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
 
     const needsStructuralRerender =
       settingPath === 'capsule.enabled' ||
-      settingPath === 'capsule.hover.enabled' ||
       settingPath === 'appearance.language' ||
       settingPath.startsWith('retention.');
     schedulePatch(patch, needsStructuralRerender);

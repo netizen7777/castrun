@@ -1,7 +1,10 @@
+export type MonitorTab = 'timeline' | 'diff' | 'logs';
+
 export interface ParsedMonitorUri {
   action: 'open';
   runId?: string;
   taskId?: string;
+  tab?: MonitorTab;
   openSettings: boolean;
 }
 
@@ -17,6 +20,7 @@ export interface StatusBarOverlayCheck {
 }
 
 const TRUTHY_FLAGS = new Set(['1', 'true', 'yes']);
+const VALID_TABS = new Set<MonitorTab>(['timeline', 'diff', 'logs']);
 
 function normalizePath(rawPath: string | undefined): string {
   const trimmed = (rawPath ?? '').trim().toLowerCase();
@@ -41,6 +45,7 @@ export function parseMonitorUri(uri: MonitorUriLike): ParsedMonitorUri | null {
   const params = new URLSearchParams(rawQuery);
   const runId = (params.get('run') ?? '').trim();
   const taskId = (params.get('task') ?? '').trim();
+  const tabVal = (params.get('tab') ?? '').trim().toLowerCase();
   const settingsRaw = (params.get('settings') ?? '').trim().toLowerCase();
 
   const parsed: ParsedMonitorUri = {
@@ -49,6 +54,7 @@ export function parseMonitorUri(uri: MonitorUriLike): ParsedMonitorUri | null {
   };
   if (runId) parsed.runId = runId;
   if (taskId) parsed.taskId = taskId;
+  if (VALID_TABS.has(tabVal as MonitorTab)) parsed.tab = tabVal as MonitorTab;
   return parsed;
 }
 

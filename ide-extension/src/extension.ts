@@ -191,12 +191,13 @@ export function activate(context: vscode.ExtensionContext): void {
           const parsed = parseMonitorUri(uri);
           if (!parsed) return;
           await panel?.openMonitor(false);
-          if (parsed.runId) {
-            panel?.postHostCommand(
-              parsed.taskId
-                ? {type: 'focusRun', runId: parsed.runId, taskId: parsed.taskId}
-                : {type: 'focusRun', runId: parsed.runId},
-            );
+          if (parsed.runId || parsed.tab) {
+            panel?.postHostCommand({
+              type: 'focusRun',
+              ...(parsed.runId ? {runId: parsed.runId} : {}),
+              ...(parsed.taskId ? {taskId: parsed.taskId} : {}),
+              ...(parsed.tab ? {tab: parsed.tab} : {}),
+            });
           }
           if (parsed.openSettings) {
             panel?.postHostCommand({type: 'openSettings'});

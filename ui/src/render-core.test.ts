@@ -374,6 +374,7 @@ describe('monitor settings integration helpers & styles', () => {
       runId: string | null;
       taskId: string | null;
       openSettings: boolean;
+      tab?: 'timeline' | 'diff' | 'logs';
     };
     mountMonitorApp: (hostBridge: MonitorHostBridge) => Promise<void>;
     resolveTimelineTitle: (item: {
@@ -507,6 +508,326 @@ describe('monitor settings integration helpers & styles', () => {
       taskId: null,
       openSettings: false,
     });
+    assert.deepEqual(parseMonitorLocationParams('?run=r1&tab=diff'), {
+      origin: null,
+      runId: 'r1',
+      taskId: null,
+      openSettings: false,
+      tab: 'diff',
+    });
+    assert.deepEqual(parseMonitorLocationParams('?run=r1&tab=timeline'), {
+      origin: null,
+      runId: 'r1',
+      taskId: null,
+      openSettings: false,
+      tab: 'timeline',
+    });
+    assert.deepEqual(parseMonitorLocationParams('?run=r1&tab=logs'), {
+      origin: null,
+      runId: 'r1',
+      taskId: null,
+      openSettings: false,
+      tab: 'logs',
+    });
+    const invalidTab = parseMonitorLocationParams('?run=r1&tab=invalid');
+    assert.equal('tab' in invalidTab, false);
+    assert.deepEqual(invalidTab, {
+      origin: null,
+      runId: 'r1',
+      taskId: null,
+      openSettings: false,
+    });
+  });
+
+  it('activates diff tab and loads task diff from URL param, consumeMonitorFocus, and focusRun host command', async () => {
+    const {mountMonitorApp} = await loadIntegrationExports();
+
+    const dom = parseHTML('<!doctype html><html lang="zh-CN"><body><div id="root"></div></body></html>');
+    const win = dom.window as unknown as Record<string, unknown>;
+    win.matchMedia = () => ({
+      matches: true,
+      media: '',
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    win.requestAnimationFrame = () => 0;
+    win.cancelAnimationFrame = () => {};
+    win.setTimeout = setTimeout;
+    win.clearTimeout = clearTimeout;
+    win.innerHeight = 900;
+    win.innerWidth = 1280;
+    win.location = {protocol: 'http:', hostname: '127.0.0.1', search: '?run=run-1&tab=diff'};
+
+    const origCreateElement = dom.document.createElement.bind(dom.document);
+    dom.document.createElement = ((tag: string, ...rest: unknown[]) => {
+      const el = (origCreateElement as (t: string, ...r: unknown[]) => HTMLElement)(tag, ...rest);
+      if (tag.toLowerCase() === 'canvas') {
+        (el as unknown as {getContext?: () => null}).getContext = () => null;
+      }
+      return el;
+    }) as typeof dom.document.createElement;
+
+    const savedGlobals = {
+      window: (globalThis as Record<string, unknown>).window,
+      document: (globalThis as Record<string, unknown>).document,
+      requestAnimationFrame: (globalThis as Record<string, unknown>).requestAnimationFrame,
+      cancelAnimationFrame: (globalThis as Record<string, unknown>).cancelAnimationFrame,
+      MutationObserver: (globalThis as Record<string, unknown>).MutationObserver,
+      ResizeObserver: (globalThis as Record<string, unknown>).ResizeObserver,
+    };
+
+    (globalThis as Record<string, unknown>).window = win;
+    (globalThis as Record<string, unknown>).document = dom.document;
+    (globalThis as Record<string, unknown>).requestAnimationFrame = () => 0;
+    (globalThis as Record<string, unknown>).cancelAnimationFrame = () => {};
+    (globalThis as Record<string, unknown>).MutationObserver = undefined;
+    (globalThis as Record<string, unknown>).ResizeObserver = undefined;
+
+    try {
+      const diffCalls: Array<{run_id: string; task_id: string}> = [];
+      let hostCallbacks: HostAppCallbacks = {};
+      const mockRuns = [
+        {
+          run_id: 'run-1',
+          run_name: 'Run 1',
+          status: 'completed',
+          created_at: '2026-12-28T10:00:00Z',
+          updated_at: '2026-12-28T10:05:00Z',
+          runner_alive: false,
+          task_count: 1,
+          completed_count: 1,
+          failed_count: 0,
+          workers: ['claude'],
+          project_key: 'proj-1',
+          project_label: 'Proj 1',
+          project_path: '/tmp/proj-1',
+        },
+        {
+          run_id: 'run-2',
+          run_name: 'Run 2',
+          status: 'completed',
+          created_at: '2026-12-28T11:00:00Z',
+          updated_at: '2026-12-28T11:05:00Z',
+          runner_alive: false,
+          task_count: 1,
+          completed_count: 1,
+          failed_count: 0,
+          workers: ['codex'],
+          project_key: 'proj-1',
+          project_label: 'Proj 1',
+          project_path: '/tmp/proj-1',
+        },
+      ];
+      const mockDetails: Record<string, unknown> = {
+        'run-1': {
+          run_id: 'run-1',
+          run_name: 'Run 1',
+          status: 'completed',
+          runner_pid: null,
+          runner_alive: false,
+          project_key: 'proj-1',
+          project_label: 'Proj 1',
+          project_path: '/tmp/proj-1',
+          tasks: [
+            {
+              task_id: 't-1',
+              status: 'completed',
+              worker: 'claude',
+              model: 'sonnet',
+              track: 'code',
+              isolation: 'worktree',
+              elapsed_seconds: 5,
+              session_id: null,
+              fallback_from: null,
+              changed_files: {repo: ['a.ts']},
+              out_of_bounds_files: {},
+              read_repo_violations: {},
+              verify_cmd: null,
+              verify_exit_code: 0,
+              verify_output: '',
+              attempts: [],
+              usage: {},
+              error: null,
+              response_summary: '',
+              repo_roots: {repo: '/tmp/proj-1'},
+              has_diff: true,
+              timeline: [],
+            },
+          ],
+        },
+        'run-2': {
+          run_id: 'run-2',
+          run_name: 'Run 2',
+          status: 'completed',
+          runner_pid: null,
+          runner_alive: false,
+          project_key: 'proj-1',
+          project_label: 'Proj 1',
+          project_path: '/tmp/proj-1',
+          tasks: [
+            {
+              task_id: 't-2',
+              status: 'completed',
+              worker: 'codex',
+              model: 'gpt-5',
+              track: 'code',
+              isolation: 'worktree',
+              elapsed_seconds: 6,
+              session_id: null,
+              fallback_from: null,
+              changed_files: {repo: ['b.ts']},
+              out_of_bounds_files: {},
+              read_repo_violations: {},
+              verify_cmd: null,
+              verify_exit_code: 0,
+              verify_output: '',
+              attempts: [],
+              usage: {},
+              error: null,
+              response_summary: '',
+              repo_roots: {repo: '/tmp/proj-1'},
+              has_diff: true,
+              timeline: [],
+            },
+          ],
+        },
+      };
+
+      const mockBridge: MonitorHostBridge = {
+        hostKind: 'ide',
+        getHandoffMode: () => 'copy',
+        async connect(callbacks) {
+          hostCallbacks = callbacks;
+        },
+        async callTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === 'app_list_runs') return {runs: mockRuns} as T;
+          if (name === 'app_get_run_detail') return mockDetails[String(args.run_id)] as T;
+          if (name === 'app_get_task_diff') {
+            diffCalls.push({run_id: String(args.run_id), task_id: String(args.task_id)});
+            return {
+              diff_patch: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n',
+              diff_truncated: false,
+              stderr_logs: {stderr: 'sample log line'},
+              prompt: 'prompt',
+              runner_log_tail: 'runner log',
+            } as T;
+          }
+          return {} as T;
+        },
+        async getMonitorConfig() {
+          return normalizeMonitorConfig(
+            deepMergeMonitorConfig(DEFAULT_MONITOR_CONFIG, {
+              view: {auto_refresh: false, default_tab: 'timeline'},
+              office: {open: false, show_external: false, fps_mode: 'static'},
+            }),
+          );
+        },
+        async consumeMonitorFocus() {
+          return null;
+        },
+        async openFile() {
+          return {ok: true};
+        },
+        async performHandoff() {
+          return {ok: true};
+        },
+      };
+
+      await mountMonitorApp(mockBridge);
+
+      // URL param ?run=run-1&tab=diff must override default_tab='timeline' and load diff
+      assert.equal(
+        dom.document.querySelector('.tab-btn.active')?.getAttribute('data-tab'),
+        'diff',
+      );
+      assert.deepEqual(diffCalls, [{run_id: 'run-1', task_id: 't-1'}]);
+
+      // focusRun with tab='logs' on same run/task switches tab to logs
+      hostCallbacks.onHostCommand?.({
+        type: 'focusRun',
+        runId: 'run-1',
+        taskId: 't-1',
+        tab: 'logs',
+      } as HostCommand);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(
+        dom.document.querySelector('.tab-btn.active')?.getAttribute('data-tab'),
+        'logs',
+      );
+
+      // focusRun with tab='diff' on another run switches run, tab='diff', and fetches run-2 diff
+      hostCallbacks.onHostCommand?.({
+        type: 'focusRun',
+        runId: 'run-2',
+        taskId: 't-2',
+        tab: 'diff',
+      } as HostCommand);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(
+        dom.document.querySelector('.tab-btn.active')?.getAttribute('data-tab'),
+        'diff',
+      );
+      assert.deepEqual(diffCalls[diffCalls.length - 1], {run_id: 'run-2', task_id: 't-2'});
+
+      // focusRun without runId switches tab cleanly (mounted)
+      hostCallbacks.onHostCommand?.({
+        type: 'focusRun',
+        tab: 'logs',
+      } as unknown as HostCommand);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(
+        dom.document.querySelector('.tab-btn.active')?.getAttribute('data-tab'),
+        'logs',
+      );
+
+      // Re-mount with URL ?run=run-2; send focusRun without runId before mount (tab='timeline'),
+      // ensuring run-2 is preserved, then after mount send focusRun without runId (tab='diff')
+      // and confirm artifacts load for run-2/t-2.
+      win.location = {protocol: 'http:', hostname: '127.0.0.1', search: '?run=run-2'};
+      diffCalls.length = 0;
+      const tabOnlyBridge: MonitorHostBridge = {
+        ...mockBridge,
+        async connect(callbacks) {
+          hostCallbacks = callbacks;
+          callbacks.onHostCommand?.({
+            type: 'focusRun',
+            tab: 'timeline',
+          } as unknown as HostCommand);
+        },
+        async getMonitorConfig() {
+          return normalizeMonitorConfig(
+            deepMergeMonitorConfig(DEFAULT_MONITOR_CONFIG, {
+              view: {auto_refresh: false, default_tab: 'logs'},
+              office: {open: false, show_external: false, fps_mode: 'static'},
+            }),
+          );
+        },
+      };
+      await mountMonitorApp(tabOnlyBridge);
+      assert.equal(
+        dom.document.querySelector('.tab-btn.active')?.getAttribute('data-tab'),
+        'timeline',
+      );
+      assert.equal(diffCalls.length, 0);
+
+      hostCallbacks.onHostCommand?.({
+        type: 'focusRun',
+        tab: 'diff',
+      } as unknown as HostCommand);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(
+        dom.document.querySelector('.tab-btn.active')?.getAttribute('data-tab'),
+        'diff',
+      );
+      assert.deepEqual(diffCalls, [{run_id: 'run-2', task_id: 't-2'}]);
+    } finally {
+      (globalThis as Record<string, unknown>).window = savedGlobals.window;
+      (globalThis as Record<string, unknown>).document = savedGlobals.document;
+      (globalThis as Record<string, unknown>).requestAnimationFrame = savedGlobals.requestAnimationFrame;
+      (globalThis as Record<string, unknown>).cancelAnimationFrame = savedGlobals.cancelAnimationFrame;
+      (globalThis as Record<string, unknown>).MutationObserver = savedGlobals.MutationObserver;
+      (globalThis as Record<string, unknown>).ResizeObserver = savedGlobals.ResizeObserver;
+    }
   });
 
   it('resolves office frame intervals for normal, eco, static, and reducedMotion modes', async () => {

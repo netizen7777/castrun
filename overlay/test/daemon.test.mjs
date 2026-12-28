@@ -40,6 +40,7 @@ import {
   killLocalRun,
   readLocalPauseWritesState,
   redactLocalSecrets,
+  replyLocalTaskCli,
   writeLocalPauseWritesState,
 } from '../local-store.mjs';
 
@@ -1833,6 +1834,583 @@ test('OverlayDaemon steps down without unmounting when superseded by another liv
     assert.equal(keep2.action, 'keep_alive');
     assert.equal(keep2.standalone, true);
   } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. Capsule v2: local-store snapshot alignment, replyLocalTaskCli, tab routing, replyTask RPC
+// ---------------------------------------------------------------------------
+
+test('collectLocalCapsuleSnapshot exposes redacted needs_input fields, project metadata, timestamps, and mini_office_agents priority', () => {
+  const homeDir = makeTempDir();
+  clearLocalManifestCache();
+  try {
+    const runDir = path.join(homeDir, 'runs', 'cursor', 'run-v2-1');
+    fs.mkdirSync(path.join(runDir, 'tasks', 't-ask'), { recursive: true });
+    fs.mkdirSync(path.join(runDir, 'tasks', 't-run'), { recursive: true });
+    fs.mkdirSync(path.join(runDir, 'tasks', 't-fail'), { recursive: true });
+    fs.mkdirSync(path.join(runDir, 'tasks', 't-pend'), { recursive: true });
+    fs.mkdirSync(path.join(runDir, 'tasks', 't-done'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(runDir, 'manifest.json'),
+      JSON.stringify({
+        run_id: 'run-v2-1',
+        run_name: 'capsule-v2-run',
+        status: 'running',
+        created_at: '2026-12-28T10:00:00Z',
+        updated_at: '2026-12-28T10:01:00Z',
+        plan: {
+          tasks: [
+            { id: 't-done', role: 'planner' },
+            { id: 't-pend', role: 'reviewer' },
+            { id: 't-fail', role: 'tester' },
+            { id: 't-run', role: 'builder' },
+            { id: 't-ask', role: 'architect' },
+          ],
+        },
+        routes: [
+          {
+            task_id: 't-ask',
+            worker: 'codex',
+            model: 'm-ask',
+            role: 'architect',
+            role_label: '架构师',
+            workspace_path: '/Users/demo/Projects/sample-app',
+          },
+          { task_id: 't-run', worker: 'claude', model: 'm-run', role: 'builder', role_label: '开发' },
+          { task_id: 't-fail', worker: 'cursor', model: 'm-fail', role: 'tester', role_label: '测试' },
+          { task_id: 't-pend', worker: 'codex', model: 'm-pend', role: 'reviewer', role_label: '评审' },
+          { task_id: 't-done', worker: 'antigravity', model: 'm-done', role: 'planner', role_label: '规划' },
+        ],
+        results: {
+          't-done': { status: 'completed', worker: 'antigravity', duration_seconds: 5 },
+          't-fail': { status: 'failed', worker: 'cursor', error: 'unit test failed' },
+        },
+      }),
+      'utf8',
+    );
+
+    fs.writeFileSync(
+      path.join(runDir, 'tasks', 't-ask', 'status.json'),
+      JSON.stringify({
+        status: 'needs_input',
+        worker: 'codex',
+        pending_question: {
+          question: 'Use token sk-secret1234567890abcdef?',
+          asked_at: '2026-12-28T10:00:50Z',
+          context: 'Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456 in header',
+          options: [
+            { id: 'opt-1', label: 'Yes with ghp_1234567890abcdefghij1234', recommended: true },
+            { id: 'opt-2', label: 'No' },
+          ],
+          allow_free_text: false,
+        },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(runDir, 'tasks', 't-run', 'status.json'),
+      JSON.stringify({ status: 'running', worker: 'claude', started_at: 1_700_000_000 }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(runDir, 'tasks', 't-pend', 'status.json'),
+      JSON.stringify({ status: 'pending', worker: 'codex' }),
+      'utf8',
+    );
+
+    const snap = collectLocalCapsuleSnapshot({
+      homeDir,
+      origin: 'cursor',
+      nowMs: Date.parse('2026-12-28T10:02:00Z'),
+    });
+
+    assert.equal(snap.needs_input_count, 1);
+    assert.equal(snap.needs_input_tasks.length, 1);
+    const ni = snap.needs_input_tasks[0];
+    assert.equal(ni.run_id, 'run-v2-1');
+    assert.equal(ni.task_id, 't-ask');
+    assert.ok(!ni.question.includes('sk-secret1234567890abcdef'));
+    assert.ok(ni.question.includes('[REDACTED]'));
+    assert.ok(!ni.context.includes('eyJhbGciOiJIUzI1NiJ9'));
+    assert.ok(ni.context.includes('Bearer [REDACTED]'));
+    assert.equal(ni.options.length, 2);
+    assert.equal(ni.options[0].id, 'opt-1');
+    assert.equal(ni.options[0].recommended, true);
+    assert.ok(!ni.options[0].label.includes('ghp_1234567890abcdefghij1234'));
+    assert.ok(ni.options[0].label.includes('[REDACTED]'));
+    assert.equal(ni.options[1].recommended, false);
+    assert.equal(ni.allow_free_text, false);
+    assert.equal(ni.role, 'architect');
+    assert.equal(ni.role_label, '架构师');
+    assert.equal(ni.worker, 'codex');
+
+    assert.equal(snap.runs.length, 1);
+    assert.equal(snap.runs[0].project_key, '/Users/demo/Projects/sample-app');
+    assert.equal(snap.runs[0].project_label, 'sample-app');
+    assert.equal(snap.runs[0].project_path, '/Users/demo/Projects/sample-app');
+    assert.equal(snap.runs[0].created_at, '2026-12-28T10:00:00Z');
+    assert.equal(snap.runs[0].updated_at, '2026-12-28T10:01:00Z');
+
+    assert.deepEqual(
+      snap.mini_office_agents.map((a) => `${a.task_id}:${a.status}`),
+      [
+        't-ask:needs_input',
+        't-run:running',
+        't-fail:failed',
+        't-pend:pending',
+        't-done:completed',
+      ],
+    );
+  } finally {
+    clearLocalManifestCache();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('replyLocalTaskCli spawns castrun reply with shell:false argv array and handles success/errors', async () => {
+  const calls = [];
+  const spawnOk = (bin, argv, opts) => {
+    calls.push({ bin, argv, opts });
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    queueMicrotask(() => {
+      child.stdout.emit('data', Buffer.from(JSON.stringify({ ok: true, resumed: true })));
+      child.emit('close', 0);
+    });
+    return child;
+  };
+
+  const res = await replyLocalTaskCli({
+    homeDir: '/Users/demo/.castrun',
+    origin: 'cursor',
+    runId: 'run-1',
+    taskId: 't-1',
+    optionId: 'opt-a',
+    answer: 'extra note',
+    castrunBin: '/usr/local/bin/castrun',
+    spawnImpl: spawnOk,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.fallback, 'cli');
+  assert.deepEqual(res.data, { ok: true, resumed: true });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].bin, '/usr/local/bin/castrun');
+  assert.deepEqual(calls[0].argv, [
+    'reply',
+    'run-1',
+    't-1',
+    '--option',
+    'opt-a',
+    '--answer',
+    'extra note',
+    '--origin',
+    'cursor',
+    '--detach',
+    '--json',
+  ]);
+  assert.equal(calls[0].opts.shell, false);
+  assert.equal(calls[0].opts.env.CASTRUN_HOME, path.resolve('/Users/demo/.castrun'));
+  assert.equal(calls[0].opts.env.PYTHONUTF8, '1');
+
+  // Validation rejects empty optionId + answer without spawning
+  const invalidRes = await replyLocalTaskCli({
+    homeDir: '/Users/demo/.castrun',
+    runId: 'run-1',
+    taskId: 't-1',
+    spawnImpl: () => {
+      throw new Error('should not spawn');
+    },
+  });
+  assert.equal(invalidRes.ok, false);
+  assert.equal(invalidRes.fallback, 'cli');
+  assert.ok(invalidRes.error);
+
+  // Non-zero exit code returns ok: false
+  const failRes = await replyLocalTaskCli({
+    homeDir: '/Users/demo/.castrun',
+    runId: 'run-1',
+    taskId: 't-1',
+    answer: 'yes',
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      queueMicrotask(() => {
+        child.stderr.emit('data', Buffer.from('task not waiting for input'));
+        child.emit('close', 1);
+      });
+      return child;
+    },
+  });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.fallback, 'cli');
+  assert.match(failRes.error, /task not waiting for input/);
+});
+
+test('buildPanelOpenPlan appends allowlisted tab and ignores invalid tab values', () => {
+  const diffBrowser = buildPanelOpenPlan({
+    hostId: 'cursor',
+    origin: 'cursor',
+    clickTarget: 'browser',
+    adminPort: 28891,
+    runId: 'run-9',
+    taskId: 't-2',
+    tab: 'diff',
+  });
+  assert.equal(
+    diffBrowser.url,
+    'http://127.0.0.1:28891/?origin=cursor&run=run-9&task=t-2&tab=diff',
+  );
+
+  const logsIde = buildPanelOpenPlan({
+    hostId: 'cursor',
+    origin: 'cursor',
+    clickTarget: 'auto',
+    adminPort: 28891,
+    runId: 'run-9',
+    tab: 'logs',
+  });
+  assert.equal(
+    logsIde.uri,
+    'cursor://netizen7777.castrun-ide/open?origin=cursor&run=run-9&tab=logs',
+  );
+  assert.equal(
+    logsIde.fallbackUrl,
+    'http://127.0.0.1:28891/?origin=cursor&run=run-9&tab=logs',
+  );
+
+  const invalidTabPlan = buildPanelOpenPlan({
+    hostId: 'cursor',
+    origin: 'cursor',
+    clickTarget: 'auto',
+    adminPort: 28891,
+    runId: 'run-9',
+    tab: 'evil&x=1',
+  });
+  assert.equal(
+    invalidTabPlan.uri,
+    'cursor://netizen7777.castrun-ide/open?origin=cursor&run=run-9',
+  );
+  assert.ok(!invalidTabPlan.uri.includes('tab='));
+  assert.ok(!invalidTabPlan.fallbackUrl.includes('tab='));
+});
+
+test('OverlayDaemon handles replyTask via Admin API (with CSRF retry) and CLI offline fallback, and forwards openPanel tab', async () => {
+  const homeDir = makeTempDir();
+  try {
+    // Part 1: Admin API online with 403 CSRF retry + openPanel tab forwarding
+    const apiCalls = [];
+    let csrfToken = 'csrf-1';
+    let replyAttempt = 0;
+
+    const fetchMock = async (url, init = {}) => {
+      const method = init.method || 'GET';
+      const body = init.body ? JSON.parse(init.body) : null;
+      apiCalls.push({ method, url, headers: init.headers || {}, body });
+
+      if (url.includes('/api/state?limit=1')) {
+        return { status: 200, text: async () => JSON.stringify({ csrf_token: csrfToken }) };
+      }
+      if (url.includes('/api/monitor/config')) {
+        return { status: 200, text: async () => JSON.stringify({ capsule: { enabled: true, click_target: 'auto' } }) };
+      }
+      if (url.includes('/api/monitor/capsule')) {
+        return { status: 200, text: async () => JSON.stringify({ origin: 'antigravity', active_count: 1, runs: [] }) };
+      }
+      if (url.includes('/api/runs/run-1/tasks/t-1/reply')) {
+        replyAttempt += 1;
+        if (replyAttempt === 1) {
+          csrfToken = 'csrf-2';
+          return { status: 403, text: async () => JSON.stringify({ error: 'stale csrf' }) };
+        }
+        assert.equal(init.headers['X-CSRF-Token'], 'csrf-2');
+        return { status: 200, text: async () => JSON.stringify({ ok: true, resumed: true }) };
+      }
+      if (url.includes('/api/monitor/focus')) {
+        return { status: 200, text: async () => JSON.stringify({ ok: true, focus: body }) };
+      }
+      return { status: 404, text: async () => '{}' };
+    };
+
+    const evals = [];
+    const fakeSession = {
+      key: 'antigravity_desktop:ag-1',
+      hostId: 'antigravity_desktop',
+      origin: 'antigravity',
+      targetId: 'ag-1',
+      wsUrl: 'ws://127.0.0.1:9223/devtools/page/ag-1',
+      port: 9223,
+      lastPushedJson: '',
+      client: {
+        connected: true,
+        async evaluate(expr) {
+          evals.push(expr);
+          if (expr.includes(REVEAL_HOOK_NAME)) {
+            return { result: { value: { ok: true, mode: 'host_pane' } } };
+          }
+          return { result: { value: true } };
+        },
+        close() {
+          this.connected = false;
+        },
+      },
+    };
+
+    const daemon = new OverlayDaemon({
+      homeDir,
+      adminPort: 28891,
+      fetchImpl: fetchMock,
+      now: () => 1_700_000_000_000,
+    });
+    daemon.sessions.set(fakeSession.key, fakeSession);
+
+    const replyRes = await daemon.handleBindingCalled(fakeSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({
+        action: 'replyTask',
+        requestId: 'req-1',
+        runId: 'run-1',
+        taskId: 't-1',
+        optionId: 'opt-1',
+        answer: 'go ahead',
+        origin: 'antigravity',
+      }),
+    });
+
+    assert.equal(replyRes.handled, true);
+    assert.equal(replyRes.ok, true);
+    assert.equal(replyAttempt, 2);
+    const replyCall = apiCalls.filter((c) => c.url.includes('/api/runs/run-1/tasks/t-1/reply'))[1];
+    assert.deepEqual(replyCall.body, {
+      origin: 'antigravity',
+      option_id: 'opt-1',
+      answer: 'go ahead',
+    });
+
+    const replyCallbackExpr = evals.find((e) => e.includes('__castrunOverlayReplyResult'));
+    assert.ok(replyCallbackExpr, 'expected __castrunOverlayReplyResult callback');
+    assert.match(replyCallbackExpr, /"requestId":"req-1"/);
+    assert.match(replyCallbackExpr, /"ok":true/);
+    assert.ok(
+      evals.some((e) => e.includes(UPDATE_HOOK_NAME)),
+      'expected immediate pollAndPushState refresh on reply success',
+    );
+
+    // openPanel with tab: 'diff' forwards tab to focus API, local focus file, and reveal hook
+    const openRes = await daemon.handleBindingCalled(fakeSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({
+        action: 'openPanel',
+        runId: 'run-1',
+        taskId: 't-1',
+        tab: 'diff',
+        origin: 'antigravity',
+      }),
+    });
+    assert.equal(openRes.handled, true);
+    assert.equal(
+      openRes.plan.fallbackUrl,
+      'http://127.0.0.1:28891/?origin=antigravity&run=run-1&task=t-1&tab=diff',
+    );
+    const focusCall = apiCalls.find((c) => c.url.includes('/api/monitor/focus'));
+    assert.equal(focusCall.body.tab, 'diff');
+    const localFocus = JSON.parse(
+      fs.readFileSync(path.join(homeDir, 'state', 'monitor_focus.json'), 'utf8'),
+    );
+    assert.equal(localFocus.antigravity_desktop.tab, 'diff');
+    const revealExpr = evals.find((e) => e.includes(REVEAL_HOOK_NAME));
+    assert.match(revealExpr, /"tab":"diff"/);
+
+    // Part 2: Admin API offline -> CLI fallback with shell:false argv verification
+    const cliCalls = [];
+    const offlineEvals = [];
+    const offlineSession = {
+      ...fakeSession,
+      lastPushedJson: '',
+      client: {
+        connected: true,
+        async evaluate(expr) {
+          offlineEvals.push(expr);
+          return { result: { value: true } };
+        },
+        close() {
+          this.connected = false;
+        },
+      },
+    };
+
+    const offlineDaemon = new OverlayDaemon({
+      homeDir,
+      adminPort: 28891,
+      fetchImpl: async () => {
+        const err = new Error('ECONNREFUSED');
+        err.code = 'ECONNREFUSED';
+        throw err;
+      },
+      replyLocalTaskCli: (opts) =>
+        replyLocalTaskCli({
+          ...opts,
+          spawnImpl: (bin, argv, spawnOpts) => {
+            cliCalls.push({ bin, argv, spawnOpts });
+            const child = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            queueMicrotask(() => {
+              child.stdout.emit('data', Buffer.from(JSON.stringify({ ok: true, mode: 'cli' })));
+              child.emit('close', 0);
+            });
+            return child;
+          },
+        }),
+    });
+    offlineDaemon.sessions.set(offlineSession.key, offlineSession);
+
+    const offlineReply = await offlineDaemon.handleBindingCalled(offlineSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({
+        action: 'replyTask',
+        requestId: 'req-offline',
+        runId: 'run-2',
+        taskId: 't-2',
+        answer: 'approved offline',
+        origin: 'antigravity',
+      }),
+    });
+
+    assert.equal(offlineReply.handled, true);
+    assert.equal(offlineReply.ok, true);
+    assert.equal(offlineReply.result.fallback, 'cli');
+    assert.equal(cliCalls.length, 1);
+    assert.equal(cliCalls[0].spawnOpts.shell, false);
+    assert.deepEqual(cliCalls[0].argv, [
+      'reply',
+      'run-2',
+      't-2',
+      '--answer',
+      'approved offline',
+      '--origin',
+      'antigravity',
+      '--detach',
+      '--json',
+    ]);
+
+    const offlineCb = offlineEvals.find((e) => e.includes('__castrunOverlayReplyResult'));
+    assert.ok(offlineCb, 'expected __castrunOverlayReplyResult callback on CLI fallback');
+    assert.match(offlineCb, /"requestId":"req-offline"/);
+    assert.match(offlineCb, /"ok":true/);
+    assert.ok(
+      offlineEvals.some((e) => e.includes(UPDATE_HOOK_NAME)),
+      'expected immediate pollAndPushState refresh after CLI fallback reply',
+    );
+  } finally {
+    clearLocalManifestCache();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('collectLocalCapsuleSnapshot merges streaming step_update and acp_update deltas cleanly', () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'castrun-local-stream-merge-'));
+  try {
+    clearLocalManifestCache();
+    const runDir = path.join(homeDir, 'runs', 'antigravity', 'run-stream');
+    fs.mkdirSync(path.join(runDir, 'tasks', 't-agy'), { recursive: true });
+    fs.mkdirSync(path.join(runDir, 'tasks', 't-tool'), { recursive: true });
+    fs.mkdirSync(path.join(runDir, 'tasks', 't-acp'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(runDir, 'manifest.json'),
+      JSON.stringify({
+        run_id: 'run-stream',
+        status: 'running',
+        created_at: '2026-12-28T15:00:00Z',
+        runner_pid: 55555,
+        plan: {
+          name: 'stream-merge-test',
+          tasks: [
+            { id: 't-agy', role: 'builder' },
+            { id: 't-tool', role: 'scout' },
+            { id: 't-acp', role: 'reviewer' },
+          ],
+        },
+        routes: [
+          { task_id: 't-agy', worker: 'antigravity', role: 'builder' },
+          { task_id: 't-tool', worker: 'antigravity', role: 'scout' },
+          { task_id: 't-acp', worker: 'codex', role: 'reviewer' },
+        ],
+        results: {},
+      }),
+      'utf8',
+    );
+
+    for (const tid of ['t-agy', 't-tool', 't-acp']) {
+      fs.writeFileSync(
+        path.join(runDir, 'tasks', tid, 'status.json'),
+        JSON.stringify({ status: 'running', started_at: '2026-12-28T15:00:05Z' }),
+        'utf8',
+      );
+    }
+
+    // 1) Antigravity fragmented agent_response deltas + cross-chunk secret + trailing DONE newline
+    fs.writeFileSync(
+      path.join(runDir, 'tasks', 't-agy', 'events.jsonl'),
+      [
+        JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'c1', step_index: 5, state: 'DONE', step_type: 'tool', tool_name: 'write_file' } }),
+        JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'c1', step_index: 6, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'Finished wiring ' } }),
+        JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'c1', step_index: 6, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'auth header Bearer ' } }),
+        JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'c1', step_index: 6, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'sk-abcdefghijklmnopqrstuv ' } }),
+        JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'c1', step_index: 6, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'in `role_wir' } }),
+        JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'c1', step_index: 6, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'ing.go`.' } }),
+        JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'c1', step_index: 6, state: 'DONE', step_type: 'agent_response', text_delta: '\n' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // 2) Antigravity tool step extracts tool_name instead of generic "step: tool"
+    fs.writeFileSync(
+      path.join(runDir, 'tasks', 't-tool', 'events.jsonl'),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { conversation_id: 'c2', step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'read_file' },
+      }) + '\n',
+      'utf8',
+    );
+
+    // 3) ACP streaming agent_message_chunk deltas merged into one sentence
+    fs.writeFileSync(
+      path.join(runDir, 'tasks', 't-acp', 'events.jsonl'),
+      [
+        JSON.stringify({ type: 'acp_update', update_type: 'agent_message_chunk', text: 'Checking ' }),
+        JSON.stringify({ type: 'acp_update', update_type: 'agent_message_chunk', text: 'diff coverage ' }),
+        JSON.stringify({ type: 'acp_update', update_type: 'agent_message_chunk', text: 'now.' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const snap = collectLocalCapsuleSnapshot({
+      homeDir,
+      origin: 'antigravity',
+      nowMs: Date.parse('2026-12-28T15:01:00Z'),
+      isPidAlive: (pid) => pid === 55555,
+    });
+
+    const byTask = new Map(snap.mini_office_agents.map((a) => [a.task_id, a]));
+    assert.match(byTask.get('t-agy').latest_title, /^reply: Finished wiring auth header/);
+    assert.match(byTask.get('t-agy').latest_title, /`role_wiring\.go`\./);
+    assert.match(byTask.get('t-agy').latest_title, /\[REDACTED\]/);
+    assert.doesNotMatch(byTask.get('t-agy').latest_title, /sk-abcdefghijklmnopqrstuv/);
+
+    assert.equal(byTask.get('t-tool').latest_title, 'tool: read_file');
+    assert.equal(byTask.get('t-acp').latest_title, 'reply: Checking diff coverage now.');
+  } finally {
+    clearLocalManifestCache();
     fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });

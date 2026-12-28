@@ -158,6 +158,42 @@ describe('parseMonitorUri', () => {
     assert.equal(parseMonitorUri({path: '/open/extra', query: 'run=r1'}), null);
     assert.equal(parseMonitorUri({path: ''}), null);
   });
+
+  it('parses allowlisted tab values and omits invalid or empty tab values', () => {
+    assert.deepEqual(parseMonitorUri({path: '/open', query: 'run=r1&tab=diff'}), {
+      action: 'open',
+      runId: 'r1',
+      tab: 'diff',
+      openSettings: false,
+    });
+    assert.deepEqual(parseMonitorUri({path: '/open', query: 'run=r1&tab=%20TIMELINE%20'}), {
+      action: 'open',
+      runId: 'r1',
+      tab: 'timeline',
+      openSettings: false,
+    });
+    assert.deepEqual(parseMonitorUri({path: '/open', query: 'tab=Logs'}), {
+      action: 'open',
+      tab: 'logs',
+      openSettings: false,
+    });
+
+    const invalid = parseMonitorUri({path: '/open', query: 'run=r1&tab=unknown'});
+    assert.deepEqual(invalid, {
+      action: 'open',
+      runId: 'r1',
+      openSettings: false,
+    });
+    assert.equal('tab' in invalid!, false);
+
+    const empty = parseMonitorUri({path: '/open', query: 'run=r1&tab=%20%20'});
+    assert.deepEqual(empty, {
+      action: 'open',
+      runId: 'r1',
+      openSettings: false,
+    });
+    assert.equal('tab' in empty!, false);
+  });
 });
 
 describe('shouldHideStatusBarForOverlay', () => {
@@ -335,6 +371,38 @@ describe('MonitorPanelController cold-start command queue', () => {
     controller.postHostCommand({type: 'focusRun', runId: 'run-2'});
     assert.equal(fake.posted.length, 6);
     assert.deepEqual(fake.posted[5]?.command, {type: 'focusRun', runId: 'run-2'});
+  });
+
+  it('preserves allowlisted tab on focusRun when queued before ready and flushed after ready', async () => {
+    const fake = createFakePanelVsCode({language: 'zh-CN'});
+    const controller = new MonitorPanelController({
+      vscode: fake.vscode,
+      context: fake.context,
+      getBridge: () => {
+        throw new Error('not needed');
+      },
+      getOpenFileColumn: () => 'beside',
+    });
+
+    await controller.openMonitor(false);
+    controller.postHostCommand({type: 'focusRun', runId: 'run-1', tab: 'diff'});
+    controller.postHostCommand({type: 'focusRun', tab: 'logs'});
+    assert.equal(fake.posted.length, 0);
+
+    fake.sendReady();
+    assert.deepEqual(
+      fake.posted.map((msg) => (msg.command as {type: string}).type),
+      ['hostLocale', 'workspaceContext', 'refresh', 'focusRun', 'focusRun'],
+    );
+    assert.deepEqual(fake.posted[3]?.command, {
+      type: 'focusRun',
+      runId: 'run-1',
+      tab: 'diff',
+    });
+    assert.deepEqual(fake.posted[4]?.command, {
+      type: 'focusRun',
+      tab: 'logs',
+    });
   });
 
   it('sends empty hostLocale when vscode.env.language is absent and sets <html lang> dynamically', async () => {

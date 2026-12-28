@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import type {PythonBridgeClient} from './bridgeClient.ts';
 import {getExtLocale, t} from './i18n/index.ts';
+import type {MonitorTab} from './uriHandler.ts';
 
 type VsCodeApi = typeof import('vscode');
 type WebviewPanel = import('vscode').WebviewPanel;
@@ -89,7 +90,7 @@ export interface WorkspaceContextInfo {
 }
 
 export type MonitorHostCommand =
-  | {type: 'focusRun'; runId: string; taskId?: string}
+  | {type: 'focusRun'; runId?: string; taskId?: string; tab?: MonitorTab}
   | {type: 'openSettings'}
   | {type: 'refresh'}
   | {type: 'hostLocale'; locale: string}

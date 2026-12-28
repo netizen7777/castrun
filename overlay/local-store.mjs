@@ -10,7 +10,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 import { DEFAULT_CAPSULE_CONFIG } from './capsule-state.mjs';
 
@@ -247,8 +247,21 @@ function summarizeEventLine(rawLine) {
     const su = obj.step_update && typeof obj.step_update === 'object' ? obj.step_update : {};
     const st = String(su.step_type || '');
     const delta = typeof su.text_delta === 'string' ? su.text_delta.trim() : '';
+    if (st === 'tool') {
+      const toolInfo = su.tool_info && typeof su.tool_info === 'object' ? su.tool_info : null;
+      const toolName = String(su.tool_name || (toolInfo && toolInfo.name) || '').trim();
+      if (toolName) return `tool: ${toolName}`;
+      if (delta) return `tool: ${redactLocalSecrets(delta).replace(/\s+/g, ' ').slice(0, 80)}`;
+      return 'step: tool';
+    }
+    if (st === 'thinking') {
+      return delta ? `thinking: ${delta.replace(/\s+/g, ' ').slice(0, 80)}` : 'thinking...';
+    }
+    if (st === 'agent_response') {
+      return delta ? `reply: ${delta.replace(/\s+/g, ' ').slice(0, 80)}` : null;
+    }
     if (delta) {
-      return `${st}: ${delta.slice(0, 80)}`;
+      return `${st}: ${delta.replace(/\s+/g, ' ').slice(0, 80)}`;
     }
     if (st) {
       return `step: ${st}`;
@@ -335,6 +348,69 @@ function summarizeEventLine(rawLine) {
   return null;
 }
 
+function parseStreamDeltaEvent(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  if (obj.event === 'step_update') {
+    const su = obj.step_update && typeof obj.step_update === 'object' ? obj.step_update : null;
+    if (!su) return null;
+    const st = String(su.step_type || '');
+    if (st === 'agent_response' || st === 'thinking') {
+      const hasDelta = typeof su.text_delta === 'string';
+      const isDone = String(su.state || '').toUpperCase() === 'DONE';
+      if (!hasDelta && !isDone) return null;
+      const stepIdx = su.step_index !== undefined && su.step_index !== null ? String(su.step_index) : '';
+      const convId = typeof su.conversation_id === 'string' ? su.conversation_id : '';
+      return {
+        key: `step:${convId}:${stepIdx}:${st}`,
+        prefix: st === 'agent_response' ? 'reply' : 'thinking',
+        delta: hasDelta ? su.text_delta : '',
+      };
+    }
+  }
+  if (obj.type === 'acp_update') {
+    const upd = obj.update && typeof obj.update === 'object' ? obj.update : {};
+    const utype = String(obj.update_type || upd.sessionUpdate || upd.type || '');
+    if (utype === 'agent_message_chunk') {
+      let text = typeof obj.text === 'string' ? obj.text : '';
+      if (!text) {
+        if (upd.content && typeof upd.content === 'object' && typeof upd.content.text === 'string') {
+          text = upd.content.text;
+        } else if (typeof upd.content === 'string') {
+          text = upd.content;
+        } else if (typeof upd.text === 'string') {
+          text = upd.text;
+        }
+      }
+      return {
+        key: 'acp:agent_message_chunk',
+        prefix: 'reply',
+        delta: text,
+      };
+    }
+  }
+  return null;
+}
+
+function formatMergedDeltaTitle(prefix, combinedText) {
+  const normalized = String(combinedText || '').replace(/\r\n/g, '\n');
+  const nonEmptyLines = normalized
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (nonEmptyLines.length === 0) {
+    return prefix === 'thinking' ? 'thinking...' : null;
+  }
+  let chosen = nonEmptyLines[nonEmptyLines.length - 1];
+  if (chosen.length < 8 && nonEmptyLines.length > 1) {
+    chosen = nonEmptyLines.slice(-3).join(' ');
+  }
+  chosen = redactLocalSecrets(chosen).replace(/\s+/g, ' ').trim();
+  if (!chosen) {
+    return prefix === 'thinking' ? 'thinking...' : null;
+  }
+  return `${prefix}: ${chosen.slice(0, 80)}`;
+}
+
 function readLatestEventTitle(taskDir) {
   let entries;
   try {
@@ -381,6 +457,43 @@ function readLatestEventTitle(taskDir) {
       for (let i = lines.length - 1; i >= startIndex; i -= 1) {
         const line = lines[i].trim();
         if (!line) continue;
+        let parsed = null;
+        try {
+          parsed = JSON.parse(line);
+        } catch (_err) {
+          parsed = null;
+        }
+        const streamInfo = parsed ? parseStreamDeltaEvent(parsed) : null;
+        if (streamInfo) {
+          const chunks = [streamInfo.delta];
+          let j = i - 1;
+          while (j >= startIndex) {
+            const prevLine = lines[j].trim();
+            if (!prevLine) {
+              j -= 1;
+              continue;
+            }
+            let prevObj = null;
+            try {
+              prevObj = JSON.parse(prevLine);
+            } catch (_err) {
+              break;
+            }
+            const prevInfo = parseStreamDeltaEvent(prevObj);
+            if (!prevInfo || prevInfo.key !== streamInfo.key) {
+              break;
+            }
+            chunks.push(prevInfo.delta);
+            j -= 1;
+          }
+          chunks.reverse();
+          const merged = formatMergedDeltaTitle(streamInfo.prefix, chunks.join(''));
+          if (merged) {
+            return redactLocalSecrets(merged).slice(0, 120);
+          }
+          i = j + 1;
+          continue;
+        }
         const snippet = summarizeEventLine(line);
         if (snippet) {
           return redactLocalSecrets(snippet).slice(0, 120);
@@ -532,19 +645,80 @@ function runSortRank(status) {
   return 3;
 }
 
+function resolveLocalProjectMetadata(manifest) {
+  const routes = Array.isArray(manifest?.routes) ? manifest.routes : [];
+  const tasks = Array.isArray(manifest?.plan?.tasks) ? manifest.plan.tasks : [];
+  const candidates = [];
+  for (const r of routes) {
+    if (r && typeof r.workspace_path === 'string' && r.workspace_path.trim()) {
+      candidates.push(r.workspace_path.trim());
+    }
+  }
+  for (const r of routes) {
+    if (r && typeof r.primary_repo === 'string' && r.primary_repo.trim()) {
+      candidates.push(r.primary_repo.trim());
+    }
+  }
+  for (const t of tasks) {
+    if (t && typeof t.workspace === 'string' && t.workspace.trim()) {
+      candidates.push(t.workspace.trim());
+    }
+  }
+  for (const val of candidates) {
+    if (val.endsWith('.code-workspace')) {
+      const norm = val.replace(/\\/g, '/').replace(/\/+$/, '') || val;
+      const base = path.posix.basename(norm, '.code-workspace') || norm;
+      return {
+        project_key: norm,
+        project_label: base,
+        project_path: norm,
+      };
+    }
+    if (val.includes('/') || val.includes('\\') || val.startsWith('~')) {
+      const norm = val.replace(/\\/g, '/').replace(/\/+$/, '') || val;
+      const base = path.posix.basename(norm) || norm;
+      return {
+        project_key: norm,
+        project_label: base,
+        project_path: norm,
+      };
+    }
+    return {
+      project_key: `ws:${val}`,
+      project_label: val,
+      project_path: '',
+    };
+  }
+  return {
+    project_key: 'unknown',
+    project_label: '',
+    project_path: '',
+  };
+}
+
 function collectRunNeedsInputTasks({ manifest, runDir, tasks, resultsMap, activeTasks, liveById }) {
   const orderedIds = [];
   const seenIds = new Set();
+  const taskMap = new Map();
   for (const task of tasks) {
     if (task && typeof task.id === 'string' && task.id && !seenIds.has(task.id)) {
       seenIds.add(task.id);
       orderedIds.push(task.id);
+      taskMap.set(task.id, task);
     }
   }
   for (const tid of Object.keys(resultsMap)) {
     if (tid && !seenIds.has(tid)) {
       seenIds.add(tid);
       orderedIds.push(tid);
+    }
+  }
+
+  const routes = Array.isArray(manifest.routes) ? manifest.routes : [];
+  const routeMap = new Map();
+  for (const rt of routes) {
+    if (rt && typeof rt.task_id === 'string') {
+      routeMap.set(rt.task_id, rt);
     }
   }
 
@@ -598,11 +772,46 @@ function collectRunNeedsInputTasks({ manifest, runDir, tasks, resultsMap, active
     const rawAskedAt = pqObj && typeof pqObj.asked_at === 'string'
       ? pqObj.asked_at
       : String((pqObj && pqObj.asked_at) || '');
+    const rawContext = pqObj && typeof pqObj.context === 'string'
+      ? pqObj.context
+      : String((pqObj && pqObj.context) || '');
+    const rawOptions = pqObj && Array.isArray(pqObj.options) ? pqObj.options : [];
+    const options = [];
+    for (const opt of rawOptions) {
+      if (!opt || typeof opt !== 'object') continue;
+      options.push({
+        id: String(opt.id || ''),
+        label: redactLocalSecrets(String(opt.label || '')),
+        recommended: Boolean(opt.recommended),
+      });
+    }
+    const allowFreeText =
+      pqObj && typeof pqObj === 'object' && pqObj.allow_free_text !== undefined && pqObj.allow_free_text !== null
+        ? Boolean(pqObj.allow_free_text)
+        : true;
+
+    const activeItem = activeById.get(tid) || null;
+    const route = routeMap.get(tid) || null;
+    const task = taskMap.get(tid) || null;
+    const role = (activeItem && activeItem.role) || (route && route.role) || (task && task.role) || null;
+    const roleLabel = (activeItem && activeItem.role_label) || (route && route.role_label) || null;
+    const worker = String(
+      (activeItem && activeItem.worker) ||
+      (res && res.worker) ||
+      (route && route.worker) ||
+      '-',
+    );
 
     items.push({
       task_id: tid,
       question: redactLocalSecrets(rawQuestion),
       asked_at: redactLocalSecrets(rawAskedAt),
+      context: redactLocalSecrets(rawContext),
+      options,
+      allow_free_text: allowFreeText,
+      role,
+      role_label: roleLabel,
+      worker,
     });
   }
 
@@ -810,6 +1019,8 @@ export function collectLocalCapsuleSnapshot(options = {}) {
       liveById,
     });
 
+    const projectMeta = resolveLocalProjectMetadata(manifest);
+
     parsedEntries.push({
       mtimeMs: cand.mtimeMs,
       updatedAt: typeof manifest.updated_at === 'string' ? manifest.updated_at : '',
@@ -821,6 +1032,9 @@ export function collectLocalCapsuleSnapshot(options = {}) {
         status,
         created_at: manifest.created_at ?? null,
         updated_at: manifest.updated_at ?? null,
+        project_key: projectMeta.project_key,
+        project_label: projectMeta.project_label,
+        project_path: projectMeta.project_path,
         completed_count: completedCount,
         task_count: tasks.length,
         failed_count: failedCount,
@@ -857,6 +1071,15 @@ export function collectLocalCapsuleSnapshot(options = {}) {
         task_id: String(item.task_id || ''),
         question: String(item.question || ''),
         asked_at: String(item.asked_at || ''),
+        context: String(item.context || ''),
+        options: Array.isArray(item.options) ? item.options : [],
+        allow_free_text:
+          item.allow_free_text !== undefined && item.allow_free_text !== null
+            ? Boolean(item.allow_free_text)
+            : true,
+        role: item.role ?? null,
+        role_label: item.role_label ?? null,
+        worker: String(item.worker || '-'),
       });
     }
   }
@@ -901,6 +1124,11 @@ export function collectLocalCapsuleSnapshot(options = {}) {
       failed_count: r.failed_count,
       elapsed_seconds: computeRunElapsedSeconds(r, nowSec),
       active_tasks: r.active_tasks,
+      project_key: r.project_key,
+      project_label: r.project_label,
+      project_path: r.project_path,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
     };
   });
 
@@ -910,6 +1138,13 @@ export function collectLocalCapsuleSnapshot(options = {}) {
       (entry) => FAILED_STATUSES.has(entry.run.status) || entry.run.failed_count > 0,
     );
 
+  const niQuestions = new Map();
+  for (const item of needsInputTasks) {
+    if (item.run_id && item.task_id) {
+      niQuestions.set(`${item.run_id}:${item.task_id}`, item.question);
+    }
+  }
+
   /** @type {Array<{ prio: number, agent: Record<string, any> }>} */
   const agentCandidates = [];
   const seenAgentKeys = new Set();
@@ -918,12 +1153,16 @@ export function collectLocalCapsuleSnapshot(options = {}) {
     const rid = entry.run.run_id;
     for (const t of entry.run.active_tasks) {
       let prio = -1;
-      if (t.status === 'running' || t.status === 'needs_input') {
+      if (t.status === 'needs_input') {
         prio = 0;
-      } else if (t.status === 'failed' || t.status === 'verify_failed') {
+      } else if (t.status === 'running') {
         prio = 1;
-      } else if (t.status === 'pending' || t.status === 'queued') {
+      } else if (t.status === 'failed' || t.status === 'verify_failed') {
         prio = 2;
+      } else if (t.status === 'pending' || t.status === 'queued') {
+        prio = 3;
+      } else if (t.status === 'completed') {
+        prio = 4;
       } else {
         continue;
       }
@@ -931,6 +1170,11 @@ export function collectLocalCapsuleSnapshot(options = {}) {
       const key = `${rid}:${tid}`;
       if (!tid || seenAgentKeys.has(key)) continue;
       seenAgentKeys.add(key);
+      let latestTitle = t.latest_title;
+      if (t.status === 'needs_input' && !(typeof latestTitle === 'string' && latestTitle.trim())) {
+        const qSnippet = redactLocalSecrets(String(niQuestions.get(key) || '').trim()).slice(0, 120);
+        latestTitle = qSnippet || null;
+      }
       agentCandidates.push({
         prio,
         agent: {
@@ -941,10 +1185,32 @@ export function collectLocalCapsuleSnapshot(options = {}) {
           role_label: t.role_label,
           worker: t.worker || '-',
           status: t.status,
-          latest_title: t.latest_title,
+          latest_title: latestTitle,
         },
       });
     }
+  }
+
+  for (const item of needsInputTasks) {
+    const rid = String(item.run_id || '');
+    const tid = String(item.task_id || '');
+    const key = `${rid}:${tid}`;
+    if (!rid || !tid || seenAgentKeys.has(key)) continue;
+    seenAgentKeys.add(key);
+    const qSnippet = redactLocalSecrets(String(item.question || '').trim()).slice(0, 120);
+    agentCandidates.push({
+      prio: 0,
+      agent: {
+        key,
+        run_id: rid,
+        task_id: tid,
+        role: item.role ?? null,
+        role_label: item.role_label ?? null,
+        worker: String(item.worker || '-'),
+        status: 'needs_input',
+        latest_title: qSnippet || null,
+      },
+    });
   }
 
   if (agentCandidates.length < 12) {
@@ -975,7 +1241,7 @@ export function collectLocalCapsuleSnapshot(options = {}) {
         const rawTitle = String(res.error || res.response_summary || '').trim();
         const latestTitle = rawTitle ? redactLocalSecrets(rawTitle).slice(0, 120) : null;
         agentCandidates.push({
-          prio: 1,
+          prio: 2,
           agent: {
             key,
             run_id: rid,
@@ -1215,4 +1481,186 @@ export function killLocalRun({
     pid,
     status: manifest.status,
   };
+}
+
+/**
+ * Offline CLI fallback for replying to a `needs_input` task via `castrun reply`.
+ * Strictly invokes the binary with `shell: false` and an argv array.
+ *
+ * @param {{
+ *   homeDir?: string,
+ *   origin?: string,
+ *   runId: string,
+ *   taskId: string,
+ *   answer?: string,
+ *   optionId?: string,
+ *   castrunBin?: string,
+ *   spawnImpl?: typeof spawn,
+ *   timeoutMs?: number,
+ * }} options
+ * @returns {Promise<{ ok: boolean, fallback: 'cli', data?: any, error?: string }>}
+ */
+export function replyLocalTaskCli({
+  homeDir,
+  origin = 'local',
+  runId,
+  taskId,
+  answer = '',
+  optionId = '',
+  castrunBin = '',
+  spawnImpl = spawn,
+  timeoutMs = 15000,
+} = {}) {
+  const cleanRunId = typeof runId === 'string' ? runId.trim() : '';
+  const cleanTaskId = typeof taskId === 'string' ? taskId.trim() : '';
+  const cleanOptionId = typeof optionId === 'string' ? optionId.trim() : '';
+  const cleanAnswer = typeof answer === 'string' ? answer.trim() : '';
+
+  if (!cleanRunId || !isSafeRunId(cleanRunId)) {
+    return Promise.resolve({
+      ok: false,
+      fallback: 'cli',
+      error: `Invalid or missing runId: ${String(runId || '')}`,
+    });
+  }
+  if (!cleanTaskId) {
+    return Promise.resolve({
+      ok: false,
+      fallback: 'cli',
+      error: 'Missing taskId',
+    });
+  }
+  if (!cleanOptionId && !cleanAnswer) {
+    return Promise.resolve({
+      ok: false,
+      fallback: 'cli',
+      error: 'Either optionId or answer is required',
+    });
+  }
+
+  const normalizedOrigin = normalizeLocalOrigin(origin);
+  const effectiveOrigin = normalizedOrigin === 'unknown' ? 'local' : normalizedOrigin;
+
+  const argv = [
+    'reply',
+    cleanRunId,
+    cleanTaskId,
+    ...(cleanOptionId ? ['--option', cleanOptionId] : []),
+    ...(cleanAnswer ? ['--answer', cleanAnswer] : []),
+    '--origin',
+    effectiveOrigin,
+    '--detach',
+    '--json',
+  ];
+
+  const bin =
+    (typeof castrunBin === 'string' && castrunBin.trim()) ||
+    (process.env.CASTRUN_BIN && process.env.CASTRUN_BIN.trim()) ||
+    'castrun';
+
+  const env = {
+    ...process.env,
+    ...(homeDir ? { CASTRUN_HOME: path.resolve(String(homeDir)) } : {}),
+    PYTHONUTF8: '1',
+  };
+
+  const effectiveTimeout =
+    Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 15000;
+
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnImpl(bin, argv, {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        shell: false,
+      });
+    } catch (err) {
+      resolve({
+        ok: false,
+        fallback: 'cli',
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill?.('SIGTERM');
+      } catch (_killErr) {
+        // ignore
+      }
+      finish({
+        ok: false,
+        fallback: 'cli',
+        error: `castrun reply timed out after ${effectiveTimeout}ms`,
+      });
+    }, effectiveTimeout);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+
+    if (child.stdout && typeof child.stdout.on === 'function') {
+      child.stdout.on('data', (chunk) => {
+        stdout += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || '');
+      });
+    }
+    if (child.stderr && typeof child.stderr.on === 'function') {
+      child.stderr.on('data', (chunk) => {
+        stderr += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || '');
+      });
+    }
+
+    child.once?.('error', (err) => {
+      finish({
+        ok: false,
+        fallback: 'cli',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+
+    child.once?.('close', (code) => {
+      const trimmedOut = stdout.trim();
+      const trimmedErr = stderr.trim();
+      let parsed = null;
+      if (trimmedOut) {
+        try {
+          parsed = JSON.parse(trimmedOut);
+        } catch (_parseErr) {
+          parsed = null;
+        }
+      }
+
+      if (code === 0) {
+        finish({
+          ok: true,
+          fallback: 'cli',
+          data: parsed !== null ? parsed : { raw: trimmedOut },
+        });
+        return;
+      }
+
+      const errMsg =
+        (parsed && typeof parsed === 'object' && typeof parsed.error === 'string' && parsed.error.trim()) ||
+        trimmedErr ||
+        trimmedOut ||
+        `castrun reply exited with code ${code}`;
+      finish({
+        ok: false,
+        fallback: 'cli',
+        error: errMsg,
+      });
+    });
+  });
 }

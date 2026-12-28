@@ -10,6 +10,7 @@ import {
   deepMergeMonitorConfig,
   mergeMonitorConfigPatches,
   normalizeMonitorConfig,
+  parseMonitorFocusDirective,
   parseOverlayAuthorizeResult,
   parseOverlayDiagnostics,
   type MonitorConfig,
@@ -112,6 +113,8 @@ describe('monitor-config normalization & appearance', () => {
     assert.equal(normalized.capsule.position, 'before_usage');
     assert.equal(normalized.capsule.click_target, 'browser');
     assert.equal(normalized.capsule.hide_ide_statusbar_when_mounted, true);
+    assert.equal(normalized.capsule.hover.show_mini_office, false);
+    assert.equal(normalized.capsule.hover.show_quick_actions, false);
     assert.equal(normalized.capsule.hover.recent_runs_limit, 5);
 
     assert.equal(normalized.view.poll_interval_ms, 1000);
@@ -216,6 +219,69 @@ describe('monitor-config normalization & appearance', () => {
     });
     assert.equal(auth.message_code, 'patched_restart');
     assert.deepEqual(auth.message_params, {host: 'Cursor'});
+  });
+
+  it('parses optional tab in focus directive and omits invalid or absent tab', () => {
+    const withDiff = parseMonitorFocusDirective({
+      origin: 'cursor',
+      run_id: 'r1',
+      task_id: 't1',
+      tab: 'diff',
+      ts: 100,
+    });
+    assert.deepEqual(withDiff, {
+      origin: 'cursor',
+      run_id: 'r1',
+      task_id: 't1',
+      open_settings: false,
+      ts: 100,
+      tab: 'diff',
+    });
+
+    const withLogs = parseMonitorFocusDirective({
+      focus: {run_id: 'r2', tab: 'logs', ts: 101},
+    });
+    assert.equal(withLogs?.tab, 'logs');
+
+    const withTimeline = parseMonitorFocusDirective({
+      run_id: 'r3',
+      tab: 'timeline',
+      ts: 102,
+    });
+    assert.equal(withTimeline?.tab, 'timeline');
+
+    const withInvalid = parseMonitorFocusDirective({
+      origin: 'cursor',
+      run_id: 'r4',
+      tab: 'bad',
+      ts: 103,
+    });
+    assert.ok(withInvalid);
+    assert.equal('tab' in withInvalid, false);
+    assert.deepEqual(withInvalid, {
+      origin: 'cursor',
+      run_id: 'r4',
+      task_id: null,
+      open_settings: false,
+      ts: 103,
+    });
+
+    const withoutTab = parseMonitorFocusDirective({
+      run_id: 'r5',
+      ts: 104,
+    });
+    assert.ok(withoutTab);
+    assert.equal('tab' in withoutTab, false);
+
+    assert.deepEqual(parseMonitorFocusDirective({tab: 'diff'}), {
+      origin: '',
+      run_id: null,
+      task_id: null,
+      open_settings: false,
+      ts: 0,
+      tab: 'diff',
+    });
+    assert.equal(parseMonitorFocusDirective({tab: 'bad'}), null);
   });
 });
 
@@ -701,6 +767,102 @@ describe('createSettingsDrawer (linkedom)', () => {
       drawer.destroy();
     } finally {
       setUiLocale('zh-CN');
+    }
+  });
+
+  it('slims capsule tab (no slots or show_quick_actions) and decouples micro-stage & recent limit from hover.enabled', () => {
+    const {document: doc} = createDom();
+    const drawer = createSettingsDrawer({
+      doc,
+      initialConfig: deepMergeMonitorConfig(DEFAULT_MONITOR_CONFIG, {
+        capsule: {
+          enabled: true,
+          slots: ['alert', 'progress'],
+          hover: {
+            enabled: false,
+            show_mini_office: true,
+            show_quick_actions: true,
+            recent_runs_limit: 3,
+          },
+        },
+      }),
+      onPatch: async (_patch, next) => next,
+    });
+    doc.body.appendChild(drawer.element);
+
+    // Check zh-CN copy & slimmed structure
+    setUiLocale('zh-CN');
+    try {
+      drawer.open('capsule');
+      assert.equal(drawer.element.querySelectorAll('[data-capsule-slot]').length, 0);
+      assert.equal(drawer.element.querySelectorAll('[data-action="slot-up"]').length, 0);
+      assert.equal(drawer.element.querySelectorAll('[data-action="slot-down"]').length, 0);
+      assert.equal(
+        drawer.element.querySelector('[data-setting-path="capsule.hover.show_quick_actions"]'),
+        null,
+      );
+
+      const hoverEnabled = drawer.element.querySelector(
+        '[data-setting-path="capsule.hover.enabled"]',
+      ) as HTMLInputElement;
+      const miniOffice = drawer.element.querySelector(
+        '[data-setting-path="capsule.hover.show_mini_office"]',
+      ) as HTMLInputElement;
+      const recentLimit = drawer.element.querySelector(
+        '[data-setting-path="capsule.hover.recent_runs_limit"]',
+      ) as HTMLInputElement;
+      assert.ok(hoverEnabled);
+      assert.ok(miniOffice);
+      assert.ok(recentLimit);
+      assert.equal(hoverEnabled.hasAttribute('disabled'), false);
+      assert.equal(miniOffice.hasAttribute('disabled'), false);
+      assert.equal(recentLimit.hasAttribute('disabled'), false);
+
+      const textZh = drawer.element.textContent || '';
+      assert.match(textZh, /浮层与微舞台/);
+      assert.match(textZh, /启用悬停 1 行速览气泡/);
+      assert.match(textZh, /显示像素微工位舞台/);
+      assert.match(textZh, /完整面板 ↗/);
+
+      // Check en copy
+      setUiLocale('en');
+      drawer.open('capsule');
+      const textEn = drawer.element.textContent || '';
+      assert.match(textEn, /Popover & Micro-Stage/);
+      assert.match(textEn, /Enable 1-line hover preview bubble/);
+      assert.match(textEn, /Show pixel micro-stage/);
+      assert.match(textEn, /Full Panel ↗/);
+
+      // When master capsule.enabled is false, all three hover/popover controls are disabled
+      drawer.setConfig(
+        deepMergeMonitorConfig(DEFAULT_MONITOR_CONFIG, {
+          capsule: {
+            enabled: false,
+            hover: {enabled: true},
+          },
+        }),
+      );
+      assert.equal(
+        drawer.element
+          .querySelector('[data-setting-path="capsule.hover.enabled"]')
+          ?.hasAttribute('disabled'),
+        true,
+      );
+      assert.equal(
+        drawer.element
+          .querySelector('[data-setting-path="capsule.hover.show_mini_office"]')
+          ?.hasAttribute('disabled'),
+        true,
+      );
+      assert.equal(
+        drawer.element
+          .querySelector('[data-setting-path="capsule.hover.recent_runs_limit"]')
+          ?.hasAttribute('disabled'),
+        true,
+      );
+    } finally {
+      setUiLocale('zh-CN');
+      drawer.destroy();
     }
   });
 });

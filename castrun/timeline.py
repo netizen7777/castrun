@@ -576,6 +576,8 @@ def _collect_needs_input_tasks(
         for t in (active_tasks or [])
         if isinstance(t, dict)
     }
+    route_map = {r.task_id: r for r in manifest.routes}
+    task_map = {t.id: t for t in manifest.plan.tasks}
 
     items: list[dict[str, Any]] = []
     for tid in ordered_ids:
@@ -607,11 +609,59 @@ def _collect_needs_input_tasks(
 
         raw_question = str((pq_dict or {}).get("question") or "")
         raw_asked_at = str((pq_dict or {}).get("asked_at") or "")
+        raw_context = str((pq_dict or {}).get("context") or "")
+        raw_options = (pq_dict or {}).get("options") or []
+        options = (
+            [
+                {
+                    "id": str(o.get("id") or ""),
+                    "label": security.redact_secrets(str(o.get("label") or "")),
+                    "recommended": bool(o.get("recommended", False)),
+                }
+                for o in raw_options
+                if isinstance(o, dict)
+            ]
+            if isinstance(raw_options, list)
+            else []
+        )
+        allow_free_text = (
+            bool(pq_dict.get("allow_free_text", True))
+            if isinstance(pq_dict, dict) and pq_dict.get("allow_free_text") is not None
+            else True
+        )
+
+        active_item = active_by_id.get(tid) or {}
+        route = route_map.get(tid)
+        task = task_map.get(tid)
+        role = (
+            active_item.get("role")
+            or (route.role if route else None)
+            or (task.role if task else None)
+            or None
+        )
+        role_label = (
+            active_item.get("role_label")
+            or (route.role_label if route else None)
+            or None
+        )
+        worker = (
+            active_item.get("worker")
+            or (res.worker if res is not None else None)
+            or (route.worker if route else None)
+            or "-"
+        )
+
         items.append(
             {
                 "task_id": tid,
                 "question": security.redact_secrets(raw_question),
                 "asked_at": security.redact_secrets(raw_asked_at),
+                "context": security.redact_secrets(raw_context),
+                "options": options,
+                "allow_free_text": allow_free_text,
+                "role": role,
+                "role_label": role_label,
+                "worker": worker,
             }
         )
     return items

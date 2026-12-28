@@ -48,6 +48,7 @@ _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _ACTIVE_RUN_STATUSES = frozenset({"queued", "running", "pending"})
 _FAILED_STATUSES = frozenset({"failed", "partial", "verify_failed"})
 _FOCUS_TTL_SECONDS = 30.0
+_VALID_FOCUS_TABS = ("timeline", "diff", "logs")
 _FOCUS_LOCK = threading.Lock()
 _MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB
 _MAX_SSE_CONNECTIONS = 32
@@ -272,6 +273,7 @@ def _write_monitor_focus(
     conversation_id: str | None = None,
     project_id: str | None = None,
     project_label: str | None = None,
+    tab: str | None = None,
 ) -> dict[str, Any]:
     now = time.time()
     focus: dict[str, Any] = {
@@ -291,6 +293,8 @@ def _write_monitor_focus(
         focus["project_id"] = project_id
     if project_label:
         focus["project_label"] = project_label
+    if tab in _VALID_FOCUS_TABS:
+        focus["tab"] = tab
     focus_path = _get_focus_file_path(home_override)
     key_to_store = (storage_key or "").strip() or origin_key
     with _FOCUS_LOCK:
@@ -329,6 +333,11 @@ def _read_monitor_focus(
             val = entry.get(extra_key)
             if isinstance(val, str) and val.strip():
                 focus[extra_key] = val.strip()
+        raw_tab = entry.get("tab")
+        if isinstance(raw_tab, str):
+            tab_val = raw_tab.strip()
+            if tab_val in _VALID_FOCUS_TABS:
+                focus["tab"] = tab_val
         if consume:
             del data[origin_key]
             atomic_write_json(focus_path, data)
@@ -579,6 +588,13 @@ def create_admin_app(
             for item in r.get("needs_input_tasks") or []:
                 if not isinstance(item, dict):
                     continue
+                raw_opts = item.get("options")
+                options = list(raw_opts) if isinstance(raw_opts, list) else []
+                allow_free_text = (
+                    bool(item.get("allow_free_text"))
+                    if item.get("allow_free_text") is not None
+                    else True
+                )
                 aggregated.append(
                     {
                         "run_id": rid,
@@ -586,6 +602,12 @@ def create_admin_app(
                         "task_id": str(item.get("task_id") or ""),
                         "question": str(item.get("question") or ""),
                         "asked_at": str(item.get("asked_at") or ""),
+                        "context": str(item.get("context") or ""),
+                        "options": options,
+                        "allow_free_text": allow_free_text,
+                        "role": item.get("role"),
+                        "role_label": item.get("role_label"),
+                        "worker": str(item.get("worker") or "-"),
                     }
                 )
         return len(aggregated), aggregated
@@ -713,6 +735,11 @@ def create_admin_app(
                     "failed_count": int(r.get("failed_count") or 0),
                     "elapsed_seconds": _compute_run_elapsed(r, now),
                     "active_tasks": list(r.get("active_tasks") or []),
+                    "project_key": r.get("project_key"),
+                    "project_label": r.get("project_label"),
+                    "project_path": r.get("project_path"),
+                    "created_at": r.get("created_at"),
+                    "updated_at": r.get("updated_at"),
                 }
             )
 
@@ -720,6 +747,12 @@ def create_admin_app(
             str(r.get("status") or "") in _FAILED_STATUSES or int(r.get("failed_count") or 0) > 0
             for r in selected_runs
         )
+
+        ni_questions = {
+            f"{item['run_id']}:{item['task_id']}": item["question"]
+            for item in needs_input_tasks
+            if item.get("run_id") and item.get("task_id")
+        }
 
         agent_candidates: list[tuple[int, dict[str, Any]]] = []
         seen_agent_keys: set[str] = set()
@@ -730,12 +763,16 @@ def create_admin_app(
                 if not isinstance(t, dict):
                     continue
                 st = str(t.get("status") or "")
-                if st == "running":
+                if st == "needs_input":
                     prio = 0
-                elif st in ("failed", "verify_failed"):
+                elif st == "running":
                     prio = 1
-                elif st in ("pending", "queued"):
+                elif st in ("failed", "verify_failed"):
                     prio = 2
+                elif st in ("pending", "queued"):
+                    prio = 3
+                elif st == "completed":
+                    prio = 4
                 else:
                     continue
                 tid = str(t.get("task_id") or "")
@@ -743,6 +780,12 @@ def create_admin_app(
                 if not tid or key in seen_agent_keys:
                     continue
                 seen_agent_keys.add(key)
+                latest_title = t.get("latest_title")
+                if st == "needs_input" and not (
+                    isinstance(latest_title, str) and latest_title.strip()
+                ):
+                    q_snippet = security.redact_secrets(ni_questions.get(key, "").strip())[:120]
+                    latest_title = q_snippet or None
                 agent_candidates.append(
                     (
                         prio,
@@ -754,10 +797,34 @@ def create_admin_app(
                             "role_label": t.get("role_label"),
                             "worker": t.get("worker") or "-",
                             "status": st,
-                            "latest_title": t.get("latest_title"),
+                            "latest_title": latest_title,
                         },
                     )
                 )
+
+        for item in needs_input_tasks:
+            rid = str(item.get("run_id") or "")
+            tid = str(item.get("task_id") or "")
+            key = f"{rid}:{tid}"
+            if not rid or not tid or key in seen_agent_keys:
+                continue
+            seen_agent_keys.add(key)
+            q_snippet = security.redact_secrets(str(item.get("question") or "").strip())[:120]
+            agent_candidates.append(
+                (
+                    0,
+                    {
+                        "key": key,
+                        "run_id": rid,
+                        "task_id": tid,
+                        "role": item.get("role"),
+                        "role_label": item.get("role_label"),
+                        "worker": str(item.get("worker") or "-"),
+                        "status": "needs_input",
+                        "latest_title": q_snippet or None,
+                    },
+                )
+            )
 
         if len(agent_candidates) < 12:
             store = RunStore(home_override=home_override, origin=req_origin)
@@ -787,7 +854,7 @@ def create_admin_app(
                     latest_title = security.redact_secrets(raw_title)[:120] if raw_title else None
                     agent_candidates.append(
                         (
-                            1,
+                            2,
                             {
                                 "key": key,
                                 "run_id": rid,
@@ -1196,6 +1263,9 @@ def create_admin_app(
         raw_host_id = body.get("host_id")
         host_id = raw_host_id.strip() if isinstance(raw_host_id, str) and raw_host_id.strip() else None
         storage_key = "antigravity_desktop" if host_id == "antigravity_desktop" else None
+        raw_tab = body.get("tab")
+        tab_candidate = raw_tab.strip() if isinstance(raw_tab, str) else ""
+        tab = tab_candidate if tab_candidate in _VALID_FOCUS_TABS else None
         open_settings = bool(body.get("open_settings", False))
         focus = _write_monitor_focus(
             home_override,
@@ -1208,6 +1278,7 @@ def create_admin_app(
             conversation_id=conversation_id,
             project_id=project_id,
             project_label=project_label,
+            tab=tab,
         )
         broadcaster.notify()
         return JSONResponse({"ok": True, "focus": focus})
