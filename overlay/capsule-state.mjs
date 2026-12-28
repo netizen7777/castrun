@@ -82,6 +82,11 @@ export const CAPSULE_MESSAGES = Object.freeze({
     coffee_brewing: '现磨咖啡冲泡中 ☕',
     slacker_startled: '{name} 吓了一跳，火速切回终端假装干活！',
     idle_office_hint: '办公室空闲中 · 可摸猫或点咖啡机',
+    desk_lamp_on: '台灯已打开 💡',
+    desk_lamp_off: '台灯已关闭',
+    desk_duck_quack: '小黄鸭调试法：嘎嘎！',
+    desk_lucky_cat_wave: '招财猫挥手保佑零 Bug',
+    desk_prop_hint: '桌面小摆件 · 点一下互动',
   }),
   en: Object.freeze({
     status_coding: 'Coding',
@@ -147,6 +152,11 @@ export const CAPSULE_MESSAGES = Object.freeze({
     coffee_brewing: 'Brewing fresh coffee ☕',
     slacker_startled: '{name} jumped and pretended to code!',
     idle_office_hint: 'Office idle · Pet gitcat or tap coffee machine',
+    desk_lamp_on: 'Desk lamp switched on',
+    desk_lamp_off: 'Desk lamp switched off',
+    desk_duck_quack: 'Rubber duck debug: Quack!',
+    desk_lucky_cat_wave: 'Lucky cat waves for zero bugs',
+    desk_prop_hint: 'Desk prop · Click to interact',
   }),
 });
 

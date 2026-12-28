@@ -1,5 +1,64 @@
 # Changelog
 
+## [1.2.0] - 2026-12-29
+
+> **CastRun (`castrun`) v1.2.0 — delivers the Topbar Capsule v2 with a redesigned 368×112 pixel-studio mini-office stage, full-stack run archiving & retention policies, workspace-targeted handoff session creation with cross-project guardrails, and hardened IDE extension/monitor routing.**
+>
+> **CastRun（`castrun`）v1.2.0 —— 带来顶栏胶囊 v2 与 368×112 像素工作室微舞台重构、历史归档与保留策略全链路、验收会话按目标工作区定向直建与跨项目防误建拦截，以及 IDE 扩展冲突修复与监控路由加固。**
+
+### Highlights / 核心亮点
+
+- **Topbar Capsule v2 & 368×112 Pixel-Studio Mini-Office / 顶栏胶囊 v2 与 368×112 像素工作室微舞台**
+  Upgraded the topbar capsule to a three-tier progressive disclosure experience (compact pill with 2px micro-progress bar & 20s doneLatch, idle-silent hover bubble, and click-stable 368px popover with accordion inline reply & deduplicated Run rows) backed by a 368×112 (23×7 tile) Canvas 2D pixel studio aligned with the main office renderer. Includes 61 baked same-source sprites, warm wood plank floors, woven carpet, panoramic day/night windows, glass partition, 2.5D chair backrest occlusion, named-anchor anti-overlap lounge simulation, interactive desk props (lamp, rubber duck, lucky cat), resident `gitcat`, pure canvas footer overflow badges, and direct Diff tab navigation.
+  将顶栏胶囊升级为三层渐进交互（2px 微进度条与 20s 完成锁存胶囊、空闲静默悬停气泡、368px 稳定点击浮层含手风琴就地回复与去重 Run 列表），并重构对齐主面板美术体系的 368×112（23×7 格）Canvas 2D 像素工作室微舞台：内嵌 61 张同源烘焙精灵、暖木地板、编织地毯、日夜全景窗、玻璃隔断、2.5D 椅背遮挡、具名锚点防穿模休息区引擎、桌面互动小摆件（台灯/小黄鸭/招财猫）、常驻 `gitcat`、画布底部溢出角标分离与全栈 Diff 直达。
+- **Run Archiving & Retention Policies / 历史归档与保留策略全链路**
+  Added end-to-end archiving (`castrun/archive.py`, `castrun archive` CLI, Admin HTTP API, MCP tools, and Monitor UI Archive Drawer) with configurable retention rules, safe restore/purge workflows, and hardened IDE Bridge path reloading.
+  新增历史运行记录归档与保留策略全链路（`castrun/archive.py`、`castrun archive` CLI、Admin HTTP API、MCP 工具与监控面板归档抽屉），支持按策略自动归档、还原与清理，并加固 IDE Bridge 路径重载逻辑。
+- **Workspace-Targeted Handoff & Cross-Project Guardrails / 验收会话按目标工作区定向直建与防误建拦截**
+  Enhanced handoff and notification workflows (`castrun/ide_bridge.py`, `castrun/notify.py`, Monitor UI bridge) to target the exact workspace when creating inspection/handoff conversations and block accidental cross-project session creation.
+  强化交接与通知链路（`castrun/ide_bridge.py`、`castrun/notify.py` 与前端 Bridge），支持按目标工作区定向直建验收会话，并在跨项目上下文不匹配时主动拦截防误建。
+- **IDE Extension Conflict Fixes & Plan Preflight Hardening / IDE 双扩展冲突修复与计划预检补强**
+  Resolved dual-extension registration conflicts across IDEs, refined Antigravity IDE monitor opening strategy, and strengthened preflight/context-adapter checks before run execution.
+  修复多 IDE 双扩展冲突，优化 Antigravity IDE 监控面板打开策略，并补强执行前预检与上下文适配器校验。
+
+### Quick Install / 快速安装
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://github.com/netizen7777/castrun/releases/download/v1.2.0/install.sh | bash
+```
+
+**Windows (PowerShell 5.1+ / 7+):**
+
+```powershell
+irm https://github.com/netizen7777/castrun/releases/download/v1.2.0/install.ps1 | iex
+```
+
+**Direct Python Wheel / 直接安装 `.whl`（已内含预构建监控 UI）：**
+
+```bash
+pip install "https://github.com/netizen7777/castrun/releases/download/v1.2.0/castrun-1.2.0-py3-none-any.whl[all]"
+```
+
+### Release Assets / 发布产物说明
+
+| Artifact / 产物 | Purpose / 用途 |
+| :--- | :--- |
+| `install.sh` | One-line installer for macOS & Linux / macOS 与 Linux 一键安装脚本 |
+| `install.ps1` | One-line installer for Windows PowerShell / Windows 一键安装脚本 |
+| `castrun-v1.2.0.tar.gz` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for macOS & Linux / 完整离线包（Unix） |
+| `castrun-v1.2.0.zip` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for Windows / 完整离线包（Windows） |
+| `castrun-1.2.0-py3-none-any.whl` | Prebuilt Python wheel with bundled Monitor UI & locales / 含监控 UI 与双语包的 Python Wheel 包 |
+| `castrun-ide-1.2.0.vsix` | IDE extension for VS Code, Cursor, Antigravity & CodeBuddy / 编辑器扩展安装包 |
+| `SHA256SUMS.txt` | SHA-256 checksums for all release artifacts / 全部发行产物 SHA-256 校验清单 |
+
+### Requirements / 运行环境
+
+- **Python**: `3.11+` (core CLI has zero third-party dependencies; `mcp` / `admin` extras are optional)
+- **Platforms**: macOS, Linux, Windows (verified by automated smoke tests on Ubuntu, macOS, and Windows)
+- **Docs / 文档**: [README (English)](https://github.com/netizen7777/castrun/blob/v1.2.0/README.md) · [简体中文文档](https://github.com/netizen7777/castrun/blob/v1.2.0/README.zh-CN.md)
+
 ## [1.1.0] - 2026-12-27
 
 > **CastRun (`castrun`) v1.1.0 — introduces interactive worker Q&A (`needs_input` / `castrun-ask`) across CLI, MCP, Monitor UI, Pixel Office, and Topbar Capsule, plus copy-on-write worktree dependency cloning, `castrun doctor` environment diagnostics, and hardened overlay daemon locking.**

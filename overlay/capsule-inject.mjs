@@ -4,8 +4,8 @@
  * three-tier progressive disclosure:
  * - Tier 0: sleek topbar pill with tabular-nums, 2px micro-progress bar, 20s doneLatch, and acked failure dot
  * - Tier 1: idle-silent frosted single-line hover bubble
- * - Tier 2: click-stable 364px frosted popover with compact header, accordion inline reply (draft memory + replyTask RPC),
- *           364x76px Canvas miniature pixel-office stage (desks, lounge, gitcat, coffee machine), and deduplicated Run rows with hover inline actions
+ * - Tier 2: click-stable 368px frosted popover with compact header, accordion inline reply (draft memory + replyTask RPC),
+ *           368x112px Canvas miniature pixel-office stage (desks, lounge, gitcat, coffee machine, desk props), and deduplicated Run rows with hover inline actions
  */
 
 import { CAPSULE_SPRITES } from './capsule-sprites.mjs';
@@ -332,10 +332,10 @@ const STYLESHEET = `
   border-color: rgba(239, 68, 68, 0.45);
 }
 
-/* Tier 2: Click-Stable Popover (~364px) */
+/* Tier 2: Click-Stable Popover (368px) */
 .cr-popover {
   position: fixed;
-  width: 364px;
+  width: 368px;
   max-width: calc(100vw - 16px);
   border-radius: 11px;
   border: 1px solid var(--cr-popover-border);
@@ -673,7 +673,7 @@ const STYLESHEET = `
   flex-shrink: 0;
 }
 
-/* 364x76px Miniature Pixel-Office Canvas Stage */
+/* 368x112px Miniature Pixel-Office Canvas Stage */
 .cr-stage-wrap {
   display: flex;
   flex-direction: column;
@@ -683,16 +683,18 @@ const STYLESHEET = `
 .cr-stage {
   position: relative;
   width: 100%;
-  height: 76px;
-  min-height: 76px;
-  max-height: 76px;
+  height: 112px;
+  min-height: 112px;
+  max-height: 112px;
   padding: 0;
   overflow: hidden;
 }
 .cr-office-canvas {
   display: block;
   width: 100%;
-  height: 76px;
+  height: 112px;
+  min-height: 112px;
+  max-height: 112px;
   image-rendering: pixelated;
   image-rendering: crisp-edges;
   cursor: default;
@@ -709,15 +711,21 @@ const STYLESHEET = `
 .cr-stage.is-flash .cr-stage-flash {
   opacity: 1;
 }
+.cr-stage-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 10px 6px;
+}
 .cr-stage-overflow {
-  position: absolute;
-  top: 4px;
-  right: 6px;
   display: flex;
   align-items: center;
   gap: 4px;
-  pointer-events: none;
-  z-index: 2;
+  flex-shrink: 0;
+}
+.cr-stage-overflow:empty {
+  display: none;
 }
 .cr-stage-overflow-pill {
   display: inline-flex;
@@ -762,7 +770,8 @@ const STYLESHEET = `
   pointer-events: none;
 }
 .cr-stage-caption {
-  padding: 4px 11px 6px;
+  flex: 1;
+  min-width: 0;
   font-size: 10px;
   color: var(--cr-muted);
   white-space: nowrap;
@@ -1155,6 +1164,7 @@ export function buildInjectScript(initialOptions = {}) {
   let stageWrapEl = null;
   let stageEl = null;
   let officeCanvasEl = null;
+  let stageFooterEl = null;
   let stageOverflowEl = null;
   let stageHitLayerEl = null;
   let stageFlashEl = null;
@@ -1545,7 +1555,7 @@ export function buildInjectScript(initialOptions = {}) {
       detectHostTheme();
       const st = interactionCtrl.getState();
       if (st.tier2Open) {
-        positionFloatingEl(popoverEl, 364);
+        positionFloatingEl(popoverEl, 368);
       } else if (st.tier1Open) {
         positionFloatingEl(hoverBubbleEl, 300);
       }
@@ -2071,9 +2081,11 @@ export function buildInjectScript(initialOptions = {}) {
     const hitKey =
       hit && hit.kind === 'actor' && hit.actor
         ? 'actor:' + String(hit.actor.key || hit.actor.taskId || '')
-        : hit && hit.kind
-          ? String(hit.kind)
-          : '';
+        : hit && hit.kind === 'desk_prop'
+          ? 'desk_prop:' + String(hit.propId || '')
+          : hit && hit.kind
+            ? String(hit.kind)
+            : '';
     if (hitKey && hitKey !== lastHoverHitKey && tempStageCaption) {
       clearTempStageCaption();
     }
@@ -2081,6 +2093,10 @@ export function buildInjectScript(initialOptions = {}) {
     if (hit && hit.kind === 'actor' && hit.actor) {
       officeCanvasEl.style.cursor = 'pointer';
       hoverStageCaption = formatActorCaption(hit.actor);
+      refreshStageCaption();
+    } else if (hit && hit.kind === 'desk_prop') {
+      officeCanvasEl.style.cursor = 'pointer';
+      hoverStageCaption = t('desk_prop_hint');
       refreshStageCaption();
     } else if (hit && hit.kind === 'cat') {
       officeCanvasEl.style.cursor = 'pointer';
@@ -2121,7 +2137,12 @@ export function buildInjectScript(initialOptions = {}) {
     const pt = getCanvasLogicalPoint(ev);
     const hit = miniOfficeCtrl.handleClick(pt.x, pt.y);
     if (!stageEl || !hit) return;
-    if (hit.kind === 'cat') {
+    if (hit.kind === 'desk_prop') {
+      stageEl.setAttribute('data-last-action', 'desk_prop');
+      if (hit.propId) {
+        stageEl.setAttribute('data-last-prop', String(hit.propId));
+      }
+    } else if (hit.kind === 'cat') {
       stageEl.setAttribute('data-last-action', 'pet_cat');
     } else if (hit.kind === 'coffee') {
       stageEl.setAttribute('data-last-action', 'brew_coffee');
@@ -2156,21 +2177,25 @@ export function buildInjectScript(initialOptions = {}) {
     stageHitLayerEl = document.createElement('div');
     stageHitLayerEl.className = 'cr-stage-hit-layer';
 
-    stageOverflowEl = document.createElement('div');
-    stageOverflowEl.className = 'cr-stage-overflow';
-
     stageFlashEl = document.createElement('div');
     stageFlashEl.className = 'cr-stage-flash';
+
+    stageFooterEl = document.createElement('div');
+    stageFooterEl.className = 'cr-stage-footer';
 
     stageCaptionEl = document.createElement('div');
     stageCaptionEl.className = 'cr-stage-caption';
 
+    stageOverflowEl = document.createElement('div');
+    stageOverflowEl.className = 'cr-stage-overflow';
+
     stageEl.appendChild(officeCanvasEl);
     stageEl.appendChild(stageHitLayerEl);
-    stageEl.appendChild(stageOverflowEl);
     stageEl.appendChild(stageFlashEl);
+    stageFooterEl.appendChild(stageCaptionEl);
+    stageFooterEl.appendChild(stageOverflowEl);
     stageWrapEl.appendChild(stageEl);
-    stageWrapEl.appendChild(stageCaptionEl);
+    stageWrapEl.appendChild(stageFooterEl);
 
     miniOfficeCtrl = createMiniOfficeRenderer({
       canvas: officeCanvasEl,
@@ -2226,7 +2251,7 @@ export function buildInjectScript(initialOptions = {}) {
     defaultStageCaption = primaryActor ? formatActorCaption(primaryActor) : t('idle_office_hint');
     refreshStageCaption();
 
-    // Update top-right compact overflow badges
+    // Update compact overflow badges in footer right slot (outside canvas)
     stageOverflowEl.textContent = '';
     if (stageModel.overflowActiveCount > 0) {
       const pill = document.createElement('span');
@@ -2246,17 +2271,66 @@ export function buildInjectScript(initialOptions = {}) {
       pill.textContent = t('stage_more_done', { count: stageModel.overflowCompletedCount });
       stageOverflowEl.appendChild(pill);
     }
+    const hasOverflow =
+      stageModel.overflowActiveCount > 0 ||
+      stageModel.overflowQueuedCount > 0 ||
+      stageModel.overflowCompletedCount > 0;
+    stageOverflowEl.style.display = hasOverflow ? 'flex' : 'none';
+
+    miniOfficeCtrl.updateState(stageModel, {
+      completedTasks: vm.completedTasks,
+      justCompleted: Boolean(vm.justCompleted || vm.state === 'just_completed'),
+    });
+
+    const metrics =
+      miniOfficeCtrl && typeof miniOfficeCtrl.getLayoutMetrics === 'function'
+        ? miniOfficeCtrl.getLayoutMetrics()
+        : null;
+
+    const fallbackDesks = [
+      { x: 16, y: 32, w: 48, h: 46 },
+      { x: 80, y: 32, w: 48, h: 46 },
+      { x: 144, y: 32, w: 48, h: 46 },
+    ];
+    const fallbackLounge = [
+      { x: 272, y: 15, w: 16, h: 32 },
+      { x: 220, y: 50, w: 16, h: 32 },
+    ];
+    const fallbackCoffee = { x: 224, y: 32, w: 32, h: 32 };
+    const fallbackCat = { x: 334, y: 64, w: 28, h: 30 };
+    const fallbackDeskProps = [
+      { propId: 'desk-0-lamp', propKind: 'lamp', deskIndex: 0, x: 16, y: 39, w: 16, h: 16 },
+      { propId: 'desk-1-duck', propKind: 'duck', deskIndex: 1, x: 112, y: 39, w: 16, h: 16 },
+      { propId: 'desk-2-lucky-cat', propKind: 'lucky_cat', deskIndex: 2, x: 144, y: 39, w: 16, h: 16 },
+    ];
+
+    const deskRects = metrics && Array.isArray(metrics.desks) && metrics.desks.length > 0 ? metrics.desks : fallbackDesks;
+    const loungeActorRects =
+      metrics && Array.isArray(metrics.loungeActors) && metrics.loungeActors.length > 0
+        ? metrics.loungeActors
+        : null;
+    const loungeAnchorRects =
+      metrics && Array.isArray(metrics.loungeAnchors) && metrics.loungeAnchors.length > 0
+        ? metrics.loungeAnchors
+        : fallbackLounge;
+    const coffeeRect = metrics && metrics.coffeeBox ? metrics.coffeeBox : fallbackCoffee;
+    const catRect = metrics && metrics.catBox ? metrics.catBox : fallbackCat;
+    const deskPropRects =
+      metrics && Array.isArray(metrics.deskProps) && metrics.deskProps.length > 0
+        ? metrics.deskProps
+        : fallbackDeskProps;
 
     // Sync lightweight semantic interaction layer for MiniDOM & accessible testing
     stageHitLayerEl.textContent = '';
-    const deskAnchorXs = [16, 84, 152];
     for (let i = 0; i < stageModel.desks.length; i += 1) {
       const actor = stageModel.desks[i];
+      const slotIdx = typeof actor.slotIndex === 'number' ? actor.slotIndex : i;
+      const rect = deskRects[slotIdx] || deskRects[i] || fallbackDesks[i] || fallbackDesks[0];
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'cr-stage-hotspot cr-stage-actor';
       btn.setAttribute('data-slot-type', 'desk');
-      btn.setAttribute('data-slot-index', String(actor.slotIndex ?? i));
+      btn.setAttribute('data-slot-index', String(slotIdx));
       btn.setAttribute('data-actor-key', String(actor.key || ''));
       btn.setAttribute('data-run-id', String(actor.runId || ''));
       btn.setAttribute('data-task-id', String(actor.taskId || ''));
@@ -2264,10 +2338,10 @@ export function buildInjectScript(initialOptions = {}) {
       btn.setAttribute('data-role', String(actor.role || ''));
       btn.setAttribute('data-sprite-key', String(actor.spriteKey || ''));
       btn.setAttribute('data-action', 'open_panel');
-      btn.style.left = (deskAnchorXs[actor.slotIndex] ?? deskAnchorXs[i] ?? 16) + 'px';
-      btn.style.top = '18px';
-      btn.style.width = '48px';
-      btn.style.height = '48px';
+      btn.style.left = Math.round(rect.x) + 'px';
+      btn.style.top = Math.round(rect.y) + 'px';
+      btn.style.width = Math.round(rect.w || 48) + 'px';
+      btn.style.height = Math.round(rect.h || 46) + 'px';
       btn.addEventListener('mouseenter', () => applyStageHoverHit({ kind: 'actor', actor }));
       btn.addEventListener('mouseleave', onOfficeMouseLeave);
       btn.addEventListener('click', (ev) => {
@@ -2281,6 +2355,10 @@ export function buildInjectScript(initialOptions = {}) {
 
     for (let i = 0; i < stageModel.lounge.length; i += 1) {
       const actor = stageModel.lounge[i];
+      const liveRect = loungeActorRects
+        ? loungeActorRects.find((item) => item && item.key === actor.key) || loungeActorRects[i]
+        : null;
+      const rect = liveRect || loungeAnchorRects[i] || fallbackLounge[i] || fallbackLounge[0];
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'cr-stage-hotspot cr-stage-actor';
@@ -2293,10 +2371,10 @@ export function buildInjectScript(initialOptions = {}) {
       btn.setAttribute('data-role', String(actor.role || ''));
       btn.setAttribute('data-sprite-key', String(actor.spriteKey || ''));
       btn.setAttribute('data-action', 'startle');
-      btn.style.left = (i === 0 ? 264 : 294) + 'px';
-      btn.style.top = '31px';
-      btn.style.width = '20px';
-      btn.style.height = '36px';
+      btn.style.left = Math.round(rect.x) + 'px';
+      btn.style.top = Math.round(rect.y) + 'px';
+      btn.style.width = Math.round(rect.w || 16) + 'px';
+      btn.style.height = Math.round(rect.h || 32) + 'px';
       btn.addEventListener('mouseenter', () => applyStageHoverHit({ kind: 'actor', actor }));
       btn.addEventListener('mouseleave', onOfficeMouseLeave);
       btn.addEventListener('click', (ev) => {
@@ -2309,14 +2387,43 @@ export function buildInjectScript(initialOptions = {}) {
       stageHitLayerEl.appendChild(btn);
     }
 
+    for (let i = 0; i < deskPropRects.length; i += 1) {
+      const prop = deskPropRects[i];
+      const propBtn = document.createElement('button');
+      propBtn.type = 'button';
+      propBtn.className = 'cr-stage-hotspot cr-stage-desk-prop';
+      propBtn.setAttribute('data-hotspot', 'desk_prop');
+      propBtn.setAttribute('data-prop-id', String(prop.propId || ''));
+      propBtn.setAttribute('data-prop-kind', String(prop.propKind || ''));
+      propBtn.style.left = Math.round(prop.x) + 'px';
+      propBtn.style.top = Math.round(prop.y) + 'px';
+      propBtn.style.width = Math.round(prop.w || 16) + 'px';
+      propBtn.style.height = Math.round(prop.h || 16) + 'px';
+      propBtn.addEventListener('mouseenter', () =>
+        applyStageHoverHit({ kind: 'desk_prop', propId: prop.propId, propKind: prop.propKind })
+      );
+      propBtn.addEventListener('mouseleave', onOfficeMouseLeave);
+      propBtn.addEventListener('click', (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        stageEl.setAttribute('data-last-action', 'desk_prop');
+        if (prop.propId) {
+          stageEl.setAttribute('data-last-prop', String(prop.propId));
+        }
+        if (miniOfficeCtrl && typeof miniOfficeCtrl.triggerDeskProp === 'function') {
+          miniOfficeCtrl.triggerDeskProp(prop.propId);
+        }
+      });
+      stageHitLayerEl.appendChild(propBtn);
+    }
+
     const coffeeBtn = document.createElement('button');
     coffeeBtn.type = 'button';
     coffeeBtn.className = 'cr-stage-hotspot cr-stage-coffee';
     coffeeBtn.setAttribute('data-hotspot', 'coffee');
-    coffeeBtn.style.left = '234px';
-    coffeeBtn.style.top = '24px';
-    coffeeBtn.style.width = '22px';
-    coffeeBtn.style.height = '30px';
+    coffeeBtn.style.left = Math.round(coffeeRect.x) + 'px';
+    coffeeBtn.style.top = Math.round(coffeeRect.y) + 'px';
+    coffeeBtn.style.width = Math.round(coffeeRect.w || 32) + 'px';
+    coffeeBtn.style.height = Math.round(coffeeRect.h || 32) + 'px';
     coffeeBtn.addEventListener('mouseenter', () => applyStageHoverHit({ kind: 'coffee' }));
     coffeeBtn.addEventListener('mouseleave', onOfficeMouseLeave);
     coffeeBtn.addEventListener('click', (ev) => {
@@ -2332,10 +2439,10 @@ export function buildInjectScript(initialOptions = {}) {
     catBtn.type = 'button';
     catBtn.className = 'cr-stage-hotspot cr-stage-cat';
     catBtn.setAttribute('data-hotspot', 'cat');
-    catBtn.style.left = '325px';
-    catBtn.style.top = '36px';
-    catBtn.style.width = '32px';
-    catBtn.style.height = '30px';
+    catBtn.style.left = Math.round(catRect.x) + 'px';
+    catBtn.style.top = Math.round(catRect.y) + 'px';
+    catBtn.style.width = Math.round(catRect.w || 28) + 'px';
+    catBtn.style.height = Math.round(catRect.h || 30) + 'px';
     catBtn.addEventListener('mouseenter', () => applyStageHoverHit({ kind: 'cat' }));
     catBtn.addEventListener('mouseleave', onOfficeMouseLeave);
     catBtn.addEventListener('click', (ev) => {
@@ -2347,10 +2454,6 @@ export function buildInjectScript(initialOptions = {}) {
     });
     stageHitLayerEl.appendChild(catBtn);
 
-    miniOfficeCtrl.updateState(stageModel, {
-      completedTasks: vm.completedTasks,
-      justCompleted: Boolean(vm.justCompleted || vm.state === 'just_completed'),
-    });
     miniOfficeCtrl.start();
     stageEl.setAttribute('data-running', motionMode === 'static' ? 'static' : 'true');
   }
@@ -2390,6 +2493,7 @@ export function buildInjectScript(initialOptions = {}) {
     stageWrapEl = null;
     stageEl = null;
     officeCanvasEl = null;
+    stageFooterEl = null;
     stageOverflowEl = null;
     stageHitLayerEl = null;
     stageFlashEl = null;
@@ -2710,7 +2814,7 @@ export function buildInjectScript(initialOptions = {}) {
       popoverEl.appendChild(niSection);
     }
 
-    // 3. 364x76px Miniature Pixel-Office Canvas Stage (persisted across polling updates)
+    // 3. 368x112px Miniature Pixel-Office Canvas Stage (persisted across polling updates)
     if (vm.hover.showMiniOffice !== false) {
       const stageWrap = ensureMiniOfficeStage();
       popoverEl.appendChild(stageWrap);
@@ -2893,7 +2997,7 @@ export function buildInjectScript(initialOptions = {}) {
     popoverEl.appendChild(runsBox);
 
     popoverEl.classList.add('is-open');
-    positionFloatingEl(popoverEl, 364);
+    positionFloatingEl(popoverEl, 368);
 
     if (restoreInputEl && typeof restoreInputEl.focus === 'function') {
       try {
@@ -2978,7 +3082,7 @@ export function buildInjectScript(initialOptions = {}) {
     }
     const st = interactionCtrl.getState();
     if (st.tier2Open) {
-      positionFloatingEl(popoverEl, 364);
+      positionFloatingEl(popoverEl, 368);
     } else if (st.tier1Open) {
       positionFloatingEl(hoverBubbleEl, 300);
     }
@@ -3712,7 +3816,7 @@ export function buildInjectScript(initialOptions = {}) {
         detectHostTheme();
         const st = interactionCtrl.getState();
         if (st.tier2Open) {
-          positionFloatingEl(popoverEl, 364);
+          positionFloatingEl(popoverEl, 368);
         } else if (st.tier1Open) {
           positionFloatingEl(hoverBubbleEl, 300);
         }

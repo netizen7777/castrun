@@ -569,8 +569,8 @@ test('buildInjectScript produces valid JS with Shadow DOM, hooks, coexistence, R
   assert.match(script, new RegExp(UNMOUNT_HOOK_NAME));
   assert.match(script, new RegExp(REPLY_RESULT_HOOK_NAME));
   assert.match(script, /attachShadow/);
-  assert.match(script, /364px/);
-  assert.match(script, /56px/);
+  assert.match(script, /368px/);
+  assert.match(script, /112px/);
   assert.match(script, /完整面板 ↗/);
   assert.match(script, /已复制/);
   assert.equal(script.includes('createPixelAgentSvg'), false, 'legacy 7x8 block sprite helper must be removed');
@@ -1847,7 +1847,7 @@ test('buildInjectScript renders amber breathing dot, respects reduced_motion, av
   }
 });
 
-test('CAPSULE_SPRITES contains all 39 frozen PNG data URIs', () => {
+test('CAPSULE_SPRITES contains all 61 frozen PNG data URIs', () => {
   assert.equal(Object.isFrozen(CAPSULE_SPRITES), true);
   const expectedKeys = [
     'scout', 'planner', 'builder', 'qa', 'chief', 'reviewer', 'gitcat',
@@ -1861,6 +1861,13 @@ test('CAPSULE_SPRITES contains all 39 frozen PNG data URIs', () => {
     'coffee_machine_1', 'coffee_machine_2', 'coffee_machine_3',
     'window_day', 'window_night', 'desk_lamp_off', 'desk_lamp_on',
     'plant', 'sofa_front',
+    'ergo_chair_back', 'ergo_chair_exec_back',
+    'monitor_portrait_off', 'monitor_portrait_on_1', 'monitor_portrait_on_2', 'monitor_portrait_on_3',
+    'macbook_silver_closed', 'macbook_silver_on_1', 'macbook_silver_on_2',
+    'macbook_gray_closed', 'macbook_gray_on_1', 'macbook_gray_on_2',
+    'desk_duck', 'desk_lucky_cat', 'desk_succulent', 'desk_books',
+    'coffee_table', 'coffee_cup', 'cat_tree',
+    'whiteboard', 'clock', 'small_painting',
   ];
   assert.deepEqual(Object.keys(CAPSULE_SPRITES), expectedKeys);
   for (const key of expectedKeys) {
@@ -2574,7 +2581,7 @@ test('Topbar Capsule v2 Tier 2: click stability, accordion inline reply, draft p
   }
 });
 
-test('Topbar Capsule v2 Stage & Deduplicated Run List: 364x76 canvas mini-office, overflow badges, hotspots, run hover link, stop on close, Diff/Handoff/Kill-lock', () => {
+test('Topbar Capsule v2 Stage & Deduplicated Run List: 368x112 canvas mini-office, footer overflow badges, desk_prop & hotspots, run hover link, stop on close, Diff/Handoff/Kill-lock', () => {
   const script = buildInjectScript({
     origin: 'cursor',
     snapshot: {
@@ -2674,6 +2681,46 @@ test('Topbar Capsule v2 Stage & Deduplicated Run List: 364x76 canvas mini-office
 
   const { MockNode, doc, win } = createMiniDom();
   doc.createElementNS = (_ns, tag) => new MockNode(tag);
+  const canvasDrawCalls = [];
+  const origCreateElement = doc.createElement;
+  doc.createElement = (tag) => {
+    const node = origCreateElement(tag);
+    if (String(tag).toLowerCase() === 'canvas') {
+      const fakeCtx = {
+        imageSmoothingEnabled: true,
+        fillStyle: '',
+        strokeStyle: '',
+        globalAlpha: 1,
+        font: '',
+        textAlign: '',
+        textBaseline: '',
+        lineWidth: 1,
+        save() {},
+        restore() {},
+        scale() {},
+        translate() {},
+        clearRect(...args) { canvasDrawCalls.push(['clearRect', ...args]); },
+        fillRect(...args) { canvasDrawCalls.push(['fillRect', ...args]); },
+        strokeRect() {},
+        beginPath() {},
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        arc() {},
+        ellipse() {},
+        roundRect() {},
+        fill() {},
+        stroke() {},
+        fillText() {},
+        measureText: (t) => ({ width: String(t || '').length * 6 }),
+        drawImage() {},
+        createLinearGradient: () => ({ addColorStop() {} }),
+        createRadialGradient: () => ({ addColorStop() {} }),
+      };
+      node.getContext = (kind) => (kind === '2d' ? fakeCtx : null);
+    }
+    return node;
+  };
   const crumb = new MockNode('a');
   crumb.setAttribute('data-testid', 'breadcrumb-segment');
   crumb.textContent = 'sample-app';
@@ -2737,15 +2784,24 @@ test('Topbar Capsule v2 Stage & Deduplicated Run List: 364x76 canvas mini-office
     assert.equal(findAllByClass(popoverEl, 'cr-actor-glow').length, 0, 'legacy blurred round badge glow must be removed');
     assert.equal(findAllByClass(popoverEl, 'cr-gitcat-btn').length, 0, 'legacy DOM gitcat button must be removed');
 
-    // New 364x76 Canvas miniature pixel-office stage is mounted and running
+    // New 368x112 Canvas miniature pixel-office stage is mounted and running
     const stageEl = findAllByClass(popoverEl, 'cr-stage')[0];
+    const stageFooterEl = findAllByClass(popoverEl, 'cr-stage-footer')[0];
+    const stageOverflowEl = findAllByClass(popoverEl, 'cr-stage-overflow')[0];
     const canvasEl = findAllByClass(popoverEl, 'cr-office-canvas')[0];
-    assert.ok(stageEl && canvasEl, 'canvas mini-office stage must exist');
+    assert.ok(stageEl && stageFooterEl && stageOverflowEl && canvasEl, 'canvas mini-office stage and footer must exist');
     assert.equal(stageEl.getAttribute('data-stage-mode'), 'canvas-mini-office');
-    assert.equal(canvasEl.width, 364);
-    assert.equal(canvasEl.height, 76);
+    assert.equal(canvasEl.width, 368);
+    assert.equal(canvasEl.height, 112);
     assert.equal(stageEl.getAttribute('data-running'), 'true');
     assert.equal(rafQueue.size, 1, 'opening popover should start canvas rAF loop');
+    assert.ok(canvasDrawCalls.length > 0, 'full injected script must render 368x112 canvas without missing closures');
+
+    // Pure canvas guarantee: .cr-stage-overflow lives inside .cr-stage-footer and NOT inside .cr-stage
+    assert.equal(findAllByClass(stageEl, 'cr-stage-overflow').length, 0, '.cr-stage must not contain .cr-stage-overflow');
+    assert.equal(findAllByClass(stageFooterEl, 'cr-stage-overflow').length, 1, '.cr-stage-footer must contain .cr-stage-overflow');
+    assert.equal(findAllByClass(stageFooterEl, 'cr-stage-caption').length, 1, '.cr-stage-footer must contain .cr-stage-caption');
+    assert.equal(stageOverflowEl.style.display, 'flex');
 
     // Overflow badges accurately reflect trimmed tasks (4 running -> 3 desks +1, 3 queued -> 1 rep +2, 2 done -> 1 rep +1)
     assert.equal(stageEl.getAttribute('data-desk-count'), '3');
@@ -2753,18 +2809,45 @@ test('Topbar Capsule v2 Stage & Deduplicated Run List: 364x76 canvas mini-office
     assert.equal(stageEl.getAttribute('data-overflow-active'), '1');
     assert.equal(stageEl.getAttribute('data-overflow-queued'), '2');
     assert.equal(stageEl.getAttribute('data-overflow-done'), '1');
-    const overflowTexts = findAllByClass(popoverEl, 'cr-stage-overflow-pill').map((n) => n.textContent);
+    const overflowTexts = findAllByClass(stageFooterEl, 'cr-stage-overflow-pill').map((n) => n.textContent);
     assert.deepEqual(overflowTexts, ['+1 活跃', '+2 排队', '✓1 已完']);
 
-    // Hovering desk actor updates caption
-    const captionEl = findAllByClass(popoverEl, 'cr-stage-caption')[0];
+    // Hovering desk actor updates caption and coordinates match 368x112 grid
+    const captionEl = findAllByClass(stageFooterEl, 'cr-stage-caption')[0];
     const hotspots = findAllByClass(popoverEl, 'cr-stage-actor');
     const deskActorBtn = hotspots.find((b) => b.getAttribute('data-slot-type') === 'desk');
     assert.ok(deskActorBtn && captionEl);
+    assert.equal(deskActorBtn.style.left, '16px');
+    assert.equal(deskActorBtn.style.top, '32px');
     deskActorBtn.dispatch('mouseenter');
     assert.ok(captionEl.textContent.includes('Scanning overlay modules'));
     assert.ok(captionEl.textContent.includes('antigravity'));
     deskActorBtn.dispatch('mouseleave');
+
+    // Desk prop hotspots and direct canvas coordinate click trigger desk_prop easter eggs
+    const deskPropHotspots = findAllByClass(popoverEl, 'cr-stage-desk-prop');
+    assert.equal(deskPropHotspots.length, 3, 'three desk props should have synced hotspots');
+    const lampHotspot = deskPropHotspots.find((b) => b.getAttribute('data-prop-kind') === 'lamp');
+    const duckHotspot = deskPropHotspots.find((b) => b.getAttribute('data-prop-kind') === 'duck');
+    assert.ok(lampHotspot && duckHotspot);
+    assert.equal(lampHotspot.style.left, '16px');
+    assert.equal(lampHotspot.style.top, '39px');
+    lampHotspot.dispatch('mouseenter');
+    assert.equal(canvasEl.style.cursor, 'pointer');
+    assert.ok(captionEl.textContent.includes('桌面小摆件'));
+    lampHotspot.dispatch('click');
+    assert.equal(stageEl.getAttribute('data-last-action'), 'desk_prop');
+    assert.equal(stageEl.getAttribute('data-last-prop'), 'desk-0-lamp');
+    assert.ok(captionEl.textContent.includes('台灯'));
+    // Direct click on duck coordinates (112..128, 39..55) through canvas event handler
+    canvasEl.dispatch('mousemove', { officeX: 118, officeY: 45 });
+    assert.equal(canvasEl.style.cursor, 'pointer');
+    assert.ok(captionEl.textContent.includes('桌面小摆件'));
+    canvasEl.dispatch('click', { officeX: 118, officeY: 45 });
+    assert.equal(stageEl.getAttribute('data-last-action'), 'desk_prop');
+    assert.equal(stageEl.getAttribute('data-last-prop'), 'desk-1-duck');
+    assert.ok(captionEl.textContent.includes('小黄鸭'));
+    canvasEl.dispatch('mouseleave');
 
     // Hovering then clicking lounge slacker actor does NOT open panel and shows startle caption above hover caption
     const loungeActorBtn = hotspots.find((b) => b.getAttribute('data-slot-type') === 'lounge');
@@ -2859,6 +2942,55 @@ test('Topbar Capsule v2 Stage & Deduplicated Run List: 364x76 canvas mini-office
     assert.equal(rpcCalls[3].runId, 'r-cur');
     assert.equal(rpcCalls[3].tab, 'diff');
     assert.equal(rpcCalls[3].projectLabel, 'sample-app');
+
+    // Reopen popover, then update to zero-overflow snapshot -> hides .cr-stage-overflow so caption takes full width
+    advance(300);
+    triggerBtn.dispatch('click');
+    assert.equal(popoverEl.classList.contains('is-open'), true);
+    win[UPDATE_HOOK_NAME]({
+      snapshot: {
+        origin: 'cursor',
+        active_count: 1,
+        running_tasks: 1,
+        queued_tasks: 0,
+        completed_tasks: 0,
+        total_tasks: 1,
+        elapsed_seconds: 70,
+        mini_office_agents: [
+          {
+            key: 'r-cur:t-1',
+            run_id: 'r-cur',
+            task_id: 't-1',
+            role: 'scout',
+            worker: 'antigravity',
+            status: 'running',
+            latest_title: 'Single active task',
+          },
+        ],
+        runs: [
+          {
+            run_id: 'r-cur',
+            run_name: 'Overlay v2',
+            status: 'running',
+            completed_count: 0,
+            task_count: 1,
+            elapsed_seconds: 70,
+          },
+        ],
+      },
+      config: { enabled: true, appearance: { language: 'en' } },
+    });
+    const updatedOverflowEl = findAllByClass(popoverEl, 'cr-stage-overflow')[0];
+    assert.ok(updatedOverflowEl);
+    assert.equal(updatedOverflowEl.children.length, 0);
+    assert.equal(updatedOverflowEl.style.display, 'none', 'empty overflow container must hide');
+    // Verify English desk_prop copy after hot locale switch
+    const updatedCanvasEl = findAllByClass(popoverEl, 'cr-office-canvas')[0];
+    const updatedCaptionEl = findAllByClass(popoverEl, 'cr-stage-caption')[0];
+    updatedCanvasEl.dispatch('click', { officeX: 150, officeY: 45 });
+    assert.equal(stageEl.getAttribute('data-last-action'), 'desk_prop');
+    assert.equal(stageEl.getAttribute('data-last-prop'), 'desk-2-lucky-cat');
+    assert.ok(updatedCaptionEl.textContent.includes('Lucky cat'));
 
     win[UNMOUNT_HOOK_NAME]();
     assert.equal(rafQueue.size, 0);
