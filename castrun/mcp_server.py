@@ -29,7 +29,7 @@ from .monitor_config import (
     reset_monitor_config,
     save_monitor_config,
 )
-from .origin import normalize_origin, resolve_origin
+from .origin import is_antigravity_ide, normalize_origin, resolve_origin
 from .overlay_hosts import (
     OverlayOwnerLeaseKeeper,
     authorize_overlay_host,
@@ -137,14 +137,25 @@ def _tool_definitions() -> list[Any]:
     }
     app_only_meta = {"ui": {"visibility": ["app"]}}
 
+    open_monitor_description = (
+        "Open the CastRun side-pane MCP App inside the Agent panel. "
+        "In Antigravity IDE, do NOT call this tool automatically after starting a castrun task "
+        "because the editor-tab CastRun Monitor opens automatically; only call this when the user "
+        "explicitly asks to open the Agent side-pane plugin monitor."
+        if is_antigravity_ide()
+        else (
+            "Open the live CastRun side-pane / full-page monitor to watch "
+            "CodeBuddy, Cursor, and Antigravity worker timelines, diffs, and logs. "
+            "In Antigravity IDE, prefer the editor-tab CastRun Monitor opened automatically by "
+            "`castrun run` instead of calling this tool."
+        )
+    )
+
     return [
         types.Tool(
             name="open_monitor",
             title="CastRun",
-            description=(
-                "Open the live CastRun side-pane / full-page monitor to watch "
-                "CodeBuddy, Cursor, and Antigravity worker timelines, diffs, and logs."
-            ),
+            description=open_monitor_description,
             inputSchema={
                 "type": "object",
                 "properties": {

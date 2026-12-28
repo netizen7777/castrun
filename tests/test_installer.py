@@ -613,6 +613,8 @@ def test_install_ide_extension_all_single_and_missing_error(tmp_path: Path) -> N
 
     def fake_run(cmd, **kwargs):
         ran.append(list(cmd))
+        if "--list-extensions" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "netizen7777.castrun-ide\n", "")
         return subprocess.CompletedProcess(cmd, 0, "installed", "")
 
     def fake_resolve(ide: str) -> str | None:
@@ -626,12 +628,52 @@ def test_install_ide_extension_all_single_and_missing_error(tmp_path: Path) -> N
     assert len(res_all["installed"]) == 1
     assert res_all["installed"][0]["ide"] == "cursor"
     assert len(res_all["skipped"]) == 3
-    assert ran == [["/fake/bin/cursor", "--install-extension", str(vsix.resolve()), "--force"]]
+    assert ran == [
+        ["/fake/bin/cursor", "--list-extensions"],
+        ["/fake/bin/cursor", "--install-extension", str(vsix.resolve()), "--force"],
+    ]
 
     with patch("castrun.installer._resolve_ide_cli", return_value=None):
         with pytest.raises(installer.InstallerError) as exc_info:
             installer.install_ide_extension("antigravity", release_dir=rel_dir)
     assert str(vsix.resolve()) in str(exc_info.value)
+
+
+def test_install_ide_extension_uninstalls_legacy_duplicate_publisher(tmp_path: Path) -> None:
+    rel_dir = tmp_path / "release"
+    (rel_dir / "ide-extension").mkdir(parents=True)
+    vsix = rel_dir / "ide-extension" / "castrun-ide-1.1.0.vsix"
+    with zipfile.ZipFile(vsix, "w") as zf:
+        zf.writestr(
+            "extension/package.json",
+            json.dumps({"name": "castrun-ide", "publisher": "netizen7777", "version": "1.1.0"}),
+        )
+
+    ran: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        ran.append(list(cmd))
+        if "--list-extensions" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "other.unrelated-ext\nlegacy-pub.castrun-ide\nnetizen7777.castrun-ide\n",
+                "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    with (
+        patch("castrun.installer._resolve_ide_cli", return_value="/fake/bin/antigravity-ide"),
+        patch("castrun.installer.subprocess.run", side_effect=fake_run),
+    ):
+        res = installer.install_ide_extension("antigravity", release_dir=rel_dir)
+
+    assert ran == [
+        ["/fake/bin/antigravity-ide", "--list-extensions"],
+        ["/fake/bin/antigravity-ide", "--uninstall-extension", "legacy-pub.castrun-ide"],
+        ["/fake/bin/antigravity-ide", "--install-extension", str(vsix.resolve()), "--force"],
+    ]
+    assert res["installed"][0]["uninstalled_legacy"] == ["legacy-pub.castrun-ide"]
 
 
 def test_uninstall_runtime_preserves_data_and_purge_removes_all(tmp_path: Path) -> None:

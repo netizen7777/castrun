@@ -154,72 +154,78 @@ async function refreshOnce(): Promise<void> {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  stopping = null;
   setExtLocale(resolveExtLocale('auto', vscode.env.language));
   const settings = readSettings();
   effectiveOrigin = resolveEffectiveOrigin(settings);
-  replaceBridge(settings, effectiveOrigin);
-  statusBar = new StatusBarController(vscode);
-  statusBar.show();
-  panel = new MonitorPanelController({
-    vscode,
-    context,
-    getBridge: () => {
-      if (!bridge) throw new Error('bridge disposed');
-      return bridge;
-    },
-    getOpenFileColumn: () => cachedOpenFileColumn ?? readSettings().openFileColumn,
-    onConfigPatched: (config) => {
-      const lang = extractConfigLanguage(config);
-      if (lang !== undefined) {
-        setExtLocale(resolveExtLocale(lang, vscode.env.language));
-      }
-      scheduleRefresh();
-    },
-  });
-  replaceWatcher(settings.homeDir, effectiveOrigin);
-
-  context.subscriptions.push(
-    vscode.commands.registerCommand('castrun.openMonitor', () => panel?.openMonitor(false)),
-    vscode.commands.registerCommand('castrun.openMonitorBeside', () => panel?.openMonitor(true)),
-    vscode.commands.registerCommand('castrun.openSettings', async () => {
-      await panel?.openMonitor(false);
-      panel?.postHostCommand({type: 'openSettings'});
-    }),
-    vscode.window.registerUriHandler({
-      handleUri: async (uri) => {
-        const parsed = parseMonitorUri(uri);
-        if (!parsed) return;
-        await panel?.openMonitor(false);
-        if (parsed.runId) {
-          panel?.postHostCommand(
-            parsed.taskId
-              ? {type: 'focusRun', runId: parsed.runId, taskId: parsed.taskId}
-              : {type: 'focusRun', runId: parsed.runId},
-          );
-        }
-        if (parsed.openSettings) {
-          panel?.postHostCommand({type: 'openSettings'});
-        }
+  try {
+    panel = new MonitorPanelController({
+      vscode,
+      context,
+      getBridge: () => {
+        if (!bridge) throw new Error('bridge disposed');
+        return bridge;
       },
-    }),
-    vscode.workspace.onDidChangeConfiguration((event) => {
-      const homeChanged = event.affectsConfiguration('castrun.homeDir');
-      const originChanged = event.affectsConfiguration('castrun.origin');
-      const bridgeChanged = event.affectsConfiguration('castrun.repoPath')
-        || event.affectsConfiguration('castrun.pythonPath')
-        || homeChanged
-        || originChanged;
-      if (!bridgeChanged) return;
-      const next = readSettings();
-      effectiveOrigin = resolveEffectiveOrigin(next);
-      replaceBridge(next, effectiveOrigin);
-      if (homeChanged || originChanged) replaceWatcher(next.homeDir, effectiveOrigin);
-      scheduleRefresh();
-    }),
-    {dispose: () => { void deactivate(); }},
-  );
+      getOpenFileColumn: () => cachedOpenFileColumn ?? readSettings().openFileColumn,
+      onConfigPatched: (config) => {
+        const lang = extractConfigLanguage(config);
+        if (lang !== undefined) {
+          setExtLocale(resolveExtLocale(lang, vscode.env.language));
+        }
+        scheduleRefresh();
+      },
+    });
+    replaceBridge(settings, effectiveOrigin);
+    statusBar = new StatusBarController(vscode);
+    replaceWatcher(settings.homeDir, effectiveOrigin);
 
-  scheduleRefresh();
+    context.subscriptions.push(
+      vscode.commands.registerCommand('castrun.openMonitor', () => panel?.openMonitor(false)),
+      vscode.commands.registerCommand('castrun.openMonitorBeside', () => panel?.openMonitor(true)),
+      vscode.commands.registerCommand('castrun.openSettings', async () => {
+        await panel?.openMonitor(false);
+        panel?.postHostCommand({type: 'openSettings'});
+      }),
+      vscode.window.registerUriHandler({
+        handleUri: async (uri) => {
+          const parsed = parseMonitorUri(uri);
+          if (!parsed) return;
+          await panel?.openMonitor(false);
+          if (parsed.runId) {
+            panel?.postHostCommand(
+              parsed.taskId
+                ? {type: 'focusRun', runId: parsed.runId, taskId: parsed.taskId}
+                : {type: 'focusRun', runId: parsed.runId},
+            );
+          }
+          if (parsed.openSettings) {
+            panel?.postHostCommand({type: 'openSettings'});
+          }
+        },
+      }),
+      vscode.workspace.onDidChangeConfiguration((event) => {
+        const homeChanged = event.affectsConfiguration('castrun.homeDir');
+        const originChanged = event.affectsConfiguration('castrun.origin');
+        const bridgeChanged = event.affectsConfiguration('castrun.repoPath')
+          || event.affectsConfiguration('castrun.pythonPath')
+          || homeChanged
+          || originChanged;
+        if (!bridgeChanged) return;
+        const next = readSettings();
+        effectiveOrigin = resolveEffectiveOrigin(next);
+        replaceBridge(next, effectiveOrigin);
+        if (homeChanged || originChanged) replaceWatcher(next.homeDir, effectiveOrigin);
+        scheduleRefresh();
+      }),
+      {dispose: () => { void deactivate(); }},
+    );
+
+    statusBar.show();
+    scheduleRefresh();
+  } catch (err) {
+    void deactivate();
+    throw err;
+  }
 }
 
 export function deactivate(): Promise<void> {

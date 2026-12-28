@@ -5,13 +5,36 @@
 ## 1. 任务拆分与上下文切片
 
 1. **单任务粒度**：单个任务 `owned_paths` 控制在 **≤ 6 项**、单一技术栈 / 单一职责；禁止将多个独立 Task 或「装依赖 + 跨端重构」塞进同一任务，优先用 `depends_on` 串联或 `worktree` 并行。
-2. **上下文切片**：上游 `spec` + `plan` 合计超过 **25 KB** 时，必须按任务切出 **≤ 5 KB** 的 `task-<id>-brief.md`（只含目标文件、接口契约、精确改动点、验收命令），在 `context_files` 中仅传对应 Brief。
+2. **上下文切片与落盘位置**：上游 `spec` + `plan` 合计超过 **25 KB** 时，必须按任务切出 **≤ 5 KB** 的 `task-<id>-brief.md`（只含目标文件、接口契约、精确改动点、验收命令），在 `context_files` 中仅传对应 Brief。
+   - **安全落盘约束**：手工编写的 `plan.json` 与切分出的 `task-<id>-brief.md` 必须放到 `~/.castrun/plans/<origin>/<slug>/`（或业务仓库目录内）；**严禁**放进 `~/.gemini/`、`~/.claude/`、`~/.cursor/`、`~/.codex/`、`~/.codebuddy/` 等受保护客户端目录（包括其 `brain/`、`scratch/` 等子目录），否则会在 `preview` / `run` 阶段被安全路径护栏拦截。
 3. **边界声明与局部定向 `verify_cmd`**：显式区分 `write_repos`（可写）与 `read_repos`（只读挂载并在事后审计），尽量声明 `owned_paths` 与 `verify_cmd`：
    - 局部白名单子任务只跑与改动直接相关的定向单测 / 文件级 lint，**避免**全仓 `pnpm lint`、`eslint .` 或无参数全仓 `pytest` 撞上白名单外旧债（全仓回归收口到末尾汇总任务）。
    - Python 项目存在 `.venv` 时优先用 `.venv/bin/python -m pytest <具体测试文件>`，避免裸调系统 `pytest`/`python3` 缺依赖或漏 `sys.path`；`cd <subpath>` 后切勿在后续路径中重复拼接 `<subpath>/`。
-4. **隔离与分档**：
+4. **隔离与分档（严禁抄旧计划硬编码 `model`）**：
    - 单写默认 `isolation: "direct"`；≥ 2 个并行任务写同一仓库自动升级 `worktree`。
-   - 按复杂度指定 `profile`：`fast`（常规施工，默认）、`balanced`（中等复杂度）、`strong`（高难攻关/疑难排查）。
+   - 按复杂度指定 `profile`：`fast`（常规施工，默认）、`balanced`（中等复杂度）、`strong`（高难攻关/疑难排查），或使用 `role` 预设。
+   - **禁止硬编码 `model`（常规情况也省略 `worker`）**：让调度器依据 `~/.castrun/config.json` 中各档位模型池与实时配额动态路由。参考仓库旧 `*-plan.json` 时**严禁照抄其中的 `model` / `worker` 字段**；仅在用户明确要求临时指定某模型或跨赛道破例时，才显式填写 `model` / `worker`。
+   - 最小 `plan.json` 任务骨架（按需补充 `depends_on`、`read_repos`、`role`、`timeout_seconds`）：
+     ```json
+     {
+       "run_name": "feature-short-slug",
+       "tasks": [
+         {
+           "id": "t1-module-a",
+           "workspace": "/abs/path/or/alias",
+           "write_repos": ["/abs/path/to/repo"],
+           "profile": "balanced",
+           "isolation": "direct",
+           "owned_paths": ["src/module_a"],
+           "context_files": ["~/.castrun/plans/<origin>/<slug>/task-t1-brief.md"],
+           "depends_on": [],
+           "verify_cmd": "pytest tests/test_module_a.py",
+           "verify_strict": true,
+           "prompt": "按附带 brief 实现模块 A，仅改 owned_paths 内文件并跑通验收命令。"
+         }
+       ]
+     }
+     ```
 
 ### 计划内按需挂载 QA（可选）
 
@@ -35,7 +58,7 @@
    ```bash
    castrun preview <plan.json> --refresh-quota [--probe]
    ```
-   完整展示分配表（任务 ID、工作区与可写仓库、赛道、隔离模式、Worker/模型、额度状态、验收命令）。`preview`（可选 `--probe`）与 `run`/`resume-run` 会自动硬拦截缺失命令、缺失路径可执行文件、不存在的 `cd` 目录与无效 `package.json` script（返回退出码 **`2`**）；仅在任务自身会创建环境/安装工具时才使用 `--ignore-preflight`。若提示粒度过大或上下文超限，先拆细再重跑 `preview`。**必须等用户明确回复「开跑」后再执行 `run`**。
+   完整展示分配表（任务 ID、工作区与可写仓库、赛道、隔离模式、Worker/模型、额度状态、验收命令）。`preview`（可选 `--probe`）与 `run`/`resume-run` 会自动硬拦截受保护敏感路径（如 `~/.gemini/` 下的 `context_files`）、缺失命令、缺失路径可执行文件、不存在的 `cd` 目录与无效 `package.json` script（返回退出码 **`2`**）；仅在任务自身会创建环境/安装工具时才使用 `--ignore-preflight`。若提示粒度过大或上下文超限，先拆细再重跑 `preview`。**必须等用户明确回复「开跑」后再执行 `run`**。
 3. **派发执行（强制 `--detach` 规则）**：
    - `preview` 提示上下文偏大或预计耗时 > 2 分钟时，**必须** `--detach` 后台执行，避免主会话前台阻塞导致缓存失效：
      ```bash
@@ -71,6 +94,7 @@
 
 | 客户端 `origin` | 专属增强能力 | 使用说明 |
 | :--- | :--- | :--- |
-| **`antigravity`** | `auto_conversation` + `open_monitor` | `--detach` 完成后发送桌面通知并按 `notifications.auto_conversation` 自动新建干净验收会话填入 `handoff_prompt`；若插件提供 `open_monitor` MCP 工具，可在派发后调用 `open_monitor(run_id="<run_id>")` 打开侧边栏实时面板 |
+| **`antigravity`（Antigravity IDE）** | 编辑器区 CastRun + `auto_conversation` | `--detach` 完成后发送桌面通知并按 `notifications.auto_conversation` 自动新建干净验收会话填入 `handoff_prompt`；启动任务（`castrun run` / `resume-run`）时自动打开**编辑器区 CastRun 标签页**，**默认不要调用 `open_monitor` MCP 工具**（避免弹出 Agent 对话框右侧栏插件页），仅在用户明确要求打开右侧栏插件页时才调用 |
+| **`antigravity`（Antigravity Desktop）** | `auto_conversation` + `open_monitor` | 无编辑器区标签页；`--detach` 完成后发送桌面通知并按 `notifications.auto_conversation` 自动新建干净验收会话填入 `handoff_prompt`；若插件提供 `open_monitor` MCP 工具，可在派发后调用 `open_monitor(run_id="<run_id>")` 打开右侧栏实时面板 |
 | **`cursor`** | IDE Monitor 扩展 + `auto_conversation` | 可通过命令面板 **CastRun: Open Monitor** 查看实时时间轴与 Diff；`--detach` 完成后支持新建验收会话与桌面通知 |
 | **`claude` / `codex` / `codebuddy` / `gemini-cli`** | 标准 CLI + 桌面通知 | 使用 `watch <run_id>` / `status <run_id>` / `inspect <run_id>` / `handoff <run_id>` 跟进与交接；`--detach` 完成后触发 macOS 桌面通知；需要显式切分目录时传入 `--origin <client>` |

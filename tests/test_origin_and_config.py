@@ -25,7 +25,13 @@ from castrun.config import (
     resolve_role_label,
 )
 from castrun.models import PlanSpec, QuotaBucket, QuotaGroup, QuotaSnapshot, RunManifest, TaskSpec
-from castrun.origin import CODEBUDDY_ORIGIN_ENV_VARS, KNOWN_ORIGINS, normalize_origin, resolve_origin
+from castrun.origin import (
+    CODEBUDDY_ORIGIN_ENV_VARS,
+    KNOWN_ORIGINS,
+    is_antigravity_ide,
+    normalize_origin,
+    resolve_origin,
+)
 from castrun.quota import choose_route, pick_fallback_route
 from castrun.store import RunStore
 from castrun.workspace import resolve_target, resolve_track
@@ -139,6 +145,100 @@ class TestOrigin(unittest.TestCase):
 
         # 6. Fallback
         self.assertEqual(resolve_origin(None, {}), "unknown")
+
+    def test_is_antigravity_ide_detection_and_origin_resolution(self) -> None:
+        self.assertTrue(is_antigravity_ide({"ANTIGRAVITY_VSCODE_HOST": "1"}))
+        self.assertTrue(is_antigravity_ide({"__CFBundleIdentifier": "com.google.antigravity-ide"}))
+        self.assertTrue(is_antigravity_ide({"TERM_PROGRAM": "antigravity-ide"}))
+        self.assertTrue(
+            is_antigravity_ide({"VSCODE_IPC_HOOK": "/Users/demo/Library/Application Support/Antigravity IDE/1.0-main.sock"})
+        )
+        self.assertEqual(resolve_origin(None, {"__CFBundleIdentifier": "com.google.antigravity-ide"}), "antigravity")
+        self.assertEqual(resolve_origin(None, {"ANTIGRAVITY_VSCODE_HOST": "1"}), "antigravity")
+
+        # Antigravity Desktop and other IDEs must not be detected as Antigravity IDE
+        self.assertFalse(is_antigravity_ide({"__CFBundleIdentifier": "com.google.antigravity"}))
+        self.assertFalse(is_antigravity_ide({"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1", "ANTIGRAVITY_CSRF_TOKEN": "tok"}))
+        self.assertFalse(is_antigravity_ide({"CURSOR_AGENT": "1"}))
+        self.assertFalse(is_antigravity_ide({}))
+
+    def test_cli_auto_opens_antigravity_ide_editor_monitor(self) -> None:
+        from castrun import cli as cli_mod
+
+        with patch("castrun.cli.subprocess.Popen") as popen_mock:
+            res = cli_mod._maybe_open_antigravity_ide_monitor(
+                "run-123",
+                origin="antigravity",
+                env={"ANTIGRAVITY_VSCODE_HOST": "1"},
+                platform_name="darwin",
+            )
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertTrue(res["opened"])
+        self.assertEqual(res["target"], "antigravity_ide_editor")
+        self.assertEqual(res["uri"], "antigravity-ide://netizen7777.castrun-ide/open?origin=antigravity&run=run-123")
+        popen_mock.assert_called_once()
+        self.assertEqual(
+            popen_mock.call_args.args[0],
+            ["open", "antigravity-ide://netizen7777.castrun-ide/open?origin=antigravity&run=run-123"],
+        )
+
+        # Antigravity Desktop or disabled env must not auto-open IDE URI
+        with patch("castrun.cli.subprocess.Popen") as popen_skip:
+            self.assertIsNone(
+                cli_mod._maybe_open_antigravity_ide_monitor(
+                    "run-123",
+                    origin="antigravity",
+                    env={"__CFBundleIdentifier": "com.google.antigravity"},
+                    platform_name="darwin",
+                )
+            )
+            self.assertIsNone(
+                cli_mod._maybe_open_antigravity_ide_monitor(
+                    "run-123",
+                    origin="antigravity",
+                    env={"ANTIGRAVITY_VSCODE_HOST": "1", "CASTRUN_DISABLE_AUTO_OPEN_MONITOR": "1"},
+                    platform_name="darwin",
+                )
+            )
+            self.assertIsNone(
+                cli_mod._maybe_open_antigravity_ide_monitor(
+                    "run-123",
+                    origin="cursor",
+                    env={"ANTIGRAVITY_VSCODE_HOST": "1"},
+                    platform_name="darwin",
+                )
+            )
+        popen_skip.assert_not_called()
+
+    def test_mcp_open_monitor_description_discourages_side_pane_in_antigravity_ide(self) -> None:
+        import os
+        from castrun import mcp_server as mcp_mod
+
+        if not mcp_mod._MCP_AVAILABLE:
+            self.skipTest("mcp package not installed")
+
+        with patch.dict(os.environ, {"ANTIGRAVITY_VSCODE_HOST": "1"}, clear=False):
+            ide_tools = {tool.name: tool for tool in mcp_mod._tool_definitions()}
+        self.assertIn("do NOT call this tool automatically", ide_tools["open_monitor"].description)
+
+        with patch.dict(
+            os.environ,
+            {
+                "ANTIGRAVITY_VSCODE_HOST": "",
+                "__CFBundleIdentifier": "com.google.antigravity",
+                "TERM_PROGRAM": "",
+                "VSCODE_IPC_HOOK": "",
+                "VSCODE_IPC_HOOK_CLI": "",
+                "VSCODE_NLS_CONFIG": "",
+                "VSCODE_CODE_CACHE_PATH": "",
+                "AGY_BROWSER_ACTIVE_PORT_FILE": "",
+                "ANTIGRAVITY_AGENTAPI_EXE": "",
+            },
+            clear=False,
+        ):
+            desktop_tools = {tool.name: tool for tool in mcp_mod._tool_definitions()}
+        self.assertIn("Open the live CastRun side-pane / full-page monitor", desktop_tools["open_monitor"].description)
 
 
 class TestNotifyOriginReexport(unittest.TestCase):

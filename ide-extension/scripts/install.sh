@@ -133,4 +133,20 @@ if [[ -z "$CLI" || ! -x "$CLI" ]]; then
   exit 1
 fi
 
+EXT_META="$(node -e 'const pkg = require(process.argv[1]); process.stdout.write(`${String(pkg.publisher || "").trim()}.${String(pkg.name || "").trim()}`);' "$EXT/package.json")"
+EXT_NAME="$(node -e 'const pkg = require(process.argv[1]); process.stdout.write(String(pkg.name || "").trim());' "$EXT/package.json")"
+if [[ -n "$EXT_META" && -n "$EXT_NAME" ]]; then
+  EXT_META_LOWER="$(printf '%s' "$EXT_META" | tr '[:upper:]' '[:lower:]')"
+  EXT_SUFFIX_LOWER=".$(printf '%s' "$EXT_NAME" | tr '[:upper:]' '[:lower:]')"
+  while IFS= read -r installed_id; do
+    clean_id="$(printf '%s' "$installed_id" | tr -d '\r' | xargs)"
+    [[ -z "$clean_id" ]] && continue
+    clean_lower="$(printf '%s' "$clean_id" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$clean_lower" == *"$EXT_SUFFIX_LOWER" && "$clean_lower" != "$EXT_META_LOWER" ]]; then
+      echo "Removing legacy duplicate extension: $clean_id"
+      "$CLI" --uninstall-extension "$clean_id" >/dev/null 2>&1 || true
+    fi
+  done < <("$CLI" --list-extensions 2>/dev/null || true)
+fi
+
 "$CLI" --install-extension "$VSIX" --force

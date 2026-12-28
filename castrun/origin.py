@@ -45,6 +45,41 @@ def normalize_origin(raw: str | None, *, strict: bool = False) -> str:
     return cleaned
 
 
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_ANTIGRAVITY_IDE_PATH_ENV_VARS = (
+    "VSCODE_IPC_HOOK",
+    "VSCODE_IPC_HOOK_CLI",
+    "VSCODE_NLS_CONFIG",
+    "VSCODE_CODE_CACHE_PATH",
+    "AGY_BROWSER_ACTIVE_PORT_FILE",
+    "ANTIGRAVITY_AGENTAPI_EXE",
+)
+
+
+def is_antigravity_ide(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when running inside Antigravity IDE (VS Code-based editor host) rather than Antigravity Desktop."""
+    current = env if env is not None else os.environ
+
+    vscode_host = (current.get("ANTIGRAVITY_VSCODE_HOST") or "").strip().lower()
+    if vscode_host in _TRUTHY_ENV_VALUES:
+        return True
+
+    bundle_id = (current.get("__CFBundleIdentifier") or "").strip().lower()
+    if bundle_id == "com.google.antigravity-ide":
+        return True
+
+    term_program = (current.get("TERM_PROGRAM") or "").strip().lower()
+    if term_program in ("antigravity-ide", "antigravity ide"):
+        return True
+
+    for var in _ANTIGRAVITY_IDE_PATH_ENV_VARS:
+        val = (current.get(var) or "").strip().lower()
+        if val and ("antigravity ide" in val or "antigravity-ide" in val):
+            return True
+
+    return False
+
+
 def resolve_origin(
     explicit: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -63,9 +98,12 @@ def resolve_origin(
     ).strip():
         return "antigravity"
 
+    if is_antigravity_ide(current):
+        return "antigravity"
+
     bundle_id = (current.get("__CFBundleIdentifier") or "").strip().lower()
     plugin_data = (current.get("PLUGIN_DATA") or "").strip().lower()
-    if bundle_id == "com.google.antigravity" or (
+    if bundle_id in ("com.google.antigravity", "com.google.antigravity-ide") or (
         plugin_data and ("/.gemini/antigravity/" in plugin_data or "\\.gemini\\antigravity\\" in plugin_data)
     ):
         return "antigravity"

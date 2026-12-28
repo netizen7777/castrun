@@ -14,6 +14,7 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
+from . import security
 from .i18n import t
 from .models import PlanSpec, RouteDecision, TaskResult, TaskSpec
 from .runtime_env import augment_toolchain_path
@@ -120,15 +121,70 @@ def split_plan_risks(
     return errors, warnings
 
 
+def _infer_task_worker_for_risk(
+    task: TaskSpec,
+    config: dict[str, Any],
+    route: RouteDecision | None = None,
+) -> str | None:
+    if route is not None and route.worker:
+        return route.worker
+    if task.worker:
+        return task.worker
+    roles = config.get("roles", {})
+    role_cfg = roles.get(task.role, {}) if task.role and isinstance(roles, dict) else {}
+    if isinstance(role_cfg, dict) and role_cfg.get("worker"):
+        return str(role_cfg["worker"]).strip() or None
+    track_name = (
+        task.track
+        or (str(role_cfg.get("track")).strip() if isinstance(role_cfg, dict) and role_cfg.get("track") else "")
+        or str(config.get("default_track", "default"))
+    )
+    tracks = config.get("tracks", {})
+    track_cfg = (
+        tracks.get(track_name, tracks.get(config.get("default_track", "default"), {}))
+        if isinstance(tracks, dict)
+        else {}
+    )
+    preferred = track_cfg.get("preferred_workers", []) if isinstance(track_cfg, dict) else []
+    for candidate in preferred:
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def _resolve_profile_primary_model(
+    worker: str,
+    profile: str,
+    config: dict[str, Any],
+) -> str | None:
+    models = config.get("models", {})
+    if not isinstance(models, dict):
+        return None
+    worker_models = models.get(worker, {})
+    if not isinstance(worker_models, dict) or profile not in worker_models:
+        return None
+    raw = worker_models.get(profile)
+    if isinstance(raw, (list, tuple)):
+        candidates = [str(m).strip() for m in raw if str(m).strip()]
+        primary = candidates[0] if candidates else ""
+    else:
+        primary = str(raw).strip() if raw is not None else ""
+    if not primary or primary in ("default", "auto"):
+        return None
+    return primary
+
+
 def analyze_plan_risks(
     plan: PlanSpec,
     *,
     config: dict[str, Any] | None = None,
     probe: bool = False,
+    routes: list[RouteDecision] | None = None,
 ) -> list[dict[str, str]]:
     """Analyze a PlanSpec for task-granularity, context-bloat, and verify_cmd anti-patterns."""
     risks: list[dict[str, str]] = []
     has_worktree = any(task_item.isolation == "worktree" for task_item in plan.tasks)
+    route_by_id = {r.task_id: r for r in (routes or [])}
     for task in plan.tasks:
         if not task.read_only and not task.owned_paths:
             risks.append(
@@ -164,12 +220,38 @@ def analyze_plan_risks(
                     }
                 )
 
+        repo_root = _resolve_task_verify_root(task, config=config)
+
         total_ctx_bytes = 0
         for cf in task.context_files:
+            raw_cf = str(cf or "").strip()
+            if not raw_cf:
+                continue
             try:
-                p = Path(cf).expanduser()
-                if p.is_file():
-                    total_ctx_bytes += p.stat().st_size
+                p = Path(raw_cf).expanduser()
+                if p.is_absolute():
+                    safe_p = security.assert_safe_path(p)
+                elif repo_root is not None:
+                    safe_p = security.assert_safe_path(repo_root / p)
+                else:
+                    safe_p = security.assert_safe_path(p) if p.exists() or p.is_symlink() else p
+            except security.UnsafePathError as exc:
+                risks.append(
+                    {
+                        "task_id": task.id,
+                        "code": "unsafe_context_path",
+                        "severity": "error",
+                        "message": t(
+                            "risk.unsafe_context_path",
+                            path=raw_cf,
+                            reason=str(exc),
+                        ),
+                    }
+                )
+                continue
+            try:
+                if safe_p.is_file():
+                    total_ctx_bytes += safe_p.stat().st_size
             except OSError:
                 continue
         if total_ctx_bytes > MAX_RECOMMENDED_CONTEXT_BYTES:
@@ -211,8 +293,43 @@ def analyze_plan_risks(
                         "message": t("risk.missing_verify_binary", bins=joined),
                     }
                 )
-            repo_root = _resolve_task_verify_root(task, config=config)
             risks.extend(_analyze_verify_cmd_risks(task, repo_root=repo_root, probe=probe))
+
+        if config is not None and task.model:
+            roles = config.get("roles", {})
+            role_cfg = roles.get(task.role, {}) if task.role and isinstance(roles, dict) else {}
+            effective_profile = task.profile or (
+                str(role_cfg.get("profile")).strip()
+                if isinstance(role_cfg, dict) and role_cfg.get("profile")
+                else None
+            )
+            if effective_profile:
+                target_worker = _infer_task_worker_for_risk(
+                    task,
+                    config,
+                    route=route_by_id.get(task.id),
+                )
+                if target_worker:
+                    configured_primary = _resolve_profile_primary_model(
+                        target_worker,
+                        effective_profile,
+                        config,
+                    )
+                    if configured_primary and task.model != configured_primary:
+                        risks.append(
+                            {
+                                "task_id": task.id,
+                                "code": "explicit_model_overrides_profile",
+                                "severity": "warning",
+                                "message": t(
+                                    "risk.explicit_model_overrides_profile",
+                                    profile=effective_profile,
+                                    model=task.model,
+                                    worker=target_worker,
+                                    configured=configured_primary,
+                                ),
+                            }
+                        )
 
         if task.role == "qa":
             if has_worktree:

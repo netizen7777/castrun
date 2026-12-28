@@ -1404,6 +1404,103 @@ class TestCliAndAdapters(unittest.TestCase):
         )
         self.assertEqual(analyze_plan_risks(direct_plan), [])
 
+    def test_analyze_plan_risks_warns_when_explicit_model_overrides_profile(self) -> None:
+        cfg = {
+            "default_track": "personal",
+            "tracks": {
+                "personal": {
+                    "preferred_workers": ["antigravity"],
+                    "default_profile": "fast",
+                }
+            },
+            "roles": {
+                "reviewer": {
+                    "profile": "balanced",
+                    "read_only": True,
+                }
+            },
+            "models": {
+                "antigravity": {
+                    "fast": ["model-fast-primary", "model-fast-alt"],
+                    "balanced": ["model-balanced-primary", "model-balanced-fallback"],
+                }
+            },
+        }
+        plan = PlanSpec(
+            run_name="explicit-model-override-check",
+            tasks=[
+                TaskSpec(
+                    id="override-profile",
+                    workspace="/tmp/ws",
+                    profile="balanced",
+                    model="model-balanced-fallback",
+                    owned_paths=["src/a.py"],
+                    prompt="Implement module A",
+                ),
+                TaskSpec(
+                    id="override-role-profile",
+                    workspace="/tmp/ws",
+                    role="reviewer",
+                    read_only=True,
+                    model="model-balanced-fallback",
+                    prompt="Review module A",
+                ),
+                TaskSpec(
+                    id="same-as-primary",
+                    workspace="/tmp/ws",
+                    profile="balanced",
+                    model="model-balanced-primary",
+                    owned_paths=["src/b.py"],
+                    prompt="Implement module B",
+                ),
+                TaskSpec(
+                    id="dynamic-profile",
+                    workspace="/tmp/ws",
+                    profile="balanced",
+                    owned_paths=["src/c.py"],
+                    prompt="Implement module C",
+                ),
+                TaskSpec(
+                    id="model-only-pin",
+                    workspace="/tmp/ws",
+                    model="model-balanced-fallback",
+                    owned_paths=["src/d.py"],
+                    prompt="Implement module D",
+                ),
+            ],
+        )
+        risks = analyze_plan_risks(plan, config=cfg)
+        override_risks = [r for r in risks if r["code"] == "explicit_model_overrides_profile"]
+        self.assertEqual(
+            [r["task_id"] for r in override_risks],
+            ["override-profile", "override-role-profile"],
+        )
+        self.assertTrue(all(r["severity"] == "warning" for r in override_risks))
+        self.assertIn("model-balanced-primary", override_risks[0]["message"])
+        self.assertIn("model-balanced-fallback", override_risks[0]["message"])
+
+        # RouteDecision worker takes precedence when routes are passed (e.g., from preview)
+        routes = [
+            RouteDecision(
+                task_id="override-profile",
+                track="personal",
+                worker="antigravity",
+                model="model-balanced-fallback",
+                agy_pool=None,
+                isolation="direct",
+                reason="explicit",
+                workspace_path="/tmp/ws",
+                primary_repo="/tmp/ws",
+                write_repos=["ws"],
+                read_repos=[],
+            )
+        ]
+        risks_with_routes = analyze_plan_risks(plan, config=cfg, routes=routes)
+        self.assertEqual(
+            [r["task_id"] for r in risks_with_routes if r["code"] == "explicit_model_overrides_profile"],
+            ["override-profile", "override-role-profile"],
+        )
+
     def test_plan_cli_qa_validation_l2_rejection_and_dry_run_passthrough(self) -> None:
         parser = build_parser()
         # --qa-level L2 is rejected by argparse choices

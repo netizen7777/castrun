@@ -1620,6 +1620,66 @@ def _resolve_ide_cli(ide_name: str) -> str | None:
     return None
 
 
+def _read_vsix_extension_identity(vsix_path: Path) -> tuple[str, str]:
+    """Read (publisher, name) from a .vsix archive, defaulting to the official CastRun extension ID."""
+    default_identity = ("netizen7777", "castrun-ide")
+    try:
+        with zipfile.ZipFile(vsix_path, "r") as zf:
+            raw = zf.read("extension/package.json")
+        pkg = json.loads(raw.decode("utf-8"))
+        if isinstance(pkg, dict):
+            publisher = str(pkg.get("publisher") or "").strip()
+            name = str(pkg.get("name") or "").strip()
+            if publisher and name:
+                return publisher, name
+    except Exception:
+        pass
+    return default_identity
+
+
+def _uninstall_legacy_duplicate_extensions(cli: str, expected_publisher: str, ext_name: str) -> list[str]:
+    """Best-effort uninstall of older same-name extensions published under a different publisher ID."""
+    expected_id = f"{expected_publisher}.{ext_name}".lower()
+    suffix = f".{ext_name}".lower()
+    try:
+        res = subprocess.run(
+            [cli, "--list-extensions"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0:
+        return []
+
+    removed: list[str] = []
+    for raw_line in (res.stdout or "").splitlines():
+        ext_id = raw_line.strip()
+        if not ext_id:
+            continue
+        lower = ext_id.lower()
+        if lower.endswith(suffix) and lower != expected_id:
+            try:
+                un = subprocess.run(
+                    [cli, "--uninstall-extension", ext_id],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    timeout=60,
+                )
+                if un.returncode == 0:
+                    removed.append(ext_id)
+            except (OSError, subprocess.SubprocessError):
+                continue
+    return removed
+
+
 def install_ide_extension(
     target: str = "antigravity",
     *,
@@ -1636,9 +1696,10 @@ def install_ide_extension(
         )
 
     vsix = _find_vsix_file(release_dir=release_dir, vsix_path=vsix_path, home=home)
+    expected_publisher, ext_name = _read_vsix_extension_identity(vsix)
     targets = list(SUPPORTED_IDE_TARGETS) if norm_target == "all" else [norm_target]
 
-    installed: list[dict[str, str]] = []
+    installed: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
 
     for ide in targets:
@@ -1648,6 +1709,8 @@ def install_ide_extension(
                 skipped.append({"ide": ide, "reason": t("installer.ide.skipped_cli_missing")})
                 continue
             raise InstallerError(t("installer.error.ide_cli_missing", ide=ide, vsix=vsix))
+
+        removed_legacy = _uninstall_legacy_duplicate_extensions(cli, expected_publisher, ext_name)
 
         try:
             res = subprocess.run(
@@ -1669,7 +1732,10 @@ def install_ide_extension(
             raise InstallerError(
                 t("installer.error.ide_install_failed", ide=ide, cli=cli, detail=detail, vsix=vsix)
             )
-        installed.append({"ide": ide, "cli": cli, "vsix": str(vsix)})
+        entry: dict[str, Any] = {"ide": ide, "cli": cli, "vsix": str(vsix)}
+        if removed_legacy:
+            entry["uninstalled_legacy"] = removed_legacy
+        installed.append(entry)
 
     if norm_target == "all" and not installed:
         raise InstallerError(

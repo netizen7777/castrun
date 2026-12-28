@@ -634,3 +634,94 @@ def test_cli_resume_run_checks_only_rerun_tasks(tmp_path: Path) -> None:
             rc2_fixed = cli_main(["resume-run", "run-resume-bad", "--origin", "cursor"])
         assert rc2_fixed == 0
         assert resumed_ids == ["run-resume-ok", "run-resume-bad", "run-resume-bad"]
+
+
+def test_analyze_plan_risks_and_preview_block_unsafe_context_files(tmp_path: Path) -> None:
+    from castrun.planner import validate_serial_exec_plan
+
+    fake_home = tmp_path / "home"
+    castrun_home = fake_home / ".castrun"
+    repo = tmp_path / "sample-app"
+    _init_git_repo(repo)
+    save_config(DEFAULT_CONFIG, home_override=castrun_home)
+
+    unsafe_brief = fake_home / ".gemini" / "antigravity" / "brain" / "conv-1" / "scratch" / "task-t1-brief.md"
+    unsafe_brief.parent.mkdir(parents=True, exist_ok=True)
+    unsafe_brief.write_text("# brief\n", encoding="utf-8")
+
+    safe_brief_dir = fake_home / ".castrun" / "plans" / "antigravity" / "demo"
+    safe_brief_dir.mkdir(parents=True, exist_ok=True)
+    ok_brief = safe_brief_dir / "task-t1-brief.md"
+    ok_brief.write_text("# safe brief\n", encoding="utf-8")
+
+    rel_escape = os.path.relpath(unsafe_brief, repo)
+    rel_escape_plan = PlanSpec(
+        run_name="unsafe-rel-ctx",
+        tasks=[
+            TaskSpec(
+                id="t1",
+                prompt="implement fix",
+                workspace=str(repo),
+                isolation="direct",
+                owned_paths=["src/app.py"],
+                context_files=[rel_escape],
+            )
+        ],
+    )
+
+    unsafe_plan = PlanSpec(
+        run_name="unsafe-ctx",
+        tasks=[
+            TaskSpec(
+                id="t1",
+                prompt="implement fix",
+                workspace=str(repo),
+                isolation="direct",
+                owned_paths=["src/app.py"],
+                context_files=[str(unsafe_brief)],
+            )
+        ],
+    )
+    safe_plan = PlanSpec(
+        run_name="safe-ctx",
+        tasks=[
+            TaskSpec(
+                id="t1",
+                prompt="implement fix",
+                workspace=str(repo),
+                isolation="direct",
+                owned_paths=["src/app.py"],
+                context_files=[str(ok_brief)],
+            )
+        ],
+    )
+
+    env = {
+        **_cli_env(fake_home / ".castrun"),
+        "HOME": str(fake_home),
+        "USERPROFILE": str(fake_home),
+    }
+    with patch.dict(os.environ, env, clear=False):
+        risks = analyze_plan_risks(unsafe_plan)
+        errors, _warnings = split_plan_risks(risks)
+        assert any(r["code"] == "unsafe_context_path" and r["severity"] == "error" for r in errors)
+        assert any("~/.castrun/plans/" in r["message"] for r in errors)
+
+        assert analyze_plan_risks(safe_plan) == []
+
+        rel_errors, _ = split_plan_risks(analyze_plan_risks(rel_escape_plan))
+        assert any(r["code"] == "unsafe_context_path" and r["severity"] == "error" for r in rel_errors)
+
+        validation = validate_serial_exec_plan(unsafe_plan.to_dict(), config=DEFAULT_CONFIG)
+        assert validation["ok"] is False
+        assert any(e["code"] == "unsafe_context_path" for e in validation["errors"])
+
+        plan_file = safe_brief_dir / "plan.json"
+        plan_file.write_text(json.dumps(unsafe_plan.to_dict()), encoding="utf-8")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli_main(["preview", str(plan_file), "--json"])
+        assert rc == 2
+        payload = json.loads(out.getvalue())
+        assert any(e["code"] == "unsafe_context_path" for e in payload["errors"])
+

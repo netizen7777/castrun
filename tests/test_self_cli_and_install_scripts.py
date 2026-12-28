@@ -259,7 +259,14 @@ class TestSelfCliCommands(unittest.TestCase):
         self.assertEqual(data["target"], "cursor")
         self.assertEqual(len(data["installed"]), 1)
         self.assertEqual(data["installed"][0]["ide"], "cursor")
-        mock_run.assert_called_once()
+        called_cmds = [call.args[0] for call in mock_run.call_args_list]
+        self.assertEqual(
+            called_cmds,
+            [
+                ["/mock/bin/cursor", "--list-extensions"],
+                ["/mock/bin/cursor", "--install-extension", str(fake_vsix.resolve()), "--force"],
+            ],
+        )
 
     def test_self_uninstall_dry_run_noninteractive_guard_and_confirm(self) -> None:
         src = _build_sandbox_source(self.root / "src-uninst", version="v0.1.0")

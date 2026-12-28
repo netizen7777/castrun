@@ -12,6 +12,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -47,7 +49,7 @@ from .migrate import format_migration_report, migrate_origins
 from .monitor_config import load_monitor_config, save_monitor_config
 from .models import PlanSpec, QuotaSnapshot, RouteDecision, TaskSpec
 from .notify import notify_run_complete
-from .origin import resolve_origin
+from .origin import is_antigravity_ide, resolve_origin
 from .overlay_hosts import (
     authorize_overlay_host,
     get_overlay_diagnostics,
@@ -1285,7 +1287,12 @@ def _cmd_preview(args: argparse.Namespace) -> int:
     engine = DispatcherEngine(origin=origin)
     quota, routes = engine.resolve_plan(plan, refresh_quota=args.refresh_quota)
     cfg = load_config(origin=origin)
-    risks = analyze_plan_risks(plan, config=cfg, probe=bool(getattr(args, "probe", False)))
+    risks = analyze_plan_risks(
+        plan,
+        config=cfg,
+        probe=bool(getattr(args, "probe", False)),
+        routes=routes,
+    )
     errors, warnings = split_plan_risks(risks)
     direct_repos = collect_direct_write_repos(plan, routes, cfg)
     conflicts = find_active_workspace_conflicts(direct_repos, home_override=engine.home_override)
@@ -1317,6 +1324,80 @@ def _cmd_preview(args: argparse.Namespace) -> int:
     if warn:
         print("\n" + warn)
     return 2 if blocked else 0
+
+
+_IDE_URI_AUTHORITY = "netizen7777.castrun-ide"
+
+
+def _build_antigravity_ide_monitor_uri(run_id: str, *, origin: str = "antigravity") -> str:
+    params = urllib.parse.urlencode({"origin": origin, "run": run_id})
+    return f"antigravity-ide://{_IDE_URI_AUTHORITY}/open?{params}"
+
+
+def _open_external_uri_detached(uri: str, *, platform_name: str | None = None) -> tuple[bool, str | None]:
+    """Open an IDE URI non-blockingly using OS native launchers without shell interpolation."""
+    plat = (platform_name or sys.platform).strip().lower()
+    spawn_env: dict[str, str] | None = None
+    if plat == "darwin":
+        cmd = ["open", uri]
+    elif plat.startswith("win"):
+        cmd = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Process -FilePath $env:CASTRUN_OPEN_URL",
+        ]
+        spawn_env = {**os.environ, "CASTRUN_OPEN_URL": uri}
+    else:
+        cmd = ["xdg-open", uri]
+
+    try:
+        subprocess.Popen(
+            cmd,
+            env=spawn_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **platform_utils.subprocess_group_kwargs(detached=True),
+        )
+        return True, None
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _maybe_open_antigravity_ide_monitor(
+    run_id: str,
+    *,
+    origin: str = "antigravity",
+    env: Mapping[str, str] | None = None,
+    platform_name: str | None = None,
+) -> dict[str, Any] | None:
+    """In Antigravity IDE, open the editor-tab CastRun Monitor instead of the Agent side-pane MCP App."""
+    current = env if env is not None else os.environ
+    if origin != "antigravity" or not is_antigravity_ide(current):
+        return None
+    if (current.get("CASTRUN_DISABLE_AUTO_OPEN_MONITOR") or "").strip() == "1":
+        return None
+    if (current.get("CASTRUN_DISABLE_NOTIFY") or "").strip() == "1":
+        return None
+    if env is None and os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+
+    uri = _build_antigravity_ide_monitor_uri(run_id, origin=origin)
+    opened, err = _open_external_uri_detached(uri, platform_name=platform_name)
+    result: dict[str, Any] = {
+        "target": "antigravity_ide_editor",
+        "uri": uri,
+        "opened": opened,
+        "hint": (
+            "Opened editor-tab CastRun Monitor in Antigravity IDE; "
+            "do not call the open_monitor MCP tool unless the user explicitly asks for the Agent side pane."
+        ),
+    }
+    if err:
+        result["error"] = err
+    return result
 
 
 def _start_detached_run(
@@ -1396,6 +1477,10 @@ def _start_detached_run(
         (cfg.get("notifications") or {}).get("auto_conversation", {}).get("enabled", True)
     ) and not no_notify
     origin_suffix = _origin_flag(origin)
+    monitor_opened = _maybe_open_antigravity_ide_monitor(
+        manifest.run_id,
+        origin=origin,
+    )
     payload: dict[str, Any] = {
         "run_id": manifest.run_id,
         "status": "queued",
@@ -1411,6 +1496,8 @@ def _start_detached_run(
         ),
         "auto_conversation_enabled": auto_enabled,
     }
+    if monitor_opened is not None:
+        payload["monitor_opened"] = monitor_opened
     if extra_payload:
         payload.update(extra_payload)
     print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1720,6 +1807,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
             trust_repo_hooks=trust_repo_hooks,
             allow_concurrent=allow_concurrent,
         )
+
+    if not is_detached_child:
+        _maybe_open_antigravity_ide_monitor(actual_run_id, origin=origin)
 
     try:
         with _install_detached_sigterm_handler(enabled=is_detached_child):
@@ -2409,20 +2499,21 @@ def _start_detached_resume_run(
         )
         return 1
     origin_suffix = _origin_flag(origin)
-    print(
-        json.dumps(
-            {
-                "run_id": manifest.run_id,
-                "status": "queued",
-                "pid": proc.pid,
-                "log_path": str(log_path),
-                "status_cmd": f"castrun status {manifest.run_id}{origin_suffix}",
-                "watch_cmd": f"castrun watch {manifest.run_id}{origin_suffix}",
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
+    monitor_opened = _maybe_open_antigravity_ide_monitor(
+        manifest.run_id,
+        origin=origin,
     )
+    resume_payload: dict[str, Any] = {
+        "run_id": manifest.run_id,
+        "status": "queued",
+        "pid": proc.pid,
+        "log_path": str(log_path),
+        "status_cmd": f"castrun status {manifest.run_id}{origin_suffix}",
+        "watch_cmd": f"castrun watch {manifest.run_id}{origin_suffix}",
+    }
+    if monitor_opened is not None:
+        resume_payload["monitor_opened"] = monitor_opened
+    print(json.dumps(resume_payload, ensure_ascii=False, indent=2))
     return 0
 
 
