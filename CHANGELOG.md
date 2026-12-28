@@ -1,5 +1,64 @@
 # Changelog
 
+## [1.3.0] - 2026-12-29
+
+> **CastRun (`castrun`) v1.3.0 — hardens CLI/ACP orchestration with strict resume/escalate session isolation, model-aware effort clamping (including Antigravity `--effort` pass-through), worker circuit-breaker & `castrun-report` diff cross-checking, and prefix-cache-friendly prompt assembly.**
+>
+> **CastRun（`castrun`）v1.3.0 —— 全面加固 CLI/ACP 多 Agent 调度层：补齐续跑/升档严格会话断链边界、模型能力驱动的 `effort` 自动钳制与 Antigravity `--effort` 透传、Worker 2 次失败熔断与 `castrun-report` Diff 交叉核验，以及前缀缓存友好型 Prompt 重排与 Plan 级 `shared_context`。**
+
+### Highlights / 核心亮点
+
+- **Strict Resume & Escalate Session Isolation / 续跑与升档严格会话断链边界**
+  `DispatcherEngine.resume_task` / `resume_task_async` and `castrun cast --resume` now automatically drop `resume_session_id` whenever escalating (`--escalate`) or switching `worker`, `model`, or `effort`, opening a clean session preloaded with the original task prompt and prior attempt summary (`changed_files`, `step_report.notes`, or error/verify output). Plain same-config resumes continue locking `model` and `effort` to preserve the existing session.
+  `DispatcherEngine.resume_task` / `resume_task_async` 与 `castrun cast --resume` 在触发升档（`--escalate`）或切换 `worker`/`model`/`effort` 时自动清空旧 `resume_session_id` 并开启干净新会话，完整注入原始任务要求与上一轮摘要（已改文件、`step_report.notes` 或报错/验证输出）；无配置变更的普通续跑继续锁定 `model`/`effort` 复用原会话。
+- **Model-Aware Effort Clamping & Antigravity `--effort` Support / 模型能力驱动的 Effort 自动钳制与 Antigravity `--effort` 透传**
+  Added `EFFORT_ORDER`, configurable `model_capabilities` defaults (overridable in user config with most-specific wildcard matching), and `clamp_effort_for_model` in `castrun/config.py`, integrated across `engine.py` and `cast.py` and persisted onto `TaskResult.effort`. `AntigravityRunner` now forwards `--effort` automatically whenever the target model ID does not already end with a tier suffix (`-none` through `-max`).
+  在 `castrun/config.py` 新增 `EFFORT_ORDER`、可覆盖的 `model_capabilities` 默认上限规则与 `clamp_effort_for_model` 钳制函数，全链路接入 `engine.py` 与 `cast.py` 并落盘 `TaskResult.effort`；`AntigravityRunner` 自动透传 `--effort`，并在模型名已自带档位后缀时跳过以避免冲突。
+- **Worker Circuit Breaker & `castrun-report` Diff Cross-Checking / Worker 2 次失败熔断与 `castrun-report` Diff 交叉核验**
+  Added the pure-stdlib `castrun-report` protocol (`castrun/report_protocol.py`) and updated `castrun/rules/executor.md` with a 2-consecutive-failure circuit-breaker rule and trailing JSON report contract (`done` / `blocked` / `partial`). Workers self-reporting `blocked` fail fast (skipping `verify_cmd` and blocking downstream DAG tasks), while `cross_check_report_diff` normalizes relative/repo-prefixed paths to flag claimed-vs-actual diff discrepancies in `castrun inspect` (`zh-CN` / `en`).
+  新增纯标准库 `castrun-report` 汇报协议（`castrun/report_protocol.py`）并更新默认执行规则，约定同一阻塞连续失败 2 次立即停止重试并输出末尾结构化汇报块；Worker 自报 `blocked` 时调度器直接熔断置失败（跳过验证命令并阻断下游 DAG），同时通过 `cross_check_report_diff` 归一化路径核对声称改动与真实 Diff 偏差，并在 `castrun inspect` 中英双语告警。
+- **Prefix-Cache-Friendly Prompt Assembly & Plan `shared_context` / 前缀缓存友好型 Prompt 重排与 Plan 级 `shared_context`**
+  Added `PlanSpec.shared_context` and reordered `compose_task_prompt` to place stable shared sections (`## 公共上下文`, `## 边界`, `## 参考`) before per-task sections (`## 白名单`, `## 上游`, `## 任务`, `## 验证`), maximizing byte-identical prompt prefix reuse across parallel tasks while preserving full backward compatibility with legacy manifests.
+  `PlanSpec` 新增可选 `shared_context` 字段并重排 `compose_task_prompt` 段落顺序，将稳定共享段（`## 公共上下文` → `## 边界` → `## 参考`）置于单任务独有段（`## 白名单` → `## 上游` → `## 任务` → `## 验证`）之前，提升并行任务前缀缓存命中率，同时完全兼容旧 manifest。
+
+### Quick Install / 快速安装
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://github.com/netizen7777/castrun/releases/download/v1.3.0/install.sh | bash
+```
+
+**Windows (PowerShell 5.1+ / 7+):**
+
+```powershell
+irm https://github.com/netizen7777/castrun/releases/download/v1.3.0/install.ps1 | iex
+```
+
+**Direct Python Wheel / 直接安装 `.whl`（已内含预构建监控 UI）：**
+
+```bash
+pip install "https://github.com/netizen7777/castrun/releases/download/v1.3.0/castrun-1.3.0-py3-none-any.whl[all]"
+```
+
+### Release Assets / 发布产物说明
+
+| Artifact / 产物 | Purpose / 用途 |
+| :--- | :--- |
+| `install.sh` | One-line installer for macOS & Linux / macOS 与 Linux 一键安装脚本 |
+| `install.ps1` | One-line installer for Windows PowerShell / Windows 一键安装脚本 |
+| `castrun-v1.3.0.tar.gz` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for macOS & Linux / 完整离线包（Unix） |
+| `castrun-v1.3.0.zip` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for Windows / 完整离线包（Windows） |
+| `castrun-1.3.0-py3-none-any.whl` | Prebuilt Python wheel with bundled Monitor UI & locales / 含监控 UI 与双语包的 Python Wheel 包 |
+| `castrun-ide-1.3.0.vsix` | IDE extension for VS Code, Cursor, Antigravity & CodeBuddy / 编辑器扩展安装包 |
+| `SHA256SUMS.txt` | SHA-256 checksums for all release artifacts / 全部发行产物 SHA-256 校验清单 |
+
+### Requirements / 运行环境
+
+- **Python**: `3.11+` (core CLI has zero third-party dependencies; `mcp` / `admin` extras are optional)
+- **Platforms**: macOS, Linux, Windows (verified by automated smoke tests on Ubuntu, macOS, and Windows)
+- **Docs / 文档**: [README (English)](https://github.com/netizen7777/castrun/blob/v1.3.0/README.md) · [简体中文文档](https://github.com/netizen7777/castrun/blob/v1.3.0/README.zh-CN.md)
+
 ## [1.2.0] - 2026-12-29
 
 > **CastRun (`castrun`) v1.2.0 — delivers the Topbar Capsule v2 with a redesigned 368×112 pixel-studio mini-office stage, full-stack run archiving & retention policies, workspace-targeted handoff session creation with cross-project guardrails, and hardened IDE extension/monitor routing.**

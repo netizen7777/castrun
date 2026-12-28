@@ -1155,15 +1155,20 @@ class TestMultiRoundBudgetAndReplyActions:
             ],
         )
         seen_models: list[str] = []
+        seen_resume_sids: list[str | None] = []
 
         async def _exec(runner, ctx, events_path, stderr_path, resume_session_id=None):
             events_path.parent.mkdir(parents=True, exist_ok=True)
             events_path.write_text("", encoding="utf-8")
             stderr_path.write_text("", encoding="utf-8")
             seen_models.append(ctx.model)
-            if resume_session_id is None:
+            seen_resume_sids.append(resume_session_id)
+            if len(seen_models) == 1:
                 return _proc_result(response_text=_ask_block("Escalate me?"), session_id="s-esc")
-            return _proc_result(response_text="Escalated and done", session_id=resume_session_id)
+            return _proc_result(
+                response_text="Escalated and done",
+                session_id=resume_session_id or "s-esc-2",
+            )
 
         with (
             patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
@@ -1176,4 +1181,5 @@ class TestMultiRoundBudgetAndReplyActions:
 
         assert rep["status"] == "completed"
         assert seen_models == ["cursor-fast", "cursor-strong"]
+        assert seen_resume_sids == [None, None]
 

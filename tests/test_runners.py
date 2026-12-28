@@ -103,6 +103,35 @@ class TestRunners(unittest.TestCase):
         self.assertIn("--mode", ro_argv)
         self.assertIn("plan", ro_argv)
         self.assertNotIn("--disable-slash-commands", ro_argv)
+        self.assertNotIn("--effort", ro_argv)
+
+        # Effort pass-through when model does not end with a tier suffix
+        eff_argv = runner.build_command(
+            RunContext(
+                task_id="t-eff-1",
+                prompt="think hard",
+                primary_dir="/tmp/repo-a",
+                model="gemini-4-neon",
+                effort="HIGH",
+            )
+        )
+        eff_idx = eff_argv.index("--effort")
+        self.assertEqual(eff_argv[eff_idx + 1], "high")
+        self.assertLess(eff_idx, len(eff_argv) - 1)
+        self.assertEqual(eff_argv[-1], "--print=think hard")
+
+        # Skip --effort when model already carries an effort suffix
+        for suffix in ("-none", "-low", "-medium", "-high", "-xhigh", "-max"):
+            suffixed_argv = runner.build_command(
+                RunContext(
+                    task_id="t-eff-skip",
+                    prompt="p",
+                    primary_dir="/tmp/repo-a",
+                    model=f"gemini-4-carbon{suffix}",
+                    effort="high",
+                )
+            )
+            self.assertNotIn("--effort", suffixed_argv, msg=f"suffix={suffix}")
 
         ev1 = runner.parse_event('{"event":"init","conversation_id":"b5178577","init":{"model":"gemini-3.8-flash-low"}}')
         self.assertIsNotNone(ev1)

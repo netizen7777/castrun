@@ -17,6 +17,8 @@ from castrun.config import (
     BUILTIN_ROLE_DEFAULT_LABELS,
     DEFAULT_CONFIG,
     DEFAULT_ORIGIN_CONFIGS,
+    EFFORT_ORDER,
+    clamp_effort_for_model,
     get_origin_config_path,
     get_plans_dir,
     get_runs_dir,
@@ -632,6 +634,69 @@ class TestRoleLabelResolution(unittest.TestCase):
         self.assertEqual(resolve_role_label("custom_role", "专项专家", lang="en"), "专项专家")
         self.assertEqual(resolve_role_label("custom_role", None, lang="en"), "custom_role")
         self.assertEqual(resolve_role_label(None, None, lang="en"), "")
+
+
+class TestEffortClamping(unittest.TestCase):
+    def test_effort_order_and_default_capabilities(self) -> None:
+        self.assertEqual(EFFORT_ORDER, ("none", "low", "medium", "high", "xhigh", "max"))
+        caps = DEFAULT_CONFIG["model_capabilities"]
+        self.assertEqual(caps["gemini-4-carbon*"], {"max_effort": "high"})
+        self.assertEqual(caps["gemini-4-neon*"], {"max_effort": "xhigh"})
+        self.assertEqual(caps["gemini-helium*"], {"max_effort": "xhigh"})
+        self.assertEqual(caps["gemini-4-hydrogen*"], {"max_effort": "xhigh"})
+        self.assertEqual(caps["claude-*"], {"max_effort": "high"})
+
+    def test_clamp_effort_for_model_defaults(self) -> None:
+        eff, reason = clamp_effort_for_model("xhigh", "gemini-4-carbon")
+        self.assertEqual(eff, "high")
+        self.assertIsNotNone(reason)
+        self.assertIn("xhigh", reason)
+        self.assertIn("high", reason)
+
+        self.assertEqual(clamp_effort_for_model("xhigh", "gemini-4-neon"), ("xhigh", None))
+        self.assertEqual(clamp_effort_for_model("max", "gemini-4-neon-exp"), ("xhigh", "clamped effort 'max' -> 'xhigh' for model 'gemini-4-neon-exp'"))
+
+        eff_claude, reason_claude = clamp_effort_for_model("xhigh", "claude-opus-5-5")
+        self.assertEqual(eff_claude, "high")
+        self.assertIsNotNone(reason_claude)
+
+        # Unmatched model & unknown effort pass through
+        self.assertEqual(clamp_effort_for_model("max", "custom-local-model"), ("max", None))
+        self.assertEqual(clamp_effort_for_model("turbo", "gemini-4-carbon"), ("turbo", None))
+
+        # Empty / None effort
+        self.assertEqual(clamp_effort_for_model(None, "gemini-4-carbon"), (None, None))
+        self.assertEqual(clamp_effort_for_model("   ", "gemini-4-carbon"), (None, None))
+
+        # Case normalization & within-cap values
+        self.assertEqual(clamp_effort_for_model("MEDIUM", "GEMINI-4-CARBON"), ("medium", None))
+
+    def test_clamp_effort_for_model_user_override_and_specificity(self) -> None:
+        raised_cfg = {
+            "model_capabilities": {
+                "gemini-4-carbon*": {"max_effort": "xhigh"},
+            }
+        }
+        self.assertEqual(clamp_effort_for_model("xhigh", "gemini-4-carbon", raised_cfg), ("xhigh", None))
+
+        lowered_cfg = {
+            "model_capabilities": {
+                "gemini-4-neon*": {"max_effort": "medium"},
+            }
+        }
+        eff, reason = clamp_effort_for_model("high", "gemini-4-neon", lowered_cfg)
+        self.assertEqual(eff, "medium")
+        self.assertIsNotNone(reason)
+
+        specific_cfg = {
+            "model_capabilities": {
+                "claude-opus-*": {"max_effort": "xhigh"},
+            }
+        }
+        self.assertEqual(clamp_effort_for_model("xhigh", "claude-opus-5-5", specific_cfg), ("xhigh", None))
+        eff_sonnet, reason_sonnet = clamp_effort_for_model("xhigh", "claude-sonnet-5", specific_cfg)
+        self.assertEqual(eff_sonnet, "high")
+        self.assertIsNotNone(reason_sonnet)
 
 
 if __name__ == "__main__":

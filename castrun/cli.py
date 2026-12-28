@@ -2193,6 +2193,30 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             print(t("cli.inspect.read_repo_violations", files=res["read_repo_violations"]))
         if res.get("read_only_violation"):
             print(t("cli.inspect.read_only_violation", files=res.get("touched_files")))
+        step_report = res.get("step_report")
+        if isinstance(step_report, dict) and step_report:
+            rep_status = str(step_report.get("status") or "-")
+            rep_notes = str(step_report.get("notes") or "").strip()
+            notes_suffix = f" — {rep_notes}" if rep_notes else ""
+            print(t("cli.inspect.step_report", status=rep_status, notes=notes_suffix))
+        diff_check = res.get("report_diff_check")
+        if isinstance(diff_check, dict):
+            claimed_not_changed = diff_check.get("claimed_not_changed") or []
+            if claimed_not_changed:
+                print(
+                    t(
+                        "cli.inspect.report_claimed_not_changed",
+                        files=", ".join(claimed_not_changed),
+                    )
+                )
+            changed_not_claimed = diff_check.get("changed_not_claimed") or []
+            if changed_not_claimed:
+                print(
+                    t(
+                        "cli.inspect.report_changed_not_claimed",
+                        files=", ".join(changed_not_claimed),
+                    )
+                )
         if res["verify_exit_code"] is not None:
             warn = ""
             if res["verify_exit_code"] not in (0, None) and res["status"] == "completed":

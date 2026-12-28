@@ -7,6 +7,8 @@ from typing import Any
 from ..executor_rules import ensure_rule_dir, with_rule_dir
 from .base import BaseRunner, ParsedEvent, RunContext, safe_json_loads
 
+_AGY_EFFORT_SUFFIXES = ("-none", "-low", "-medium", "-high", "-xhigh", "-max")
+
 
 def _extract_agy_usage(res: dict[str, Any]) -> dict[str, Any]:
     """Normalize Antigravity `result` usage fields to common dispatcher keys."""
@@ -49,6 +51,10 @@ class AntigravityRunner(BaseRunner):
 
         if ctx.model:
             cmd.extend(["--model", ctx.model])
+
+        eff = ctx.effort.strip().lower() if isinstance(ctx.effort, str) else ""
+        if eff and not (ctx.model or "").strip().lower().endswith(_AGY_EFFORT_SUFFIXES):
+            cmd.extend(["--effort", eff])
 
         for extra_dir in with_rule_dir(ctx.add_dirs, str(ensure_rule_dir("antigravity"))):
             cmd.extend(["--add-dir", extra_dir])

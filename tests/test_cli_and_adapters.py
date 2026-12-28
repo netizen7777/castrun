@@ -159,7 +159,12 @@ class TestCliAndAdapters(unittest.TestCase):
         self.assertIn("pnpm typecheck", prompt)
         self.assertIn("只读 `sample-api`", prompt)
         self.assertIn("白名单 `src/views/export/`", prompt)
-        self.assertTrue(prompt.startswith("实现导出\n"))
+        self.assertTrue(prompt.startswith("## 边界\n"))
+        self.assertFalse(prompt.startswith("实现导出"))
+        self.assertLess(prompt.index("## 边界"), prompt.index("## 参考"))
+        self.assertLess(prompt.index("## 参考"), prompt.index("## 白名单"))
+        self.assertLess(prompt.index("## 白名单"), prompt.index("## 任务"))
+        self.assertLess(prompt.index("## 任务"), prompt.index("## 验证"))
         self.assertNotIn("Dispatch Task", prompt)
         self.assertIn("## 任务\n实现导出", prompt)
         self.assertNotIn("执行纪律", prompt)
@@ -2330,6 +2335,175 @@ class TestCliAndAdapters(unittest.TestCase):
                     self.assertEqual(rc_rb_det, 0)
                     self.assertEqual(len(spawned_cmds), 1)
                     self.assertIn("--allow-concurrent", spawned_cmds[0])
+
+
+    def test_plan_spec_shared_context_round_trip(self) -> None:
+        base_task = {"id": "t1", "prompt": "do work", "workspace": "/tmp/repo"}
+
+        # Missing shared_context defaults to None
+        legacy = PlanSpec.from_dict({"run_name": "legacy-plan", "tasks": [base_task]})
+        self.assertIsNone(legacy.shared_context)
+        self.assertIsNone(legacy.to_dict()["shared_context"])
+
+        # Whitespace-only shared_context is stripped to None
+        blank = PlanSpec.from_dict(
+            {"run_name": "blank-ctx", "tasks": [base_task], "shared_context": "   \n\t "}
+        )
+        self.assertIsNone(blank.shared_context)
+
+        # Populated shared_context round-trips cleanly
+        populated = PlanSpec.from_dict(
+            {
+                "run_name": "with-ctx",
+                "tasks": [base_task],
+                "shared_context": "  全局约束：仅使用 stdlib，保持 UTF-8。\n",
+            }
+        )
+        self.assertEqual(populated.shared_context, "全局约束：仅使用 stdlib，保持 UTF-8。")
+        reloaded = PlanSpec.from_dict(populated.to_dict())
+        self.assertEqual(reloaded.shared_context, "全局约束：仅使用 stdlib，保持 UTF-8。")
+
+    def test_task_result_new_fields_backward_compat_and_round_trip(self) -> None:
+        # Legacy manifest dict without effort / step_report / report_diff_check
+        legacy = TaskResult.from_dict(
+            {
+                "task_id": "t-legacy",
+                "status": "completed",
+                "worker": "cursor",
+                "model": "auto",
+            }
+        )
+        self.assertIsNone(legacy.effort)
+        self.assertIsNone(legacy.step_report)
+        self.assertIsNone(legacy.report_diff_check)
+
+        # Round-trip when all three fields are populated
+        step_report = {
+            "status": "done",
+            "files_changed": ["castrun/models.py"],
+            "commands_run": ["pytest"],
+            "notes": "all green",
+        }
+        diff_check = {
+            "claimed_not_changed": [],
+            "changed_not_claimed": ["tests/test_cli_and_adapters.py"],
+        }
+        full = TaskResult(
+            task_id="t-full",
+            status="completed",
+            worker="antigravity",
+            model="gemini-4-neon",
+            effort="high",
+            step_report=step_report,
+            report_diff_check=diff_check,
+        )
+        reloaded = TaskResult.from_dict(full.to_dict())
+        self.assertEqual(reloaded.effort, "high")
+        self.assertEqual(reloaded.step_report, step_report)
+        self.assertEqual(reloaded.report_diff_check, diff_check)
+
+    def test_compose_task_prompt_prefix_cache_order(self) -> None:
+        shared_ctx = "全局约定：保持纯标准库，不要改无关文件。"
+        shared_refs = ["/repo/docs/context/shared-spec.md"]
+        write_dirs = {"sample-web": "/repo/sample-web"}
+        read_dirs = {"sample-api": "/repo/sample-api"}
+
+        dep_res = TaskResult(
+            task_id="t0",
+            status="completed",
+            worker="antigravity",
+            model="gemini-4-neon",
+            changed_files={"sample-web": ["src/base.ts"]},
+            response_summary="base ready",
+        )
+        task_a = TaskSpec(
+            id="ta",
+            workspace="sample-ws",
+            context_files=shared_refs,
+            owned_paths=["src/feature-a/"],
+            verify_cmd="pnpm test:a",
+            verify_strict=True,
+            prompt="实现功能 A。补充单测。",
+        )
+        task_b = TaskSpec(
+            id="tb",
+            workspace="sample-ws",
+            context_files=shared_refs,
+            owned_paths=["src/feature-b/"],
+            verify_cmd="pnpm test:b",
+            verify_strict=True,
+            prompt="实现功能 B。检查边界。",
+        )
+        route = RouteDecision(
+            task_id="ta",
+            track="default",
+            worker="antigravity",
+            model="gemini-4-neon",
+            agy_pool="Gemini Models",
+            isolation="direct",
+            reason="default",
+            workspace_path="/repo/sample-ws.code-workspace",
+            primary_repo="/repo/sample-web",
+            write_repos=["sample-web"],
+            read_repos=["sample-api"],
+        )
+
+        prompt_a = compose_task_prompt(
+            task=task_a,
+            route=route,
+            dependency_summaries={"t0": dep_res},
+            execution_write_dirs=write_dirs,
+            execution_read_dirs=read_dirs,
+            shared_context=shared_ctx,
+        )
+        prompt_b = compose_task_prompt(
+            task=task_b,
+            route=route,
+            dependency_summaries=None,
+            execution_write_dirs=write_dirs,
+            execution_read_dirs=read_dirs,
+            shared_context=shared_ctx,
+        )
+
+        # Neither starts with task opening line; both start with ## 公共上下文
+        self.assertTrue(prompt_a.startswith("## 公共上下文\n"))
+        self.assertTrue(prompt_b.startswith("## 公共上下文\n"))
+        self.assertFalse(prompt_a.startswith(task_opening_line(task_a.prompt)))
+        self.assertFalse(prompt_b.startswith(task_opening_line(task_b.prompt)))
+
+        # Byte-for-byte identical prefix through ## 公共上下文, ## 边界, and ## 参考
+        marker = "\n\n## 白名单\n"
+        prefix_a = prompt_a.split(marker, 1)[0]
+        prefix_b = prompt_b.split(marker, 1)[0]
+        self.assertEqual(prefix_a, prefix_b)
+        self.assertIn("## 公共上下文", prefix_a)
+        self.assertIn("## 边界", prefix_a)
+        self.assertIn("## 参考", prefix_a)
+
+        # Strict section order on prompt_a
+        order = [
+            "## 公共上下文",
+            "## 边界",
+            "## 参考",
+            "## 白名单",
+            "## 上游",
+            "## 任务",
+            "## 验证",
+        ]
+        positions = [prompt_a.index(h) for h in order]
+        self.assertEqual(positions, sorted(positions))
+
+        # Blank or None shared_context omits ## 公共上下文
+        for empty_ctx in (None, "", "   \n  "):
+            p = compose_task_prompt(
+                task=task_b,
+                route=route,
+                execution_write_dirs=write_dirs,
+                execution_read_dirs=read_dirs,
+                shared_context=empty_ctx,
+            )
+            self.assertNotIn("## 公共上下文", p)
+            self.assertTrue(p.startswith("## 边界\n"))
 
 
 if __name__ == "__main__":

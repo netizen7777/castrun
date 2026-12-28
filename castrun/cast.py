@@ -14,7 +14,7 @@ from typing import Any
 
 from . import security
 from .ask_protocol import build_ask_prompt_section, parse_castrun_ask
-from .config import is_isolated_track, load_config
+from .config import clamp_effort_for_model, is_isolated_track, load_config
 from .diff_collector import CollectedDiff, collect_uncommitted_diff
 from .engine import _collect_external_context_dirs, _watchdog_for
 from .fs_guard import DirSnapshot, capture_snapshot, diff_snapshot
@@ -734,12 +734,16 @@ def run_cast(
     if prev_track_override is not None and to_worker is None and selected_worker == prev_worker:
         track_override = prev_track_override
 
-    if resume_ref and prev_worker and selected_worker != prev_worker:
-        resume_session_id = None
     if resume_ref and prev_worker and selected_worker == prev_worker and notice == _self_explicit_notice():
         notice = None
 
-    effective_effort = str(effort or scene.effort or "medium").strip().lower()
+    if effort is not None and str(effort).strip():
+        raw_effort = str(effort).strip().lower()
+    elif resume_ref and prev_res and selected_worker == prev_res.worker and prev_res.effort:
+        raw_effort = str(prev_res.effort).strip().lower()
+    else:
+        raw_effort = str(scene.effort or "medium").strip().lower()
+
     if model and str(model).strip():
         effective_model = str(model).strip()
     elif resume_ref and prev_res and selected_worker == prev_res.worker and prev_res.model:
@@ -749,10 +753,26 @@ def run_cast(
     else:
         effective_model = resolve_model_for_worker(
             selected_worker,
-            _effort_to_profile(effective_effort),
+            _effort_to_profile(raw_effort),
             None,
             config,
         )
+
+    clamped_effort, _clamp_reason = clamp_effort_for_model(raw_effort, effective_model, config)
+    effective_effort = clamped_effort or raw_effort
+
+    if resume_ref:
+        prev_eff_norm = (
+            str(prev_res.effort).strip().lower()
+            if (prev_res is not None and prev_res.effort)
+            else None
+        )
+        if (
+            (prev_worker and selected_worker != prev_worker)
+            or (prev_res is not None and prev_res.model and effective_model != prev_res.model)
+            or (prev_eff_norm and effective_effort != prev_eff_norm)
+        ):
+            resume_session_id = None
 
     # Diff collection if scene requires diff or --diff was specified.
     want_diff = bool(scene.diff) or (diff_ref is not None and diff_ref is not False)
@@ -923,6 +943,7 @@ def run_cast(
             read_only_violation=read_only_violation,
             ask_history=prev_ask_history,
             ask_count=prev_ask_count,
+            effort=clamped_effort,
         )
     else:
         if (
@@ -953,6 +974,7 @@ def run_cast(
                 pending_question=parsed_question,
                 ask_history=prev_ask_history,
                 ask_count=prev_ask_count + 1,
+                effort=clamped_effort,
             )
         else:
             status = "failed" if proc_res.is_error else "completed"
@@ -972,6 +994,7 @@ def run_cast(
                 read_only_violation=read_only_violation,
                 ask_history=prev_ask_history,
                 ask_count=prev_ask_count,
+                effort=clamped_effort,
             )
 
     manifest.results[task_id] = result

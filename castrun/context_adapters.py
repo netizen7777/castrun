@@ -1565,10 +1565,18 @@ def compose_task_prompt(
     execution_write_dirs: dict[str, str] | None = None,
     execution_read_dirs: dict[str, str] | None = None,
     verify_command: str | None = None,
+    shared_context: str | None = None,
 ) -> str:
-    """Build the per-task prompt. Executor discipline is loaded as worker rules."""
-    opening = task_opening_line(task.prompt)
-    lines: list[str] = [opening, "", "## 边界"] if opening else ["## 边界"]
+    """Build the per-task prompt in stable-prefix-first order for prompt caching."""
+    lines: list[str] = []
+
+    shared_ctx = (shared_context or "").strip()
+    if shared_ctx:
+        lines.append("## 公共上下文")
+        lines.append(shared_ctx)
+        lines.append("")
+
+    lines.append("## 边界")
 
     write_map = execution_write_dirs or {}
     read_map = execution_read_dirs or {}
@@ -1582,9 +1590,6 @@ def compose_task_prompt(
     for repo_name, repo_path in read_map.items():
         lines.append(f"- 只读 `{repo_name}`: `{repo_path}`")
 
-    for pat in task.owned_paths:
-        lines.append(f"- 白名单 `{pat}`")
-
     if task.read_only:
         lines.append("- 本任务只读")
 
@@ -1594,6 +1599,12 @@ def compose_task_prompt(
         for cf in task.context_files:
             kind = classify_context_file(cf)
             lines.append(f"- [{kind}] `{cf}`")
+
+    if task.owned_paths:
+        lines.append("")
+        lines.append("## 白名单")
+        for pat in task.owned_paths:
+            lines.append(f"- 白名单 `{pat}`")
 
     if dependency_summaries:
         lines.append("")

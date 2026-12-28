@@ -27,7 +27,13 @@ from .ask_protocol import (
     resolve_reply_payload,
 )
 from .checkpoint import create_git_checkpoint, restore_git_checkpoint
-from .config import atomic_write_json, is_isolated_track, load_config, load_repo_override
+from .config import (
+    atomic_write_json,
+    clamp_effort_for_model,
+    is_isolated_track,
+    load_config,
+    load_repo_override,
+)
 from .context_adapters import compose_task_prompt
 from .fs_guard import DirSnapshot, capture_snapshot, diff_snapshot
 from .models import (
@@ -55,6 +61,7 @@ from .quota import (
     resolve_model_chain,
     resolve_model_for_worker,
 )
+from .report_protocol import cross_check_report_diff, parse_castrun_report
 from .runners import get_runner
 from .runners.base import RunContext, execute_process
 from .run_guard import WorkspaceRunLock, collect_direct_write_repos
@@ -1086,6 +1093,7 @@ class DispatcherEngine:
             execution_write_dirs=exec_write_dirs,
             execution_read_dirs=exec_read_dirs,
             verify_command=verify_cmd,
+            shared_context=manifest.plan.shared_context,
         )
         if effective_allow_ask and task.max_asks > 0 and prev_ask_count < task.max_asks:
             ask_section = build_ask_prompt_section(
@@ -1102,20 +1110,24 @@ class DispatcherEngine:
 
         active_worker = route.worker
         active_model = route.model
+        active_effort: str | None = None
         fallback_from: str | None = None
         profile_for_chain = task.profile or str(
             config.get("tracks", {}).get(route.track, {}).get("default_profile", "fast")
         )
 
         async def _invoke_worker(worker_name: str, model_id: str, suffix: str = "") -> Any:
+            nonlocal active_effort
             runner = get_runner(worker_name, home_override=self.home_override)
             first_to, idle_to = _watchdog_for(worker_name, config)
             ctx_window = _resolve_worker_option(
                 task.context_window, worker_name, profile_for_chain, "context_window", config
             )
-            eff = _resolve_worker_option(
+            raw_eff = _resolve_worker_option(
                 task.effort, worker_name, profile_for_chain, "effort", config
             )
+            eff, _clamp_reason = clamp_effort_for_model(raw_eff, model_id, config)
+            active_effort = eff
             ctx = RunContext(
                 first_activity_timeout=first_to,
                 idle_timeout=idle_to,
@@ -1471,6 +1483,7 @@ class DispatcherEngine:
                 pending_question=parsed_question,
                 ask_history=prev_ask_history,
                 ask_count=new_ask_count,
+                effort=active_effort,
             )
             async with manifest_lock:
                 self.store.save_task_summary(run_id, suspended)
@@ -1504,9 +1517,21 @@ class DispatcherEngine:
                 notify_run_needs_input(manifest, task.id, parsed_question, config)
             return suspended
 
+        step_report = parse_castrun_report(proc_res.response_text or "")
+        report_diff_check = (
+            cross_check_report_diff(step_report, changed_files)
+            if step_report is not None
+            else None
+        )
+        report_blocked = (
+            step_report is not None
+            and step_report.get("status") == "blocked"
+            and not proc_res.is_error
+        )
+
         verify_exit_code: int | None = None
         verify_output = ""
-        if verify_cmd and not proc_res.is_error:
+        if verify_cmd and not proc_res.is_error and not report_blocked:
             verify_exit_code, verify_output = self._run_verify_cmd(
                 verify_cmd, Path(primary_exec_dir), extra_env
             )
@@ -1527,12 +1552,19 @@ class DispatcherEngine:
                         rollback_errors.append(f"{repo_name}: {rb_exc}")
                 rolled_back = restored_any and not rollback_errors
 
-        status = _final_task_status(
-            proc_res.is_error,
-            verify_exit_code,
-            verify_strict or task.rollback_on_verify_fail,
-        )
-        task_error = proc_res.error_message
+        if report_blocked:
+            status = "failed"
+            blocked_notes = (step_report.get("notes") or "").strip() if step_report else ""
+            task_error: str | None = (
+                f"Worker circuit-breaker blocked: {blocked_notes or 'no reason provided'}"
+            )
+        else:
+            status = _final_task_status(
+                proc_res.is_error,
+                verify_exit_code,
+                verify_strict or task.rollback_on_verify_fail,
+            )
+            task_error = proc_res.error_message
         if rollback_errors:
             rb_msg = "Auto-rollback failed: " + "; ".join(rollback_errors)
             task_error = f"{task_error}\n{rb_msg}" if task_error else rb_msg
@@ -1566,6 +1598,9 @@ class DispatcherEngine:
             pending_question=None,
             ask_history=prev_ask_history,
             ask_count=prev_ask_count,
+            effort=active_effort,
+            step_report=step_report,
+            report_diff_check=report_diff_check,
         )
 
         async with manifest_lock:
@@ -2545,6 +2580,7 @@ class DispatcherEngine:
         escalate: bool = False,
         worker: str | None = None,
         model: str | None = None,
+        effort: str | None = None,
         *,
         manifest: RunManifest | None = None,
         manifest_lock: asyncio.Lock | None = None,
@@ -2589,6 +2625,7 @@ class DispatcherEngine:
                 pending_question=prev_res.pending_question,
                 ask_history=prev_ask_history,
                 ask_count=prev_ask_count,
+                effort=prev_res.effort,
             )
             now_ts = time.time()
             async with effective_lock:
@@ -2674,6 +2711,14 @@ class DispatcherEngine:
         target_model = model or prev_res.model
         resume_sid: str | None = prev_res.session_id
         effective_prompt = prompt
+        resume_profile = (
+            "strong"
+            if escalate
+            else (
+                task.profile
+                or str(config.get("tracks", {}).get(route.track, {}).get("default_profile", "fast"))
+            )
+        )
 
         if escalate:
             tracks_cfg = config.get("tracks") or {}
@@ -2705,22 +2750,68 @@ class DispatcherEngine:
             )
             target_worker = esc_route.worker
             target_model = esc_route.model
-            if target_worker != prev_res.worker:
-                resume_sid = None
-                orig_task_block = (
-                    f"原始任务要求：\n{task.prompt}\n\n" if prev_res.status == "needs_input" else ""
-                )
-                effective_prompt = (
-                    f"[Escalated Follow-up for Task {task_id}]\n"
-                    f"上一轮由 {prev_res.worker} ({prev_res.model}) 执行，状态：{prev_res.status}。\n"
-                    f"已有改动文件：{prev_res.changed_files}\n"
-                    f"上一轮报错/验证输出：{prev_res.error or prev_res.verify_output}\n\n"
-                    f"{orig_task_block}"
-                    f"本轮修复要求：\n{prompt}"
-                )
+            raw_target_effort = (
+                effort
+                if effort is not None
+                else _resolve_worker_option(task.effort, target_worker, "strong", "effort", config)
+            )
         elif worker and worker != prev_res.worker:
-            resume_sid = None
             target_model = model or resolve_model_for_worker(worker, task.profile or "fast", None, config)
+            raw_target_effort = (
+                effort
+                if effort is not None
+                else _resolve_worker_option(
+                    task.effort, target_worker, resume_profile, "effort", config
+                )
+            )
+        else:
+            if effort is not None:
+                raw_target_effort = effort
+            elif model and model != prev_res.model:
+                raw_target_effort = (
+                    prev_res.effort
+                    if prev_res.effort is not None
+                    else _resolve_worker_option(
+                        task.effort, target_worker, resume_profile, "effort", config
+                    )
+                )
+            else:
+                # Plain same-config resume: lock effort to previous attempt
+                raw_target_effort = prev_res.effort
+
+        target_effort, _clamp_reason = clamp_effort_for_model(
+            raw_target_effort, target_model, config
+        )
+        prev_eff_norm = (prev_res.effort or "").strip().lower() or None
+        target_eff_norm = (target_effort or "").strip().lower() or None
+        must_reset_session = (
+            bool(escalate)
+            or (target_worker != prev_res.worker)
+            or (target_model != prev_res.model)
+            or (target_eff_norm != prev_eff_norm)
+        )
+        if must_reset_session:
+            resume_sid = None
+            header = (
+                f"[Escalated Follow-up for Task {task_id}]"
+                if escalate
+                else f"[Fresh Session Follow-up for Task {task_id}]"
+            )
+            prev_effort_str = f", effort={prev_res.effort}" if prev_res.effort else ""
+            prior_notes_parts: list[str] = []
+            if isinstance(prev_res.step_report, dict) and prev_res.step_report.get("notes"):
+                prior_notes_parts.append(str(prev_res.step_report["notes"]))
+            if prev_res.error or prev_res.verify_output:
+                prior_notes_parts.append(str(prev_res.error or prev_res.verify_output))
+            prior_notes = "\n".join(prior_notes_parts) or "无"
+            effective_prompt = (
+                f"{header}\n"
+                f"上一轮由 {prev_res.worker} ({prev_res.model}{prev_effort_str}) 执行，状态：{prev_res.status}。\n"
+                f"已有改动文件：{prev_res.changed_files}\n"
+                f"上一轮摘要/报错/验证输出：{prior_notes}\n\n"
+                f"原始任务要求：\n{task.prompt}\n\n"
+                f"本轮修复要求：\n{prompt}"
+            )
 
         if (
             resume_sid is None
@@ -2746,11 +2837,6 @@ class DispatcherEngine:
         )
         runner = get_runner(target_worker, home_override=self.home_override)
         _first_to, _idle_to = _watchdog_for(target_worker, config)
-        resume_profile = (
-            "strong"
-            if escalate
-            else (task.profile or str(config.get("tracks", {}).get(route.track, {}).get("default_profile", "fast")))
-        )
         ctx = RunContext(
             first_activity_timeout=_first_to,
             idle_timeout=_idle_to,
@@ -2767,9 +2853,7 @@ class DispatcherEngine:
             context_window=_resolve_worker_option(
                 task.context_window, target_worker, resume_profile, "context_window", config
             ),
-            effort=_resolve_worker_option(
-                task.effort, target_worker, resume_profile, "effort", config
-            ),
+            effort=target_effort,
             title=prompt or task.prompt,
         )
         ev_path = tdir / "events.resume.jsonl"
@@ -2912,6 +2996,7 @@ class DispatcherEngine:
                 pending_question=parsed_question,
                 ask_history=prev_ask_history,
                 ask_count=new_ask_count,
+                effort=target_effort,
             )
             async with effective_lock:
                 manifest.results[task_id] = suspended
@@ -2947,9 +3032,21 @@ class DispatcherEngine:
                 notify_run_needs_input(manifest, task_id, parsed_question, config)
             return suspended
 
+        step_report = parse_castrun_report(proc_res.response_text or "")
+        report_diff_check = (
+            cross_check_report_diff(step_report, changed_files)
+            if step_report is not None
+            else None
+        )
+        report_blocked = (
+            step_report is not None
+            and step_report.get("status") == "blocked"
+            and not proc_res.is_error
+        )
+
         verify_exit_code: int | None = None
         verify_output = ""
-        if verify_cmd and not proc_res.is_error:
+        if verify_cmd and not proc_res.is_error and not report_blocked:
             verify_exit_code, verify_output = self._run_verify_cmd(
                 verify_cmd, Path(primary_exec_dir), extra_env
             )
@@ -2970,12 +3067,19 @@ class DispatcherEngine:
                         rollback_errors.append(f"{repo_name}: {rb_exc}")
                 rolled_back = restored_any and not rollback_errors
 
-        status = _final_task_status(
-            proc_res.is_error,
-            verify_exit_code,
-            verify_strict or task.rollback_on_verify_fail,
-        )
-        task_error = proc_res.error_message
+        if report_blocked:
+            status = "failed"
+            blocked_notes = (step_report.get("notes") or "").strip() if step_report else ""
+            task_error = (
+                f"Worker circuit-breaker blocked: {blocked_notes or 'no reason provided'}"
+            )
+        else:
+            status = _final_task_status(
+                proc_res.is_error,
+                verify_exit_code,
+                verify_strict or task.rollback_on_verify_fail,
+            )
+            task_error = proc_res.error_message
         if rollback_errors:
             rb_msg = "Auto-rollback failed: " + "; ".join(rollback_errors)
             task_error = f"{task_error}\n{rb_msg}" if task_error else rb_msg
@@ -3009,6 +3113,9 @@ class DispatcherEngine:
             pending_question=None,
             ask_history=prev_ask_history,
             ask_count=prev_ask_count,
+            effort=target_effort,
+            step_report=step_report,
+            report_diff_check=report_diff_check,
         )
         async with effective_lock:
             manifest.results[task_id] = updated
@@ -3053,6 +3160,7 @@ class DispatcherEngine:
         escalate: bool = False,
         worker: str | None = None,
         model: str | None = None,
+        effort: str | None = None,
     ) -> TaskResult:
         """Synchronous wrapper around resume_task_async."""
         return asyncio.run(
@@ -3063,6 +3171,7 @@ class DispatcherEngine:
                 escalate=escalate,
                 worker=worker,
                 model=model,
+                effort=effort,
             )
         )
 

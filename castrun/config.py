@@ -7,11 +7,15 @@ import json
 import os
 import stat
 import threading
+from collections.abc import Mapping
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
 from .i18n import t
 from .origin import normalize_origin
+
+EFFORT_ORDER: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
 
 BUILTIN_ROLE_DEFAULT_LABELS: dict[str, tuple[str, ...]] = {
     "scout": ("代码摸底员", "Scout"),
@@ -189,6 +193,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "context_window": None,
             "effort": None,
         },
+    },
+    "model_capabilities": {
+        "gemini-4-carbon*": {"max_effort": "high"},
+        "gemini-4-neon*": {"max_effort": "xhigh"},
+        "gemini-helium*": {"max_effort": "xhigh"},
+        "gemini-4-hydrogen*": {"max_effort": "xhigh"},
+        "claude-*": {"max_effort": "high"},
     },
     "default_timeout_seconds": 2400,
     "watchdog": {
@@ -580,3 +591,60 @@ def load_repo_override(repo_path: Path | str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Invalid override JSON object in {override_path}")
     return data
+
+
+def clamp_effort_for_model(
+    effort: str | None,
+    model: str | None,
+    config: Mapping[str, Any] | None = None,
+) -> tuple[str | None, str | None]:
+    """Clamp an effort level to a model's configured `max_effort` capability.
+
+    Returns `(effective_effort, clamp_reason)`.
+    """
+    norm_effort = effort.strip().lower() if isinstance(effort, str) else ""
+    if not norm_effort:
+        return None, None
+
+    model_clean = model.strip() if isinstance(model, str) else ""
+    model_lower = model_clean.lower()
+    if not model_lower or norm_effort not in EFFORT_ORDER:
+        return norm_effort, None
+
+    merged_caps: dict[str, Any] = {}
+    default_caps = DEFAULT_CONFIG.get("model_capabilities")
+    if isinstance(default_caps, Mapping):
+        for pattern, spec in default_caps.items():
+            if isinstance(pattern, str):
+                merged_caps[pattern.strip().lower()] = spec
+    if isinstance(config, Mapping):
+        user_caps = config.get("model_capabilities")
+        if isinstance(user_caps, Mapping):
+            for pattern, spec in user_caps.items():
+                if isinstance(pattern, str):
+                    merged_caps[pattern.strip().lower()] = spec
+
+    best_key: tuple[int, int, int] | None = None
+    best_spec: Any = None
+    for pattern, spec in merged_caps.items():
+        if not pattern or not fnmatchcase(model_lower, pattern):
+            continue
+        is_exact = 0 if any(ch in pattern for ch in "*?[]") else 1
+        literal_len = len(pattern.replace("*", "").replace("?", ""))
+        rank_key = (is_exact, literal_len, len(pattern))
+        if best_key is None or rank_key > best_key:
+            best_key = rank_key
+            best_spec = spec
+
+    if not isinstance(best_spec, Mapping):
+        return norm_effort, None
+
+    raw_max = best_spec.get("max_effort")
+    max_effort = raw_max.strip().lower() if isinstance(raw_max, str) else ""
+    if not max_effort or max_effort not in EFFORT_ORDER:
+        return norm_effort, None
+
+    if EFFORT_ORDER.index(norm_effort) > EFFORT_ORDER.index(max_effort):
+        return max_effort, f"clamped effort '{norm_effort}' -> '{max_effort}' for model '{model_clean}'"
+
+    return norm_effort, None

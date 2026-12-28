@@ -284,20 +284,25 @@ class PlanSpec:
     run_name: str
     tasks: list[TaskSpec] = field(default_factory=list)
     notes: str | None = None
+    shared_context: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "run_name": self.run_name,
             "tasks": [t.to_dict() for t in self.tasks],
             "notes": self.notes,
+            "shared_context": self.shared_context,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PlanSpec:
+        raw_shared = data.get("shared_context")
+        shared_context = str(raw_shared).strip() if raw_shared is not None else ""
         return cls(
             run_name=str(data.get("run_name") or "dispatch-run"),
             tasks=[TaskSpec.from_dict(t) for t in data.get("tasks", [])],
             notes=data.get("notes"),
+            shared_context=shared_context or None,
         )
 
 
@@ -461,6 +466,9 @@ class TaskResult:
     pending_question: TaskQuestion | None = None
     ask_history: list[TaskQuestion] = field(default_factory=list)
     ask_count: int = 0
+    effort: str | None = None
+    step_report: dict[str, Any] | None = None
+    report_diff_check: dict[str, list[str]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -488,6 +496,20 @@ class TaskResult:
         ]
         raw_ask_count = data.get("ask_count")
         ask_count = max(0, int(raw_ask_count)) if raw_ask_count is not None else 0
+        raw_effort = data.get("effort")
+        effort = (str(raw_effort).strip().lower() if raw_effort is not None else "") or None
+        raw_step_report = data.get("step_report")
+        step_report = dict(raw_step_report) if isinstance(raw_step_report, dict) else None
+        raw_diff_check = data.get("report_diff_check")
+        report_diff_check = (
+            {
+                str(k): [str(x) for x in v]
+                for k, v in raw_diff_check.items()
+                if isinstance(v, list)
+            }
+            if isinstance(raw_diff_check, dict)
+            else None
+        )
         return cls(
             task_id=str(data["task_id"]),
             status=str(data["status"]),
@@ -517,6 +539,9 @@ class TaskResult:
             pending_question=pending_question,
             ask_history=ask_history,
             ask_count=ask_count,
+            effort=effort,
+            step_report=step_report,
+            report_diff_check=report_diff_check,
         )
 
 

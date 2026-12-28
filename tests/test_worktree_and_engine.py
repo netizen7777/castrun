@@ -513,12 +513,12 @@ class TestWorktreeAndEngine(unittest.TestCase):
             self.assertEqual(recorded[0]["model"], DEFAULT_CONFIG["models"]["codebuddy"]["fast"])
             self.assertEqual(recorded[0]["context_window"], "600k")
             self.assertIsNone(recorded[0]["effort"])
-            # Escalated resume: same codebuddy worker upgraded in-place to strong (1m / max)
+            # Escalated resume: same codebuddy worker upgraded to strong (1m / max) with a fresh session
             self.assertEqual(recorded[1]["worker"], "codebuddy")
             self.assertEqual(recorded[1]["model"], DEFAULT_CONFIG["models"]["codebuddy"]["strong"])
             self.assertEqual(recorded[1]["context_window"], "1m")
             self.assertEqual(recorded[1]["effort"], "max")
-            self.assertEqual(recorded[1]["resume_session_id"], "cb-sess-1")
+            self.assertIsNone(recorded[1]["resume_session_id"])
 
     def test_bootstrap_worktree_auto_cow_monorepo_and_cow_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
