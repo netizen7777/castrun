@@ -701,7 +701,10 @@ def test_analyze_plan_risks_and_preview_block_unsafe_context_files(tmp_path: Pat
         "HOME": str(fake_home),
         "USERPROFILE": str(fake_home),
     }
-    with patch.dict(os.environ, env, clear=False):
+    with (
+        patch.dict(os.environ, env, clear=False),
+        patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+    ):
         risks = analyze_plan_risks(unsafe_plan)
         errors, _warnings = split_plan_risks(risks)
         assert any(r["code"] == "unsafe_context_path" and r["severity"] == "error" for r in errors)

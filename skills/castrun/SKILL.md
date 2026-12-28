@@ -33,3 +33,4 @@ castrun cast show [--me <client>] [--cwd <dir>]
 - 重型工程调度与客户端增强：`references/engineering-run.md`
 - 浏览器/E2E QA 验收与缺陷修复：`references/browser-qa-handoff.md`
 - 自定义场景、接入新工具与偏好配置：`references/extend.md`
+- 历史归档与空间维护：`castrun archive scan` / Monitor 顶栏归档抽屉

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, security
+from .archive import extract_archive_preview, get_archive_summary, list_archived
 from .cli import build_handoff
 from .config import load_config
 from .engine import DispatcherEngine
@@ -177,11 +178,16 @@ def _tool_definitions() -> list[Any]:
         types.Tool(
             name="list_runs",
             title="List Dispatch Runs",
-            description="List recent castrun runs with status and task counts.",
+            description="List recent castrun runs with status, task counts, and read-only archive summary hints.",
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "limit": {"type": "integer", "description": "Maximum number of runs to return (default 20)."}
+                    "limit": {"type": "integer", "description": "Maximum number of runs to return (default 20)."},
+                    "include_archived": {
+                        "type": "boolean",
+                        "description": "Include archived runs (read-only metadata) in the returned list (default false).",
+                        "default": False,
+                    },
                 },
             },
         ),
@@ -799,6 +805,141 @@ def _resolve_focus_workspace_context(
     return None
 
 
+def _build_archive_hint(
+    *,
+    home_override: Path | str | None,
+    origin: str,
+) -> dict[str, int]:
+    """Compute lightweight read-only archive summary hint (best-effort)."""
+    try:
+        summary = get_archive_summary(home_override=home_override, origin=origin)
+        return {
+            "candidate_count": int(summary.get("eligible_count") or 0),
+            "reclaimable_bytes": int(summary.get("eligible_bytes") or 0),
+            "purge_candidate_count": int(summary.get("purge_eligible_count") or 0),
+            "archived_count": int(summary.get("archived_count") or 0),
+        }
+    except Exception:
+        return {
+            "candidate_count": 0,
+            "reclaimable_bytes": 0,
+            "purge_candidate_count": 0,
+            "archived_count": 0,
+        }
+
+
+def _normalize_archived_run_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Normalize an archived run index entry to align with list_runs items."""
+    raw_id = str(entry.get("id") or entry.get("item_id") or "")
+    if raw_id.startswith("run:"):
+        raw_id = raw_id[4:]
+    return {
+        "run_id": raw_id,
+        "item_id": str(entry.get("item_id") or f"run:{raw_id}"),
+        "run_name": str(entry.get("run_name") or raw_id),
+        "status": str(entry.get("status") or "unknown"),
+        "workspace": str(entry.get("workspace") or ""),
+        "archived": True,
+        "compressed_bytes": int(entry.get("archive_size_bytes") or 0),
+        "original_size_bytes": int(entry.get("original_size_bytes") or 0),
+        "archived_at": entry.get("archived_at"),
+        "pinned": bool(entry.get("pinned", False)),
+    }
+
+
+def _locate_preview_run_dir(preview_base: Path, entry: dict[str, Any] | None) -> Path | None:
+    """Locate the extracted run directory containing manifest.json inside a preview dir."""
+    candidates: list[Path] = []
+    if isinstance(entry, dict):
+        arc_root = str(entry.get("arc_root_name") or "").strip()
+        if arc_root:
+            candidates.append(preview_base / arc_root)
+    candidates.append(preview_base)
+    if preview_base.is_dir():
+        candidates.extend(sorted(d for d in preview_base.iterdir() if d.is_dir()))
+    for cand in candidates:
+        if (cand / "manifest.json").is_file():
+            return cand
+    manifest_path = min(preview_base.rglob("manifest.json"), key=lambda p: len(p.parts), default=None)
+    return manifest_path.parent if manifest_path is not None else None
+
+
+def _inspect_archived_run_preview(
+    run_id: str,
+    *,
+    task_id: str | None,
+    home_override: Path | str | None,
+    origin: str,
+) -> dict[str, Any]:
+    """Read-only inspect fallback for an archived run via temp preview extraction."""
+    archived_entries = list_archived(kind="run", home_override=home_override, origin=origin)
+    entry = next(
+        (
+            e
+            for e in archived_entries
+            if run_id in (str(e.get("item_id") or ""), str(e.get("id") or ""))
+        ),
+        None,
+    )
+    lookup_id = str(entry.get("item_id") or run_id) if entry is not None else run_id
+    preview = extract_archive_preview(lookup_id, home_override=home_override, origin=origin)
+    preview_base = Path(str(preview["preview_dir"]))
+    run_root = _locate_preview_run_dir(preview_base, entry)
+    if run_root is None:
+        raise FileNotFoundError(f"Archived run manifest missing in preview: {run_id}")
+
+    manifest_raw = json.loads((run_root / "manifest.json").read_text(encoding="utf-8"))
+    routes_map: dict[str, Any] = {}
+    for route in manifest_raw.get("routes") or []:
+        if isinstance(route, dict) and route.get("task_id"):
+            routes_map[str(route["task_id"])] = route
+
+    results_map = manifest_raw.get("results") or {}
+    items: list[dict[str, Any]] = []
+    for tid, res in results_map.items():
+        if task_id and tid != task_id:
+            continue
+        res_dict = res if isinstance(res, dict) else {}
+        tdir = run_root / "tasks" / str(tid)
+        status = str(res_dict.get("status") or "")
+        diagnostics = (
+            DispatcherEngine._collect_diagnostics(tdir)
+            if tdir.is_dir() and status in ("failed", "verify_failed")
+            else None
+        )
+        items.append(
+            {
+                "diagnostics": diagnostics,
+                "task_id": str(tid),
+                "route": routes_map.get(str(tid)),
+                "result": res_dict,
+                "diff_path": str(tdir / "diff.patch"),
+                "events_path": str(tdir / "events.jsonl"),
+                "stderr_path": str(tdir / "stderr.log"),
+            }
+        )
+
+    canonical_run_id = str(manifest_raw.get("run_id") or (entry or {}).get("id") or run_id)
+    archive_info = (
+        dict(entry)
+        if isinstance(entry, dict)
+        else {
+            "item_id": preview.get("item_id"),
+            "archived_at": preview.get("archived_at"),
+            "origin": preview.get("origin"),
+        }
+    )
+    return {
+        "run_id": canonical_run_id,
+        "run_name": str(manifest_raw.get("run_name") or canonical_run_id),
+        "status": str(manifest_raw.get("status") or "unknown"),
+        "tasks": items,
+        "archived": True,
+        "archive_info": archive_info,
+        "restore_hint": f"castrun archive restore {canonical_run_id}",
+    }
+
+
 def build_mcp_server(
     home_override: Path | str | None = None,
     origin: str | None = None,
@@ -994,10 +1135,28 @@ def build_mcp_server(
 
             if name == "list_runs":
                 limit = int(args.get("limit") or 20)
-                runs = security.redact_deep(
-                    list_runs(limit=limit, home_override=home_override, origin=resolved_origin)
-                )
-                return _ok_result(json.dumps(runs, ensure_ascii=False, indent=2), {"runs": runs})
+                include_archived = bool(args.get("include_archived", False))
+                runs = list(list_runs(limit=limit, home_override=home_override, origin=resolved_origin))
+                if include_archived:
+                    existing_ids = {str(r.get("run_id") or "") for r in runs if isinstance(r, dict)}
+                    try:
+                        archived_entries = list_archived(
+                            kind="run",
+                            home_override=home_override,
+                            origin=resolved_origin,
+                        )
+                    except Exception:
+                        archived_entries = []
+                    for entry in archived_entries:
+                        norm_entry = _normalize_archived_run_entry(entry)
+                        if norm_entry["run_id"] and norm_entry["run_id"] not in existing_ids:
+                            runs.append(norm_entry)
+                            existing_ids.add(norm_entry["run_id"])
+                    if limit > 0:
+                        runs = runs[:limit]
+                archive_hint = _build_archive_hint(home_override=home_override, origin=resolved_origin)
+                payload = security.redact_deep({"runs": runs, "archive_hint": archive_hint})
+                return _ok_result(json.dumps(payload, ensure_ascii=False, indent=2), payload)
 
             if name == "get_run_status":
                 run_id = str(args["run_id"])
@@ -1031,9 +1190,21 @@ def build_mcp_server(
             if name == "inspect_run":
                 run_id = str(args["run_id"])
                 task_id = args.get("task_id")
-                payload = DispatcherEngine(home_override=home_override, origin=resolved_origin).inspect_run(
-                    run_id, task_id=str(task_id) if task_id else None
-                )
+                norm_task_id = str(task_id) if task_id else None
+                try:
+                    payload = DispatcherEngine(home_override=home_override, origin=resolved_origin).inspect_run(
+                        run_id, task_id=norm_task_id
+                    )
+                except FileNotFoundError as active_err:
+                    try:
+                        payload = _inspect_archived_run_preview(
+                            run_id,
+                            task_id=norm_task_id,
+                            home_override=home_override,
+                            origin=resolved_origin,
+                        )
+                    except FileNotFoundError:
+                        raise active_err
                 redacted = security.redact_deep(payload)
                 return _ok_result(json.dumps(redacted, ensure_ascii=False, indent=2), redacted)
 

@@ -6,6 +6,9 @@ import type {
   OverlayAuthorizeResult,
   OverlayDiagnostics,
   OverlayHostId,
+  RetentionConfig,
+  RetentionPresetId,
+  RetentionPresetValues,
 } from './monitor-config.ts';
 
 export type {
@@ -15,6 +18,9 @@ export type {
   OverlayAuthorizeResult,
   OverlayDiagnostics,
   OverlayHostId,
+  RetentionConfig,
+  RetentionPresetId,
+  RetentionPresetValues,
 } from './monitor-config.ts';
 
 export type HandoffMode = 'new-session' | 'copy' | 'none';
@@ -546,6 +552,149 @@ export function mergeActiveResourceLocks(
     }));
 }
 
+export interface ArchiveSummary {
+  candidate_count: number;
+  reclaimable_bytes: number;
+  purge_candidate_count: number;
+  purge_bytes: number;
+  blocked_count: number;
+  repo_warning_count: number;
+  archived_count: number;
+  origin: string;
+}
+
+export interface ArchiveCandidate {
+  item_id: string;
+  id: string;
+  kind: 'run' | 'plan' | 'repo_temp' | string;
+  origin: string;
+  path?: string;
+  run_name?: string;
+  status?: string;
+  workspace?: string;
+  updated_ts?: number;
+  updated_at?: string;
+  age_days?: number;
+  threshold_days?: number;
+  expired?: boolean;
+  size_bytes: number;
+  referencing_run_ids?: string[];
+  blocked_reasons?: string[];
+  eligible?: boolean;
+}
+
+export interface ArchiveBlockedItem extends ArchiveCandidate {
+  blocked_reasons: string[];
+}
+
+export interface ArchiveEntry {
+  item_id: string;
+  id: string;
+  kind: 'run' | 'plan' | 'repo_temp' | string;
+  origin: string;
+  archived_at: string;
+  archive_path?: string;
+  arc_root_name?: string;
+  original_path?: string;
+  workspace?: string;
+  workspace_key?: string;
+  repo_path?: string;
+  run_name?: string;
+  status?: string;
+  original_size_bytes?: number;
+  archive_size_bytes: number;
+  pinned: boolean;
+}
+
+export interface ArchiveRepoWarning {
+  path: string;
+  rel_path?: string;
+  repo_path?: string;
+  origin?: string;
+  age_days?: number;
+  threshold_days?: number;
+  size_bytes?: number;
+  reason?: string;
+  blocked_reasons?: string[];
+}
+
+export interface ArchiveScanResult {
+  archive_candidates: ArchiveCandidate[];
+  blocked: ArchiveBlockedItem[];
+  purge_candidates: ArchiveEntry[];
+  repo_tracked_warnings: ArchiveRepoWarning[];
+  repo_temp_candidates?: ArchiveCandidate[];
+  summary: ArchiveSummary;
+}
+
+export interface ArchiveQueryOptions {
+  workspace?: string;
+  include_repo?: boolean;
+  all_origins?: boolean;
+  origin?: string;
+}
+
+export interface ArchiveListOptions {
+  type?: 'run' | 'plan' | 'repo_temp' | string;
+  workspace?: string;
+  q?: string;
+  pinned?: boolean;
+  all_origins?: boolean;
+  origin?: string;
+}
+
+export interface ArchiveListResult {
+  entries: ArchiveEntry[];
+  total: number;
+}
+
+export interface ArchiveRunPayload {
+  ids?: string[];
+  dry_run?: boolean;
+  origin?: string;
+  all_origins?: boolean;
+  type?: 'run' | 'plan' | 'all';
+  workspace?: string;
+}
+
+export interface ArchiveRunResult {
+  dry_run: boolean;
+  archived?: ArchiveEntry[];
+  skipped?: Array<Record<string, unknown>>;
+  errors?: string[];
+  origins?: Record<string, unknown>;
+}
+
+export interface ArchiveRestoreResult {
+  ok?: boolean;
+  item_id: string;
+  id?: string;
+  kind?: string;
+  origin?: string;
+  restored_path?: string;
+}
+
+export interface ArchivePurgePayload {
+  ids?: string[];
+  confirm: true;
+  origin?: string;
+  all_origins?: boolean;
+}
+
+export interface ArchivePurgeResult {
+  purged?: Array<Record<string, unknown>>;
+  skipped?: Array<Record<string, unknown>>;
+  errors?: string[];
+  origins?: Record<string, unknown>;
+}
+
+export interface ArchivePinResult {
+  item_id: string;
+  pinned: boolean;
+  changed?: boolean;
+  origin?: string;
+}
+
 export interface MonitorHostBridge {
   readonly hostKind: 'antigravity' | 'ide';
   getHandoffMode(): HandoffMode;
@@ -567,6 +716,15 @@ export interface MonitorHostBridge {
   getOverlayDiagnostics?(): Promise<OverlayDiagnostics>;
   authorizeOverlayHost?(host: OverlayHostId): Promise<OverlayAuthorizeResult>;
   consumeMonitorFocus?(): Promise<MonitorFocusDirective | null>;
+  getArchiveSummary?(opts?: ArchiveQueryOptions): Promise<ArchiveSummary>;
+  scanArchive?(opts?: ArchiveQueryOptions): Promise<ArchiveScanResult>;
+  listArchive?(opts?: ArchiveListOptions): Promise<ArchiveListResult>;
+  previewArchivedRun?(runId: string, origin?: string): Promise<Record<string, unknown>>;
+  getArchivedTaskDiff?(runId: string, taskId: string, origin?: string): Promise<Record<string, unknown>>;
+  runArchive?(payload: ArchiveRunPayload): Promise<ArchiveRunResult>;
+  restoreArchive?(id: string, origin?: string): Promise<ArchiveRestoreResult>;
+  purgeArchive?(payload: ArchivePurgePayload): Promise<ArchivePurgeResult>;
+  setArchivePin?(id: string, pinned: boolean, origin?: string): Promise<ArchivePinResult>;
   loadMermaidBundle?(): Promise<string>;
   loadKatexBundle?(): Promise<string>;
   subscribeEvents?(options: EventSubscriptionOptions): () => void;

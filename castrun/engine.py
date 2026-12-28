@@ -1827,6 +1827,8 @@ class DispatcherEngine:
                 )
                 manifest.status = "completed_with_errors" if (failed_ids or still_open) else "completed"
             self.store.save_manifest(manifest)
+            if manifest.status != "needs_input":
+                self._maybe_auto_archive_best_effort()
             return manifest
         except (asyncio.CancelledError, KeyboardInterrupt) as exc:
             for active_task in running.values():
@@ -2072,6 +2074,7 @@ class DispatcherEngine:
                 manifest.status = "completed_with_errors" if (failed_ids or still_open) else "completed"
                 self.store.save_manifest(manifest)
                 _stamp_manifest_finished_at(self.store, manifest)
+                self._maybe_auto_archive_best_effort()
             return manifest
         except (asyncio.CancelledError, KeyboardInterrupt) as exc:
             for active_task in running.values():
@@ -3242,6 +3245,19 @@ class DispatcherEngine:
             events[f.name] = brief[-8:] if brief else ["<empty: worker produced no events>"]
         diag["event_tail"] = events
         return diag
+
+    def _maybe_auto_archive_best_effort(self) -> None:
+        """Low-frequency terminal-state auto-archive hook; never breaks run completion."""
+        try:
+            from .archive import maybe_run_auto_archive
+
+            maybe_run_auto_archive(
+                home_override=self.home_override,
+                origin=self.origin,
+                operator_surface="engine",
+            )
+        except Exception:
+            pass
 
     def inspect_run(self, run_id: str, task_id: str | None = None) -> dict[str, Any]:
         """Return structured inspection payload for a run or single task."""

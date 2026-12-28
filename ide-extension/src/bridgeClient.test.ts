@@ -564,6 +564,136 @@ describe('PythonBridgeClient tilde expansion', () => {
   });
 });
 
+describe('PythonBridgeClient release symlink recycling', () => {
+  const linkType: fs.symlink.Type = process.platform === 'win32' ? 'junction' : 'dir';
+
+  function switchSymlink(linkPath: string, targetPath: string): void {
+    fs.rmSync(linkPath, {recursive: true, force: true});
+    fs.symlinkSync(targetPath, linkPath, linkType);
+  }
+
+  it('recycles the child process without backoff when repoPath symlink switches to a new release', async () => {
+    const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ad-ide-release-switch-'));
+    const relA = path.join(runtimeRoot, 'releases', '20261228-153512-old');
+    const relB = path.join(runtimeRoot, 'releases', '20261228-171509-new');
+    const currentLink = path.join(runtimeRoot, 'current');
+    fs.mkdirSync(relA, {recursive: true});
+    fs.mkdirSync(relB, {recursive: true});
+    fs.symlinkSync(relA, currentLink, linkType);
+
+    const spawned: FakeProcess[] = [];
+    const client = new PythonBridgeClient({
+      repoPath: currentLink,
+      pythonPath: VENV_PYTHON,
+      spawnImpl: () => {
+        const proc = new FakeProcess();
+        const generation = spawned.length + 1;
+        proc.pid = 50000 + generation;
+        spawned.push(proc);
+        proc.stdin.on('data', (chunk: Buffer | string) => {
+          for (const line of chunk.toString().split('\n')) {
+            if (!line.trim()) continue;
+            const req = JSON.parse(line) as {id: number};
+            proc.stdout.write(`${JSON.stringify({id: req.id, ok: true, data: {generation}})}\n`);
+          }
+        });
+        return proc;
+      },
+    });
+
+    try {
+      const r1 = await client.request<{generation: number}>('status_summary', {});
+      const r2 = await client.request<{generation: number}>('status_summary', {});
+      assert.equal(r1.generation, 1);
+      assert.equal(r2.generation, 1);
+      assert.equal(spawned.length, 1);
+
+      switchSymlink(currentLink, relB);
+      const startedAt = Date.now();
+      const r3 = await client.request<{generation: number}>('app_update_monitor_config', {
+        patch: {retention: {auto_archive: true}},
+      });
+      const elapsedMs = Date.now() - startedAt;
+
+      assert.equal(r3.generation, 2);
+      assert.equal(spawned.length, 2);
+      await until(() => spawned[0]?.exitCode === 0, 1000, 'retiring bridge did not exit cleanly');
+      assert.ok(elapsedMs < 500, `expected immediate recycle without backoff, took ${elapsedMs}ms`);
+    } finally {
+      await client.dispose();
+      fs.rmSync(runtimeRoot, {recursive: true, force: true});
+    }
+  });
+
+  it('lets an in-flight request on the retiring bridge resolve while routing the next request to the new release', async () => {
+    const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ad-ide-release-inflight-'));
+    const relA = path.join(runtimeRoot, 'releases', '20261228-153512-old');
+    const relB = path.join(runtimeRoot, 'releases', '20261228-171509-new');
+    const currentLink = path.join(runtimeRoot, 'current');
+    fs.mkdirSync(relA, {recursive: true});
+    fs.mkdirSync(relB, {recursive: true});
+    fs.symlinkSync(relA, currentLink, linkType);
+
+    class DeferredExitFakeProcess extends FakeProcess {
+      deferExitOnFinish = false;
+      constructor(deferExitOnFinish: boolean) {
+        super();
+        this.deferExitOnFinish = deferExitOnFinish;
+      }
+    }
+
+    const spawned: DeferredExitFakeProcess[] = [];
+    let releaseFirstReply: (() => void) | null = null;
+    const client = new PythonBridgeClient({
+      repoPath: currentLink,
+      pythonPath: VENV_PYTHON,
+      spawnImpl: () => {
+        const generation = spawned.length + 1;
+        const proc = new DeferredExitFakeProcess(generation === 1);
+        if (generation === 1) {
+          proc.stdin.removeAllListeners('finish');
+        }
+        proc.pid = 60000 + generation;
+        spawned.push(proc);
+        proc.stdin.on('data', (chunk: Buffer | string) => {
+          for (const line of chunk.toString().split('\n')) {
+            if (!line.trim()) continue;
+            const req = JSON.parse(line) as {id: number};
+            if (generation === 1) {
+              releaseFirstReply = () => {
+                proc.stdout.write(`${JSON.stringify({id: req.id, ok: true, data: {generation: 1}})}\n`);
+                proc.finish(0, null);
+              };
+            } else {
+              proc.stdout.write(`${JSON.stringify({id: req.id, ok: true, data: {generation: 2}})}\n`);
+            }
+          }
+        });
+        return proc;
+      },
+    });
+
+    try {
+      const pendingOld = client.request<{generation: number}>('status_summary', {});
+      await until(() => releaseFirstReply !== null, 1000, 'first request did not reach proc 1');
+
+      switchSymlink(currentLink, relB);
+      const nextNew = client.request<{generation: number}>('app_get_monitor_config', {});
+      const resNew = await nextNew;
+      assert.equal(resNew.generation, 2);
+      assert.equal(spawned.length, 2);
+
+      releaseFirstReply!();
+      const resOld = await pendingOld;
+      assert.equal(resOld.generation, 1);
+      assert.equal(spawned[0]?.exitCode, 0);
+    } finally {
+      await client.dispose();
+      fs.rmSync(runtimeRoot, {recursive: true, force: true});
+    }
+  });
+});
+
 describe('PythonBridgeClient timeout localization', () => {
   it('formats timeout errors using the active extension locale', async () => {
     for (const [locale, expected] of [

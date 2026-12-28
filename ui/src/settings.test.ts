@@ -4,9 +4,11 @@ import {parseHTML} from 'linkedom';
 import {initUiI18n, setUiLocale} from './i18n/index.ts';
 import {
   DEFAULT_MONITOR_CONFIG,
+  RETENTION_PRESETS,
   SUPPORTED_OVERLAY_HOSTS,
   applyAppearanceToDocument,
   deepMergeMonitorConfig,
+  mergeMonitorConfigPatches,
   normalizeMonitorConfig,
   parseOverlayAuthorizeResult,
   parseOverlayDiagnostics,
@@ -218,7 +220,7 @@ describe('monitor-config normalization & appearance', () => {
 });
 
 describe('createSettingsDrawer (linkedom)', () => {
-  it('switches across all 6 tabs and opens/closes cleanly', () => {
+  it('switches across all 7 tabs and opens/closes cleanly', () => {
     const {document: doc} = createDom();
     const drawer = createSettingsDrawer({
       doc,
@@ -235,7 +237,7 @@ describe('createSettingsDrawer (linkedom)', () => {
     assert.ok(drawer.element.querySelector('[data-panel="view"]'));
 
     const navButtons = drawer.element.querySelectorAll('.settings-nav-item');
-    assert.equal(navButtons.length, 6);
+    assert.equal(navButtons.length, 7);
 
     for (const tab of SETTINGS_TABS) {
       const btn = drawer.element.querySelector(`[data-tab="${tab.id}"]`) as HTMLButtonElement;
@@ -926,6 +928,288 @@ describe('bridge extensions (VS Code commands & Admin HTTP origin/PATCH/SSE)', (
     } finally {
       globalThis.fetch = origFetch;
       globalThis.EventSource = origEventSource;
+    }
+  });
+});
+
+describe('retention config, settings tab & archive HTTP bridge', () => {
+  it('normalizes and clamps retention config, deduplicates globs, and merges patches', () => {
+    const normalized = normalizeMonitorConfig({
+      retention: {
+        auto_archive: true,
+        completed_run_days: 0,
+        failed_run_days: 999,
+        orphan_plan_days: -5,
+        repo_temp_days: 400,
+        repo_tracked_warn_days: 0,
+        keep_recent_per_workspace: 250,
+        purge_after_archive_days: 99999,
+        repo_tracked_globs: ['  docs/a/** ', '', 'docs/a/**', 'docs/b/**'],
+        repo_temp_globs: ['   '],
+      },
+    });
+
+    assert.equal(normalized.retention.auto_archive, true);
+    assert.equal(normalized.retention.completed_run_days, 1);
+    assert.equal(normalized.retention.failed_run_days, 365);
+    assert.equal(normalized.retention.orphan_plan_days, 1);
+    assert.equal(normalized.retention.repo_temp_days, 365);
+    assert.equal(normalized.retention.repo_tracked_warn_days, 1);
+    assert.equal(normalized.retention.keep_recent_per_workspace, 100);
+    assert.equal(normalized.retention.purge_after_archive_days, 3650);
+    assert.deepEqual(normalized.retention.repo_tracked_globs, ['docs/a/**', 'docs/b/**']);
+    assert.deepEqual(
+      normalized.retention.repo_temp_globs,
+      DEFAULT_MONITOR_CONFIG.retention.repo_temp_globs,
+    );
+
+    const mergedPatch = mergeMonitorConfigPatches(
+      {retention: {completed_run_days: 14}},
+      {retention: {auto_archive: true}},
+    );
+    assert.deepEqual(mergedPatch, {
+      retention: {completed_run_days: 14, auto_archive: true},
+    });
+
+    const applied = deepMergeMonitorConfig(DEFAULT_MONITOR_CONFIG, {
+      retention: {...RETENTION_PRESETS.balanced},
+    });
+    assert.equal(applied.retention.completed_run_days, 14);
+    assert.equal(applied.retention.failed_run_days, 7);
+    assert.equal(applied.retention.keep_recent_per_workspace, 10);
+    assert.equal(applied.retention.purge_after_archive_days, 60);
+  });
+
+  it('renders retention tab, applies presets in one click, and clamps numeric & glob inputs', async () => {
+    setUiLocale('en');
+    try {
+      const {document: doc} = createDom();
+      const patches: MonitorConfigPatch[] = [];
+      const optimistic: MonitorConfig[] = [];
+
+      const drawer = createSettingsDrawer({
+        doc,
+        debounceMs: 20,
+        onOptimisticChange: (cfg) => optimistic.push(cfg),
+        onPatch: async (patch, next) => {
+          patches.push(patch);
+          return next;
+        },
+      });
+      doc.body.appendChild(drawer.element);
+      drawer.open('retention');
+
+      assert.ok(drawer.element.querySelector('[data-panel="retention"]'));
+      assert.match(
+        drawer.element.querySelector('.settings-retention-note')?.textContent || '',
+        /manual/i,
+      );
+
+      // Default preset is compact
+      const compactBtn = drawer.element.querySelector(
+        '[data-action="apply-retention-preset"][data-preset="compact"]',
+      ) as HTMLButtonElement;
+      assert.equal(compactBtn.getAttribute('aria-pressed'), 'true');
+
+      // Click balanced preset
+      const balancedBtn = drawer.element.querySelector(
+        '[data-action="apply-retention-preset"][data-preset="balanced"]',
+      ) as HTMLButtonElement;
+      balancedBtn.click();
+      await sleep(40);
+      assert.deepEqual(patches[0], {retention: {...RETENTION_PRESETS.balanced}});
+      assert.equal(optimistic[optimistic.length - 1]?.retention.completed_run_days, 14);
+      assert.equal(
+        drawer.element
+          .querySelector('[data-action="apply-retention-preset"][data-preset="balanced"]')
+          ?.getAttribute('aria-pressed'),
+        'true',
+      );
+
+      // Toggle auto_archive
+      const autoToggle = drawer.element.querySelector(
+        '[data-setting-path="retention.auto_archive"]',
+      ) as HTMLInputElement;
+      autoToggle.checked = true;
+      autoToggle.dispatchEvent(new doc.defaultView!.Event('change', {bubbles: true}));
+      await sleep(40);
+      assert.deepEqual(patches[1], {retention: {auto_archive: true}});
+
+      // Edit numeric field with out-of-range value -> clamped
+      const purgeDays = drawer.element.querySelector(
+        '[data-setting-path="retention.purge_after_archive_days"]',
+      ) as HTMLInputElement;
+      purgeDays.value = '99999';
+      purgeDays.dispatchEvent(new doc.defaultView!.Event('change', {bubbles: true}));
+      await sleep(40);
+      assert.deepEqual(patches[2], {retention: {purge_after_archive_days: 3650}});
+
+      // Edit glob textarea with mixed newlines and commas
+      const trackedGlobs = drawer.element.querySelector(
+        '[data-setting-path="retention.repo_tracked_globs"]',
+      ) as HTMLTextAreaElement;
+      trackedGlobs.value = 'docs/plans/**, docs/specs/**\ndocs/plans/**';
+      trackedGlobs.dispatchEvent(new doc.defaultView!.Event('change', {bubbles: true}));
+      await sleep(40);
+      assert.deepEqual(patches[3], {
+        retention: {repo_tracked_globs: ['docs/plans/**', 'docs/specs/**']},
+      });
+
+      drawer.destroy();
+    } finally {
+      setUiLocale('zh-CN');
+    }
+  });
+
+  it('implements all 9 archive HTTP endpoints on createAdminHttpBridge with CSRF & origin forwarding', async () => {
+    const origFetch = globalThis.fetch;
+    const calls: Array<{url: string; method: string; csrf?: string; body?: Record<string, unknown>}> = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method || 'GET';
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const body =
+        typeof init?.body === 'string' && init.body
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : undefined;
+      calls.push({url, method, csrf: headers['X-CSRF-Token'], body});
+
+      if (url.startsWith('/api/state')) {
+        return new Response(JSON.stringify({runs: [], csrf_token: 'csrf-arch'}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (url.startsWith('/api/archive/summary')) {
+        return new Response(
+          JSON.stringify({
+            candidate_count: 2,
+            reclaimable_bytes: 4096,
+            purge_candidate_count: 1,
+            purge_bytes: 1024,
+            blocked_count: 1,
+            repo_warning_count: 0,
+            archived_count: 3,
+            origin: 'cursor',
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      if (url.startsWith('/api/archive/scan')) {
+        return new Response(
+          JSON.stringify({
+            archive_candidates: [],
+            blocked: [],
+            purge_candidates: [],
+            repo_tracked_warnings: [],
+            summary: {
+              candidate_count: 0,
+              reclaimable_bytes: 0,
+              purge_candidate_count: 0,
+              purge_bytes: 0,
+              blocked_count: 0,
+              repo_warning_count: 0,
+              archived_count: 0,
+              origin: 'cursor',
+            },
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      if (url.startsWith('/api/archive/list')) {
+        return new Response(JSON.stringify({entries: [], total: 0}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (url.includes('/preview')) {
+        return new Response(JSON.stringify({run_id: 'r1', archived: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (url.includes('/diff')) {
+        return new Response(JSON.stringify({diff_patch: '+ok\n'}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (url.startsWith('/api/archive/run')) {
+        return new Response(JSON.stringify({dry_run: true, archived: []}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (url.startsWith('/api/archive/restore')) {
+        return new Response(JSON.stringify({item_id: 'run:r1', ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (url.startsWith('/api/archive/purge')) {
+        return new Response(JSON.stringify({purged: [{item_id: 'run:r1'}]}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (url.startsWith('/api/archive/pin')) {
+        return new Response(JSON.stringify({item_id: 'run:r1', pinned: true, changed: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      return new Response(JSON.stringify({error: 'not found'}), {status: 404});
+    }) as typeof fetch;
+
+    try {
+      const bridge = createAdminHttpBridge('cursor');
+
+      const summary = await bridge.getArchiveSummary!({workspace: '/demo/ws', include_repo: true});
+      assert.equal(summary.candidate_count, 2);
+      assert.equal(
+        calls[0].url,
+        '/api/archive/summary?workspace=%2Fdemo%2Fws&include_repo=1&origin=cursor',
+      );
+
+      await bridge.scanArchive!({all_origins: true});
+      assert.equal(calls[1].url, '/api/archive/scan?all_origins=1&origin=cursor');
+
+      const listed = await bridge.listArchive!({type: 'run', pinned: true, q: 'demo'});
+      assert.equal(listed.total, 0);
+      assert.equal(calls[2].url, '/api/archive/list?type=run&q=demo&pinned=1&origin=cursor');
+
+      const preview = await bridge.previewArchivedRun!('r1');
+      assert.equal(preview.archived, true);
+      assert.equal(calls[3].url, '/api/archive/runs/r1/preview?origin=cursor');
+
+      const diff = await bridge.getArchivedTaskDiff!('r1', 't1');
+      assert.equal(diff.diff_patch, '+ok\n');
+      assert.equal(calls[4].url, '/api/archive/runs/r1/tasks/t1/diff?origin=cursor');
+
+      const runRes = await bridge.runArchive!({ids: ['run:r1'], dry_run: true, type: 'run'});
+      assert.equal(runRes.dry_run, true);
+      const runCall = calls.find((c) => c.url === '/api/archive/run?origin=cursor');
+      assert.equal(runCall?.method, 'POST');
+      assert.equal(runCall?.csrf, 'csrf-arch');
+      assert.deepEqual(runCall?.body, {ids: ['run:r1'], dry_run: true, type: 'run'});
+
+      const restoreRes = await bridge.restoreArchive!('run:r1');
+      assert.equal(restoreRes.item_id, 'run:r1');
+      const restoreCall = calls.find((c) => c.url.startsWith('/api/archive/restore'));
+      assert.deepEqual(restoreCall?.body, {id: 'run:r1'});
+
+      const purgeRes = await bridge.purgeArchive!({ids: ['run:r1'], confirm: true});
+      assert.equal(purgeRes.purged?.length, 1);
+      const purgeCall = calls.find((c) => c.url.startsWith('/api/archive/purge'));
+      assert.deepEqual(purgeCall?.body, {ids: ['run:r1'], confirm: true});
+
+      const pinRes = await bridge.setArchivePin!('run:r1', true);
+      assert.equal(pinRes.pinned, true);
+      const pinCall = calls.find((c) => c.url.startsWith('/api/archive/pin'));
+      assert.deepEqual(pinCall?.body, {id: 'run:r1', pinned: true});
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });

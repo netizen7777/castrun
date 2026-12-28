@@ -84,6 +84,7 @@
    - **升档**：多次失败或疑难问题用 `castrun resume <run_id> <task_id> --prompt "..." --escalate` 切入 `hard` 强力池。
    - **收尾**：`worktree` 任务经用户确认后执行 `castrun merge <run_id>`，全量验证后再 `castrun cleanup <run_id>`。
    - **复盘**：`castrun audit [conversation_id]` 查看 token 与缓存命中率。
+   - **归档维护（可选）**：当 `list_runs` 的 `archive_hint` 提示有待归档积压或阶段性里程碑交付完成后，可运行 `castrun archive scan` 评估并按需执行 `castrun archive run` 或通过 Monitor 顶栏归档抽屉释放磁盘空间。
 
 ## 3. 防递归与跨主脑隔离
 

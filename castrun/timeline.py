@@ -736,7 +736,22 @@ def _list_runs_impl(
         )
 
     entries.sort(key=lambda item: (item[1].get("updated_at") or "", item[0]), reverse=True)
-    return [item[1] for item in entries[: max(1, limit)]]
+    top = [item[1] for item in entries[: max(1, limit)]]
+    pinned_ids: set[str] = set()
+    try:
+        from .archive import list_pins
+
+        for pin in list_pins(home_override=home_override, origin=store.origin):
+            for key in ("item_id", "id"):
+                val = str(pin.get(key) or "")
+                if val:
+                    pinned_ids.add(val)
+                    pinned_ids.add(val.split(":", 1)[-1])
+    except Exception:
+        pinned_ids = set()
+    for row in top:
+        row["pinned"] = str(row.get("run_id")) in pinned_ids
+    return top
 
 
 def _short_arg_summary(args: Any) -> str:
@@ -1376,12 +1391,38 @@ def get_run_live_detail(
         return _get_run_live_detail_impl(run_id, home_override=home_override, origin=origin)
 
 
+def get_run_detail_from_dir(
+    run_dir: Path,
+    *,
+    home_override: Path | str | None = None,
+    origin: str | None = None,
+    archived: bool = False,
+    archive_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return run detail for a directory-backed run (active run dir or extracted archive preview)."""
+    with use_lang(get_runtime_lang(home_override=home_override)):
+        return _get_run_live_detail_impl(
+            run_dir.name,
+            home_override=home_override,
+            origin=origin,
+            run_dir=run_dir,
+            archived=archived,
+            archive_meta=archive_meta,
+        )
+
+
 def _get_run_live_detail_impl(
     run_id: str,
     home_override: Path | str | None = None,
     origin: str | None = None,
+    *,
+    run_dir: Path | None = None,
+    archived: bool = False,
+    archive_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     store = RunStore(home_override=home_override, origin=origin)
+    if run_dir is not None:
+        store.runs_root = Path(run_dir).parent
     manifest = store.load_manifest(run_id)
     try:
         cfg = load_config(home_override, origin=store.origin)
@@ -1396,6 +1437,9 @@ def _get_run_live_detail_impl(
     pid = store.load_runner_pid(run_id)
     pid_alive = _is_pid_alive(pid) if pid is not None else False
     runner_dead = pid is not None and not pid_alive
+    if archived:
+        pid_alive = False
+        runner_dead = False
     notif = store.load_notifications(run_id)
     runner_log_tail = store.read_runner_log_tail(run_id, max_lines=30)
 
@@ -1552,7 +1596,7 @@ def _get_run_live_detail_impl(
     usage_summary = summarize_run_usage(tasks_out)
     needs_input_count = sum(1 for t in tasks_out if t["status"] == "needs_input")
 
-    return {
+    detail = {
         "run_id": manifest.run_id,
         "run_name": manifest.run_name,
         "status": manifest.status,
@@ -1573,6 +1617,11 @@ def _get_run_live_detail_impl(
         "tasks": tasks_out,
         **project_meta,
     }
+    if archived:
+        detail["archived"] = True
+        detail["archive_meta"] = archive_meta
+        detail["runner_alive"] = False
+    return detail
 
 
 def get_task_artifacts(
@@ -1583,6 +1632,15 @@ def get_task_artifacts(
 ) -> dict[str, Any]:
     """Load diff.patch, stderr logs, prompt.md, and runner.log tail for a task."""
     store = RunStore(home_override=home_override, origin=origin)
+    return get_task_artifacts_from_dir(store.run_dir(run_id), task_id)
+
+
+def get_task_artifacts_from_dir(run_dir: Path, task_id: str) -> dict[str, Any]:
+    """Load task artifacts from a directory-backed run (active or extracted archive preview)."""
+    run_dir = Path(run_dir)
+    run_id = run_dir.name
+    store = RunStore()
+    store.runs_root = run_dir.parent
     tdir = store.task_dir(run_id, task_id)
     diff_path = tdir / "diff.patch"
     prompt_path = tdir / "prompt.md"

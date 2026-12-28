@@ -106,6 +106,54 @@ export interface ServiceConfig {
   authorized_hosts: OverlayHostId[];
 }
 
+export type RetentionPresetId = 'compact' | 'balanced' | 'relaxed';
+
+export interface RetentionPresetValues {
+  completed_run_days: number;
+  failed_run_days: number;
+  orphan_plan_days: number;
+  repo_temp_days: number;
+  repo_tracked_warn_days: number;
+  keep_recent_per_workspace: number;
+  purge_after_archive_days: number;
+}
+
+export interface RetentionConfig extends RetentionPresetValues {
+  auto_archive: boolean;
+  repo_tracked_globs: string[];
+  repo_temp_globs: string[];
+}
+
+export const RETENTION_PRESETS: Readonly<Record<RetentionPresetId, Readonly<RetentionPresetValues>>> = {
+  compact: {
+    completed_run_days: 7,
+    failed_run_days: 3,
+    orphan_plan_days: 7,
+    repo_temp_days: 7,
+    repo_tracked_warn_days: 14,
+    keep_recent_per_workspace: 5,
+    purge_after_archive_days: 30,
+  },
+  balanced: {
+    completed_run_days: 14,
+    failed_run_days: 7,
+    orphan_plan_days: 14,
+    repo_temp_days: 14,
+    repo_tracked_warn_days: 30,
+    keep_recent_per_workspace: 10,
+    purge_after_archive_days: 60,
+  },
+  relaxed: {
+    completed_run_days: 30,
+    failed_run_days: 14,
+    orphan_plan_days: 30,
+    repo_temp_days: 30,
+    repo_tracked_warn_days: 60,
+    keep_recent_per_workspace: 20,
+    purge_after_archive_days: 90,
+  },
+};
+
 export interface MonitorConfig {
   schema_version: 1;
   capsule: CapsuleConfig;
@@ -114,6 +162,7 @@ export interface MonitorConfig {
   appearance: AppearanceConfig;
   integrations: IntegrationsConfig;
   service: ServiceConfig;
+  retention: RetentionConfig;
 }
 
 export interface MonitorConfigPatch {
@@ -127,6 +176,7 @@ export interface MonitorConfigPatch {
   appearance?: Partial<AppearanceConfig>;
   integrations?: Partial<IntegrationsConfig>;
   service?: Partial<ServiceConfig>;
+  retention?: Partial<RetentionConfig>;
 }
 
 export type OverlayHostStatus = 'connected' | 'port_disabled' | 'stale_port' | 'not_installed';
@@ -279,6 +329,12 @@ export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
     auto_patch_debug_port: false,
     authorized_hosts: [],
   },
+  retention: {
+    auto_archive: false,
+    ...RETENTION_PRESETS.compact,
+    repo_tracked_globs: ['docs/plans/**', 'docs/context/**'],
+    repo_temp_globs: ['.qa-artifacts/**', '**/*-briefs/**', '**/*.plan.json'],
+  },
 };
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -321,6 +377,22 @@ function normFilteredList<T extends string>(
   return out;
 }
 
+function normGlobList(value: unknown, fallback: readonly string[]): string[] {
+  if (!Array.isArray(value)) return [...fallback];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string') {
+      const cleaned = item.trim();
+      if (cleaned && !seen.has(cleaned)) {
+        seen.add(cleaned);
+        out.push(cleaned);
+      }
+    }
+  }
+  return out.length > 0 ? out : [...fallback];
+}
+
 function cloneMonitorConfig(cfg: MonitorConfig): MonitorConfig {
   return {
     schema_version: 1,
@@ -354,6 +426,11 @@ function cloneMonitorConfig(cfg: MonitorConfig): MonitorConfig {
       auto_patch_debug_port: cfg.service.auto_patch_debug_port,
       authorized_hosts: [...cfg.service.authorized_hosts],
     },
+    retention: {
+      ...cfg.retention,
+      repo_tracked_globs: [...cfg.retention.repo_tracked_globs],
+      repo_temp_globs: [...cfg.retention.repo_temp_globs],
+    },
   };
 }
 
@@ -366,6 +443,7 @@ function mergeNormalized(raw: Record<string, unknown>, base: MonitorConfig): Mon
   const appRaw = asRecord(raw.appearance);
   const intRaw = asRecord(raw.integrations);
   const svcRaw = asRecord(raw.service);
+  const retRaw = asRecord(raw.retention);
 
   return {
     schema_version: 1,
@@ -444,6 +522,33 @@ function mergeNormalized(raw: Record<string, unknown>, base: MonitorConfig): Mon
         base.service.authorized_hosts,
       ),
     },
+    retention: {
+      auto_archive: normBool(retRaw.auto_archive, base.retention.auto_archive),
+      completed_run_days: normInt(retRaw.completed_run_days, 1, 365, base.retention.completed_run_days),
+      failed_run_days: normInt(retRaw.failed_run_days, 1, 365, base.retention.failed_run_days),
+      orphan_plan_days: normInt(retRaw.orphan_plan_days, 1, 365, base.retention.orphan_plan_days),
+      repo_temp_days: normInt(retRaw.repo_temp_days, 1, 365, base.retention.repo_temp_days),
+      repo_tracked_warn_days: normInt(
+        retRaw.repo_tracked_warn_days,
+        1,
+        365,
+        base.retention.repo_tracked_warn_days,
+      ),
+      keep_recent_per_workspace: normInt(
+        retRaw.keep_recent_per_workspace,
+        0,
+        100,
+        base.retention.keep_recent_per_workspace,
+      ),
+      purge_after_archive_days: normInt(
+        retRaw.purge_after_archive_days,
+        1,
+        3650,
+        base.retention.purge_after_archive_days,
+      ),
+      repo_tracked_globs: normGlobList(retRaw.repo_tracked_globs, base.retention.repo_tracked_globs),
+      repo_temp_globs: normGlobList(retRaw.repo_temp_globs, base.retention.repo_temp_globs),
+    },
   };
 }
 
@@ -492,6 +597,7 @@ export function mergeMonitorConfigPatches(
   if (b.appearance) out.appearance = {...(out.appearance ?? {}), ...b.appearance};
   if (b.integrations) out.integrations = {...(out.integrations ?? {}), ...b.integrations};
   if (b.service) out.service = {...(out.service ?? {}), ...b.service};
+  if (b.retention) out.retention = {...(out.retention ?? {}), ...b.retention};
   return out;
 }
 

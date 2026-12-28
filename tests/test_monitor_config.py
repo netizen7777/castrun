@@ -81,6 +81,7 @@ def test_default_schema_and_path(tmp_path: Path) -> None:
         "appearance",
         "integrations",
         "service",
+        "retention",
     }
     assert DEFAULT_MONITOR_CONFIG["schema_version"] == 1
     assert DEFAULT_MONITOR_CONFIG["capsule"]["enabled"] is True

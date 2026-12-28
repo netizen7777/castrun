@@ -77,6 +77,7 @@ export class LineBuffer {
 }
 
 interface PendingRequest {
+  proc: BridgeProcess;
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
   timer: NodeJS.Timeout;
@@ -135,9 +136,22 @@ function isAlive(proc: BridgeProcess | null): boolean {
   return Boolean(proc && proc.exitCode === null && !proc.killed);
 }
 
+function tryResolveRealRepoPath(repoPath: string): string | null {
+  const expanded = expandHomePath(repoPath);
+  if (!expanded) return null;
+  try {
+    return fs.realpathSync(expanded);
+  } catch {
+    return null;
+  }
+}
+
 export class PythonBridgeClient {
   private readonly pending = new Map<number, PendingRequest>();
+  private readonly intentionalStops = new WeakSet<BridgeProcess>();
+  private readonly retiringStops = new Set<Promise<number | null>>();
   private child: BridgeProcess | null = null;
+  private spawnedRealRepoPath: string | null = null;
   private starting: Promise<BridgeProcess> | null = null;
   private nextId = 0;
   private backoffIndex = 0;
@@ -165,11 +179,20 @@ export class PythonBridgeClient {
     if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
     const proc = this.child;
-    if (!proc || !isAlive(proc)) {
-      this.disposePromise = Promise.resolve(proc?.exitCode ?? null);
-      return this.disposePromise;
+    this.child = null;
+    this.spawnedRealRepoPath = null;
+    const activeStop = proc ? this.stopProcess(proc) : Promise.resolve(null);
+    const pendingRetires = [...this.retiringStops];
+    this.disposePromise = Promise.all([activeStop, ...pendingRetires]).then(([code]) => code);
+    return this.disposePromise;
+  }
+
+  private stopProcess(proc: BridgeProcess): Promise<number | null> {
+    this.intentionalStops.add(proc);
+    if (!isAlive(proc)) {
+      return Promise.resolve(proc.exitCode ?? null);
     }
-    this.disposePromise = new Promise((resolve) => {
+    const stopPromise = new Promise<number | null>((resolve) => {
       let settled = false;
       const finish = (code: number | null) => {
         if (settled) return;
@@ -211,14 +234,32 @@ export class PythonBridgeClient {
       termTimer.unref?.();
       killTimer.unref?.();
     });
-    return this.disposePromise;
+    this.retiringStops.add(stopPromise);
+    void stopPromise.finally(() => {
+      this.retiringStops.delete(stopPromise);
+    });
+    return stopPromise;
   }
 
   private ensureProcess(): Promise<BridgeProcess> {
     if (this.disposed) return Promise.reject(new Error('bridge disposed'));
     if (this.starting) return this.starting;
     const current = this.child;
-    if (current && isAlive(current)) return Promise.resolve(current);
+    if (current && isAlive(current)) {
+      const currentRealRepo = tryResolveRealRepoPath(this.options.repoPath);
+      if (
+        this.spawnedRealRepoPath === null
+        || currentRealRepo === null
+        || currentRealRepo === this.spawnedRealRepoPath
+      ) {
+        return Promise.resolve(current);
+      }
+      this.child = null;
+      this.spawnedRealRepoPath = null;
+      this.backoffIndex = 0;
+      this.nextStartAt = 0;
+      void this.stopProcess(current);
+    }
     const tracked = this.startProcess().finally(() => {
       if (this.starting === tracked) this.starting = null;
     });
@@ -232,6 +273,7 @@ export class PythonBridgeClient {
     if (this.disposed) throw new Error('bridge disposed');
 
     const expandedRepo = expandHomePath(this.options.repoPath);
+    const realRepo = tryResolveRealRepoPath(expandedRepo);
     const python = resolvePythonCommand(expandedRepo, this.options.pythonPath);
     const args = ['-m', 'castrun.ide_bridge'];
     const home = expandHomePath(this.options.homeDir ?? '');
@@ -251,6 +293,7 @@ export class PythonBridgeClient {
     });
     if (!proc.stdin || !proc.stdout) throw new Error('bridge stdio is not piped');
     this.child = proc;
+    this.spawnedRealRepoPath = realRepo;
     this.wire(proc);
     return proc;
   }
@@ -271,9 +314,12 @@ export class PythonBridgeClient {
 
     let counted = false;
     const fail = (err: Error) => {
-      if (this.child === proc) this.child = null;
-      this.rejectAll(err);
-      if (!this.disposed && !counted) {
+      if (this.child === proc) {
+        this.child = null;
+        this.spawnedRealRepoPath = null;
+      }
+      this.rejectForProcess(proc, err);
+      if (!this.disposed && !this.intentionalStops.has(proc) && !counted) {
         counted = true;
         this.bumpBackoff();
       }
@@ -305,6 +351,7 @@ export class PythonBridgeClient {
         reject(new Error(t('bridgeClient.error.timeout')));
       }, this.options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS);
       this.pending.set(id, {
+        proc,
         resolve: (value) => resolve(value as T),
         reject,
         timer,
@@ -340,8 +387,9 @@ export class PythonBridgeClient {
     slot.reject(new Error(reason));
   }
 
-  private rejectAll(err: Error): void {
+  private rejectForProcess(proc: BridgeProcess, err: Error): void {
     for (const [id, slot] of this.pending) {
+      if (slot.proc !== proc) continue;
       clearTimeout(slot.timer);
       this.pending.delete(id);
       slot.reject(err);

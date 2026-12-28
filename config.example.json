@@ -181,5 +181,17 @@
       "tags": ["castrun", "acceptance"],
       "only_on_detach": true
     }
+  },
+  "retention": {
+    "auto_archive": false,
+    "completed_run_days": 7,
+    "failed_run_days": 3,
+    "orphan_plan_days": 7,
+    "repo_temp_days": 7,
+    "repo_tracked_warn_days": 14,
+    "keep_recent_per_workspace": 5,
+    "purge_after_archive_days": 30,
+    "repo_tracked_globs": ["docs/plans/**", "docs/context/**"],
+    "repo_temp_globs": [".qa-artifacts/**", "**/*-briefs/**", "**/*.plan.json"]
   }
 }

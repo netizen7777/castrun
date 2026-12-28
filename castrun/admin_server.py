@@ -31,8 +31,10 @@ from .overlay_hosts import authorize_overlay_host, get_overlay_diagnostics
 from .store import RunStore
 from .timeline import (
     get_active_resource_locks,
+    get_run_detail_from_dir,
     get_run_live_detail,
     get_task_artifacts,
+    get_task_artifacts_from_dir,
     kill_run_process,
     list_runs,
     resolve_workspace_filter,
@@ -336,6 +338,143 @@ def _read_monitor_focus(
 def _config_digest(cfg: dict[str, Any]) -> str:
     encoded = json.dumps(cfg, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+_ARCHIVE_SUMMARY_TTL_SECONDS = 15.0
+
+
+class _ArchiveSummaryCache:
+    """Thread-safe short-TTL cache for `/api/archive/summary` payloads."""
+
+    def __init__(self, ttl: float = _ARCHIVE_SUMMARY_TTL_SECONDS) -> None:
+        self._ttl = ttl
+        self._lock = threading.Lock()
+        self._items: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+
+    def get(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
+        with self._lock:
+            hit = self._items.get(key)
+            if hit is None:
+                return None
+            if time.monotonic() - hit[0] > self._ttl:
+                self._items.pop(key, None)
+                return None
+            return json.loads(json.dumps(hit[1]))
+
+    def put(self, key: tuple[Any, ...], payload: dict[str, Any]) -> None:
+        with self._lock:
+            self._items[key] = (time.monotonic(), json.loads(json.dumps(payload)))
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+
+def _archive_ws_match(entry: dict[str, Any], workspace: str | None) -> bool:
+    needle = (workspace or "").strip()
+    if not needle:
+        return True
+    try:
+        resolved = str(Path(needle).expanduser().resolve())
+    except OSError:
+        resolved = needle
+    for key in ("workspace", "workspace_key", "repo_path"):
+        val = str(entry.get(key) or "")
+        if val and (val == needle or val == resolved or needle in val):
+            return True
+    return False
+
+
+def _archive_origins(home_override: Path | str | None, current: str, all_origins: bool) -> list[str]:
+    """Return target origin buckets (`all_origins` scans every bucket present on disk)."""
+    if not all_origins:
+        return [current]
+    from .config import get_archive_dir, get_runs_dir
+    from .origin import KNOWN_ORIGINS
+
+    names: set[str] = {current}
+    for root in (get_runs_dir(home_override, origin=None), get_archive_dir(home_override, origin=None)):
+        if root.is_dir():
+            for entry in root.iterdir():
+                if entry.is_dir():
+                    try:
+                        names.add(normalize_origin(entry.name, strict=True))
+                    except ValueError:
+                        continue
+    ordered = [o for o in KNOWN_ORIGINS if o in names]
+    ordered.extend(sorted(names - set(ordered)))
+    return ordered
+
+
+def _truthy(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _archive_purgeable(
+    home_override: Path | str | None,
+    origin: str,
+    workspace: str | None,
+    purge_days: int,
+) -> list[dict[str, Any]]:
+    from .archive import _parse_iso_ts, list_archived
+
+    rows: list[dict[str, Any]] = []
+    for entry in list_archived(home_override=home_override, origin=origin):
+        if entry.get("pinned") or not _archive_ws_match(entry, workspace):
+            continue
+        ts = _parse_iso_ts(entry.get("archived_at"))
+        if ts is not None and (time.time() - ts) / 86400.0 >= purge_days:
+            rows.append(entry)
+    return rows
+
+
+def _archive_scan_payload(
+    home_override: Path | str | None,
+    origins: list[str],
+    workspace: str | None,
+    include_repo: bool,
+) -> dict[str, Any]:
+    from .archive import list_archived, load_retention_config, scan_archive, scan_repo_artifacts
+
+    purge_days = int(load_retention_config(home_override=home_override)["purge_after_archive_days"])
+    candidates: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    purge: list[dict[str, Any]] = []
+    repo_warnings: list[dict[str, Any]] = []
+    repo_temp: list[dict[str, Any]] = []
+    archived_count = 0
+    for org in origins:
+        scan = scan_archive(home_override=home_override, origin=org)
+        candidates.extend({**i, "origin": org} for i in scan["eligible"] if _archive_ws_match(i, workspace))
+        blocked.extend({**i, "origin": org} for i in scan["blocked"] if _archive_ws_match(i, workspace))
+        purge.extend(
+            {**i, "origin": org} for i in _archive_purgeable(home_override, org, workspace, purge_days)
+        )
+        archived_count += len(list_archived(home_override=home_override, origin=org))
+        if include_repo and workspace:
+            repo = scan_repo_artifacts(workspace, home_override=home_override, origin=org)
+            repo_warnings.extend({**w, "origin": org} for w in repo.get("tracked_warnings") or [])
+            repo_temp.extend({**w, "origin": org} for w in repo.get("temp_candidates") or [])
+    summary = {
+        "candidate_count": len(candidates),
+        "reclaimable_bytes": sum(int(i.get("size_bytes") or 0) for i in candidates),
+        "purge_candidate_count": len(purge),
+        "purge_bytes": sum(int(i.get("archive_size_bytes") or 0) for i in purge),
+        "blocked_count": len(blocked),
+        "repo_warning_count": len(repo_warnings),
+        "archived_count": archived_count,
+        "origin": origins[0] if len(origins) == 1 else "all",
+    }
+    return {
+        "archive_candidates": candidates,
+        "blocked": blocked,
+        "purge_candidates": purge,
+        "repo_tracked_warnings": repo_warnings,
+        "repo_temp_candidates": repo_temp,
+        "summary": summary,
+    }
 
 
 def create_admin_app(
@@ -953,12 +1092,14 @@ def create_admin_app(
         if not isinstance(body, dict):
             return JSONResponse({"error": "JSON object body is required"}, status_code=400)
         updated = save_monitor_config(body, home_override=home_override)
+        archive_summary_cache.invalidate()
         broadcaster.notify()
         return JSONResponse(updated)
 
     async def api_monitor_config_reset(request: Request) -> Response:
         _ = request
         defaults = reset_monitor_config(home_override=home_override)
+        archive_summary_cache.invalidate()
         broadcaster.notify()
         return JSONResponse(defaults)
 
@@ -1209,6 +1350,272 @@ def create_admin_app(
             headers={"Cache-Control": "public, max-age=3600"},
         )
 
+    archive_summary_cache = _ArchiveSummaryCache()
+
+    def _archive_changed() -> None:
+        archive_summary_cache.invalidate()
+        broadcaster.notify()
+
+    def _archive_targets(request: Request, body: dict[str, Any] | None = None) -> list[str]:
+        body = body or {}
+        all_flag = _truthy(request.query_params.get("all_origins")) or _truthy(body.get("all_origins"))
+        cur = _resolve_request_origin(request, body_origin=body.get("origin"))
+        return _archive_origins(home_override, cur, all_flag)
+
+    def _archive_error(exc: Exception) -> Response:
+        if isinstance(exc, FileNotFoundError):
+            return JSONResponse({"error": security.redact_secrets(str(exc))}, status_code=404)
+        if isinstance(exc, FileExistsError):
+            return JSONResponse({"error": security.redact_secrets(str(exc))}, status_code=409)
+        return JSONResponse({"error": security.redact_secrets(str(exc))}, status_code=400)
+
+    async def _archive_body(request: Request) -> dict[str, Any] | Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object body is required"}, status_code=400)
+        return body
+
+    def _archive_params(request: Request) -> tuple[str | None, bool]:
+        workspace = (request.query_params.get("workspace") or "").strip() or None
+        include_repo = _truthy(request.query_params.get("include_repo"))
+        return workspace, include_repo
+
+    async def api_archive_summary(request: Request) -> Response:
+        try:
+            origins = _archive_targets(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        workspace, include_repo = _archive_params(request)
+        key = (tuple(origins), workspace, include_repo)
+        cached = archive_summary_cache.get(key)
+        if cached is not None:
+            return JSONResponse(cached)
+        try:
+            payload = _archive_scan_payload(home_override, origins, workspace, include_repo)["summary"]
+        except ValueError as exc:
+            return _archive_error(exc)
+        payload = security.redact_deep(payload)
+        archive_summary_cache.put(key, payload)
+        return JSONResponse(payload)
+
+    async def api_archive_scan(request: Request) -> Response:
+        try:
+            origins = _archive_targets(request)
+            workspace, include_repo = _archive_params(request)
+            payload = _archive_scan_payload(home_override, origins, workspace, include_repo)
+        except ValueError as exc:
+            return _archive_error(exc)
+        return JSONResponse(security.redact_deep(payload))
+
+    async def api_archive_list(request: Request) -> Response:
+        from .archive import list_archived
+
+        try:
+            origins = _archive_targets(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        kind = (request.query_params.get("type") or "").strip() or None
+        workspace = (request.query_params.get("workspace") or "").strip() or None
+        q = (request.query_params.get("q") or "").strip().lower()
+        pinned_raw = request.query_params.get("pinned")
+        pinned_filter = _truthy(pinned_raw) if pinned_raw is not None and pinned_raw.strip() else None
+        entries: list[dict[str, Any]] = []
+        try:
+            for org in origins:
+                for e in list_archived(home_override=home_override, origin=org, kind=kind):
+                    if not _archive_ws_match(e, workspace):
+                        continue
+                    if pinned_filter is not None and bool(e.get("pinned")) != pinned_filter:
+                        continue
+                    if q and q not in json.dumps(e, ensure_ascii=False, default=str).lower():
+                        continue
+                    entries.append({**e, "origin": org})
+        except ValueError as exc:
+            return _archive_error(exc)
+        entries.sort(key=lambda e: str(e.get("archived_at") or ""), reverse=True)
+        return JSONResponse(security.redact_deep({"entries": entries, "total": len(entries)}))
+
+    def _archive_preview_dir(run_id: str, req_origin: str) -> tuple[Path, dict[str, Any]]:
+        from .archive import extract_archive_preview, list_archived
+
+        security.validate_safe_id(run_id, label="run_id")
+        entry = next(
+            (
+                e
+                for e in list_archived(home_override=home_override, origin=req_origin)
+                if run_id in (str(e.get("item_id") or ""), str(e.get("id") or ""))
+                and e.get("kind") in (None, "run")
+            ),
+            None,
+        )
+        if entry is None:
+            raise FileNotFoundError(f"Archived run not found: {run_id}")
+        prev = extract_archive_preview(
+            str(entry.get("item_id") or run_id), home_override=home_override, origin=req_origin
+        )
+        base = Path(str(prev["preview_dir"]))
+        arc_root = str(entry.get("arc_root_name") or "").strip()
+        candidates = [base / arc_root] if arc_root else []
+        candidates.append(base)
+        candidates.extend(sorted(d for d in base.iterdir() if d.is_dir()))
+        for cand in candidates:
+            if (cand / "manifest.json").is_file():
+                return cand, entry
+        raise FileNotFoundError(f"Archived run manifest missing in preview: {run_id}")
+
+    async def api_archive_preview(request: Request) -> Response:
+        try:
+            req_origin = _resolve_request_origin(request)
+            run_dir, entry = _archive_preview_dir(str(request.path_params["run_id"]), req_origin)
+            detail = get_run_detail_from_dir(
+                run_dir,
+                home_override=home_override,
+                origin=req_origin,
+                archived=True,
+                archive_meta=entry,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            return _archive_error(exc)
+        return JSONResponse(security.redact_deep(detail))
+
+    async def api_archive_task_diff(request: Request) -> Response:
+        try:
+            req_origin = _resolve_request_origin(request)
+            task_id = str(request.path_params["task_id"])
+            security.validate_safe_id(task_id, label="task_id")
+            run_dir, _entry = _archive_preview_dir(str(request.path_params["run_id"]), req_origin)
+            if not (run_dir / "tasks" / task_id).is_dir():
+                raise FileNotFoundError(f"Task not found in archive: {task_id}")
+            artifacts = get_task_artifacts_from_dir(run_dir, task_id)
+        except (ValueError, FileNotFoundError) as exc:
+            return _archive_error(exc)
+        return JSONResponse(security.redact_deep(artifacts))
+
+    async def api_archive_run(request: Request) -> Response:
+        from .archive import archive_items, scan_archive
+
+        body = await _archive_body(request)
+        if isinstance(body, Response):
+            return body
+        kind = str(body.get("type") or "all").strip().lower()
+        domains_map = {"run": ("runs",), "plan": ("plans",), "all": ("runs", "plans")}
+        if kind not in domains_map:
+            return JSONResponse({"error": f"Invalid type: {kind!r}"}, status_code=400)
+        raw_ids = body.get("ids")
+        if raw_ids is not None and not (
+            isinstance(raw_ids, list) and all(isinstance(i, str) for i in raw_ids)
+        ):
+            return JSONResponse({"error": "ids must be a list of strings"}, status_code=400)
+        workspace = body.get("workspace") if isinstance(body.get("workspace"), str) else None
+        dry_run = bool(body.get("dry_run", False))
+        results: dict[str, Any] = {}
+        try:
+            origins = _archive_targets(request, body)
+            for org in origins:
+                ids = list(raw_ids) if raw_ids else None
+                if ids is None and workspace:
+                    scan = scan_archive(home_override=home_override, origin=org, domains=domains_map[kind])
+                    ids = [i["item_id"] for i in scan["eligible"] if _archive_ws_match(i, workspace)]
+                results[org] = archive_items(
+                    ids,
+                    home_override=home_override,
+                    origin=org,
+                    domains=domains_map[kind],
+                    apply=not dry_run,
+                    operator_surface="monitor_ui",
+                )
+        except ValueError as exc:
+            return _archive_error(exc)
+        if not dry_run:
+            _archive_changed()
+        payload: dict[str, Any] = {"dry_run": dry_run, "origins": results}
+        if len(results) == 1:
+            payload = {**next(iter(results.values())), **payload}
+        return JSONResponse(security.redact_deep(payload))
+
+    async def api_archive_restore(request: Request) -> Response:
+        from .archive import restore_item
+
+        body = await _archive_body(request)
+        if isinstance(body, Response):
+            return body
+        item_id = body.get("id")
+        if not isinstance(item_id, str) or not item_id.strip():
+            return JSONResponse({"error": "id is required"}, status_code=400)
+        try:
+            req_origin = _resolve_request_origin(request, body_origin=body.get("origin"))
+            result = restore_item(
+                item_id.strip(),
+                home_override=home_override,
+                origin=req_origin,
+                operator_surface="monitor_ui",
+            )
+        except (ValueError, FileNotFoundError, FileExistsError, security.UnsafePathError) as exc:
+            return _archive_error(exc)
+        _archive_changed()
+        return JSONResponse(security.redact_deep(result))
+
+    async def api_archive_purge(request: Request) -> Response:
+        from .archive import purge_items
+
+        body = await _archive_body(request)
+        if isinstance(body, Response):
+            return body
+        if body.get("confirm") is not True:
+            return JSONResponse({"error": "confirm: true is required to purge"}, status_code=400)
+        raw_ids = body.get("ids")
+        if raw_ids is not None and not (
+            isinstance(raw_ids, list) and all(isinstance(i, str) for i in raw_ids)
+        ):
+            return JSONResponse({"error": "ids must be a list of strings"}, status_code=400)
+        results: dict[str, Any] = {}
+        try:
+            for org in _archive_targets(request, body):
+                results[org] = purge_items(
+                    list(raw_ids) if raw_ids is not None else None,
+                    apply=True,
+                    confirm=True,
+                    home_override=home_override,
+                    origin=org,
+                    operator_surface="monitor_ui",
+                )
+        except ValueError as exc:
+            return _archive_error(exc)
+        _archive_changed()
+        payload: dict[str, Any] = {"origins": results}
+        if len(results) == 1:
+            payload = {**next(iter(results.values())), **payload}
+        return JSONResponse(security.redact_deep(payload))
+
+    async def api_archive_pin(request: Request) -> Response:
+        from .archive import set_pin
+
+        body = await _archive_body(request)
+        if isinstance(body, Response):
+            return body
+        item_id = body.get("id")
+        if not isinstance(item_id, str) or not item_id.strip():
+            return JSONResponse({"error": "id is required"}, status_code=400)
+        pinned = body.get("pinned", True)
+        if not isinstance(pinned, bool):
+            return JSONResponse({"error": "pinned must be a boolean"}, status_code=400)
+        try:
+            req_origin = _resolve_request_origin(request, body_origin=body.get("origin"))
+            result = set_pin(
+                item_id.strip(),
+                pinned,
+                home_override=home_override,
+                origin=req_origin,
+                operator_surface="monitor_ui",
+            )
+        except (ValueError, FileNotFoundError, security.UnsafePathError) as exc:
+            return _archive_error(exc)
+        _archive_changed()
+        return JSONResponse(security.redact_deep(result))
+
     routes = [
         Route("/", index, methods=["GET"]),
         Route("/assets/mermaid.js", asset_mermaid_js, methods=["GET"]),
@@ -1223,7 +1630,16 @@ def create_admin_app(
         Route("/api/runs/{run_id}/kill", api_kill_run, methods=["POST"]),
         Route("/api/runs/{run_id}/tasks/{task_id}/reply", api_reply_task, methods=["POST"]),
         Route("/api/monitor/config", api_monitor_config_get, methods=["GET"]),
-        Route("/api/monitor/config", api_monitor_config_patch, methods=["PATCH"]),
+        Route("/api/monitor/config", api_monitor_config_patch, methods=["PATCH", "PUT"]),
+        Route("/api/archive/summary", api_archive_summary, methods=["GET"]),
+        Route("/api/archive/scan", api_archive_scan, methods=["GET"]),
+        Route("/api/archive/list", api_archive_list, methods=["GET"]),
+        Route("/api/archive/runs/{run_id}/preview", api_archive_preview, methods=["GET"]),
+        Route("/api/archive/runs/{run_id}/tasks/{task_id}/diff", api_archive_task_diff, methods=["GET"]),
+        Route("/api/archive/run", api_archive_run, methods=["POST"]),
+        Route("/api/archive/restore", api_archive_restore, methods=["POST"]),
+        Route("/api/archive/purge", api_archive_purge, methods=["POST"]),
+        Route("/api/archive/pin", api_archive_pin, methods=["POST"]),
         Route("/api/monitor/config/reset", api_monitor_config_reset, methods=["POST"]),
         Route("/api/monitor/capsule", api_monitor_capsule, methods=["GET"]),
         Route("/api/monitor/overlay/diagnostics", api_monitor_overlay_diagnostics, methods=["GET"]),
@@ -1242,6 +1658,30 @@ def create_admin_app(
     app.state.csrf_token = expected_csrf
     app.state.broadcaster = broadcaster
     return app
+
+
+def _start_auto_archive_thread(
+    *,
+    home_override: Path | str | None = None,
+    origin: str | None = None,
+) -> threading.Thread:
+    """Best-effort low-frequency auto-archive kick-off (cooldown enforced inside archive)."""
+
+    def _worker() -> None:
+        try:
+            from .archive import maybe_run_auto_archive
+
+            maybe_run_auto_archive(
+                home_override=home_override,
+                origin=origin,
+                operator_surface="admin_startup",
+            )
+        except Exception:
+            pass
+
+    thread = threading.Thread(target=_worker, name="castrun-auto-archive", daemon=True)
+    thread.start()
+    return thread
 
 
 def _open_browser_delayed(url: str, delay_seconds: float = 0.6) -> threading.Timer:
@@ -1277,6 +1717,7 @@ def run_admin_server(
         ) from exc
 
     app = create_admin_app(home_override=home_override, origin=origin)
+    _start_auto_archive_thread(home_override=home_override, origin=origin)
     url = f"http://{DEFAULT_HOST}:{port}/"
     timer: threading.Timer | None = None
     if open_browser:

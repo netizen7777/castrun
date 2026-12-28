@@ -14,6 +14,17 @@ import {
   parseWorkspaceContext,
   workspaceContextFromInput,
   type AdminStreamSnapshot,
+  type ArchiveListOptions,
+  type ArchiveListResult,
+  type ArchivePinResult,
+  type ArchivePurgePayload,
+  type ArchivePurgeResult,
+  type ArchiveQueryOptions,
+  type ArchiveRestoreResult,
+  type ArchiveRunPayload,
+  type ArchiveRunResult,
+  type ArchiveScanResult,
+  type ArchiveSummary,
   type ControlState,
   type EventSubscriptionOptions,
   type HandoffMode,
@@ -255,6 +266,28 @@ export function createAdminHttpBridge(originOverride?: string | null): MonitorHo
     return qs ? `/api/state?${qs}` : '/api/state';
   }
 
+  function buildArchiveQueryUrl(basePath: string, opts?: ArchiveQueryOptions): string {
+    const params = new URLSearchParams();
+    if (opts?.workspace && opts.workspace.trim()) params.set('workspace', opts.workspace.trim());
+    if (opts?.include_repo) params.set('include_repo', '1');
+    if (opts?.all_origins) params.set('all_origins', '1');
+    if (opts?.origin && opts.origin.trim()) params.set('origin', opts.origin.trim());
+    const qs = params.toString();
+    return qs ? `${basePath}?${qs}` : basePath;
+  }
+
+  function buildArchiveListUrl(opts?: ArchiveListOptions): string {
+    const params = new URLSearchParams();
+    if (opts?.type && opts.type.trim()) params.set('type', opts.type.trim());
+    if (opts?.workspace && opts.workspace.trim()) params.set('workspace', opts.workspace.trim());
+    if (opts?.q && opts.q.trim()) params.set('q', opts.q.trim());
+    if (typeof opts?.pinned === 'boolean') params.set('pinned', opts.pinned ? '1' : '0');
+    if (opts?.all_origins) params.set('all_origins', '1');
+    if (opts?.origin && opts.origin.trim()) params.set('origin', opts.origin.trim());
+    const qs = params.toString();
+    return qs ? `/api/archive/list?${qs}` : '/api/archive/list';
+  }
+
   return {
     hostKind,
     getHandoffMode(): HandoffMode {
@@ -404,6 +437,51 @@ export function createAdminHttpBridge(originOverride?: string | null): MonitorHo
     async consumeMonitorFocus(): Promise<MonitorFocusDirective | null> {
       const payload = await apiPostJson<unknown>('/api/monitor/focus/consume', {});
       return parseMonitorFocusDirective(payload);
+    },
+    async getArchiveSummary(opts?: ArchiveQueryOptions): Promise<ArchiveSummary> {
+      return apiGetJson<ArchiveSummary>(buildArchiveQueryUrl('/api/archive/summary', opts));
+    },
+    async scanArchive(opts?: ArchiveQueryOptions): Promise<ArchiveScanResult> {
+      return apiGetJson<ArchiveScanResult>(buildArchiveQueryUrl('/api/archive/scan', opts));
+    },
+    async listArchive(opts?: ArchiveListOptions): Promise<ArchiveListResult> {
+      return apiGetJson<ArchiveListResult>(buildArchiveListUrl(opts));
+    },
+    async previewArchivedRun(runId: string, origin?: string): Promise<Record<string, unknown>> {
+      const base = `/api/archive/runs/${encodeURIComponent(runId)}/preview`;
+      const url = origin && origin.trim() ? `${base}?origin=${encodeURIComponent(origin.trim())}` : base;
+      return apiGetJson<Record<string, unknown>>(url);
+    },
+    async getArchivedTaskDiff(
+      runId: string,
+      taskId: string,
+      origin?: string,
+    ): Promise<Record<string, unknown>> {
+      const base = `/api/archive/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/diff`;
+      const url = origin && origin.trim() ? `${base}?origin=${encodeURIComponent(origin.trim())}` : base;
+      return apiGetJson<Record<string, unknown>>(url);
+    },
+    async runArchive(payload: ArchiveRunPayload): Promise<ArchiveRunResult> {
+      return apiPostJson<ArchiveRunResult>(
+        '/api/archive/run',
+        payload as unknown as Record<string, unknown>,
+      );
+    },
+    async restoreArchive(id: string, origin?: string): Promise<ArchiveRestoreResult> {
+      const body: Record<string, unknown> = {id};
+      if (origin && origin.trim()) body.origin = origin.trim();
+      return apiPostJson<ArchiveRestoreResult>('/api/archive/restore', body);
+    },
+    async purgeArchive(payload: ArchivePurgePayload): Promise<ArchivePurgeResult> {
+      return apiPostJson<ArchivePurgeResult>(
+        '/api/archive/purge',
+        payload as unknown as Record<string, unknown>,
+      );
+    },
+    async setArchivePin(id: string, pinned: boolean, origin?: string): Promise<ArchivePinResult> {
+      const body: Record<string, unknown> = {id, pinned: Boolean(pinned)};
+      if (origin && origin.trim()) body.origin = origin.trim();
+      return apiPostJson<ArchivePinResult>('/api/archive/pin', body);
     },
     async loadMermaidBundle(): Promise<string> {
       const res = await fetch('/assets/mermaid.js', {cache: 'force-cache'});

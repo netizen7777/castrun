@@ -2046,6 +2046,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
     if notif and notif.get("auto_conversation_id"):
         print(t("cli.status.auto_conv_id", conv_id=notif["auto_conversation_id"]))
+    _maybe_print_archive_hint(args)
     return 0
 
 
@@ -2139,7 +2140,13 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 def _cmd_inspect(args: argparse.Namespace) -> int:
     origin = _cmd_origin(args)
     engine = DispatcherEngine(origin=origin)
-    payload = engine.inspect_run(args.run_id, task_id=args.task)
+    try:
+        payload = engine.inspect_run(args.run_id, task_id=args.task)
+    except FileNotFoundError:
+        archived_rc = _inspect_archived_fallback(args, origin)
+        if archived_rc is None:
+            raise
+        return archived_rc
     usage_summary = summarize_run_usage(item["result"] for item in payload["tasks"])
     payload["usage_summary"] = usage_summary
     if args.json:
@@ -2727,13 +2734,36 @@ def _cmd_console(args: argparse.Namespace) -> int:
 def _cmd_list(args: argparse.Namespace) -> int:
     origin = _cmd_origin(args)
     runs = list_runs(limit=args.limit, origin=origin)
+    archived_rows: list[dict[str, Any]] = []
+    if getattr(args, "archived", False):
+        try:
+            archived_rows = _list_archived_runs(origin)
+        except Exception:
+            archived_rows = []
     if args.json:
+        if archived_rows:
+            runs = [
+                *runs,
+                *(
+                    {
+                        "run_id": e.get("id") or e.get("item_id"),
+                        "run_name": e.get("run_name"),
+                        "status": e.get("status"),
+                        "archived": True,
+                        "archived_at": e.get("archived_at"),
+                        "archive_size_bytes": e.get("archive_size_bytes"),
+                    }
+                    for e in archived_rows
+                ),
+            ]
         print(json.dumps(runs, ensure_ascii=False, indent=2))
         return 0
-    if not runs:
+    if not runs and not archived_rows:
         print(t("cli.list.empty", origin=origin))
+        _maybe_print_archive_hint(args)
         return 0
-    print(t("cli.list.title", origin=origin, count=len(runs)))
+    if runs:
+        print(t("cli.list.title", origin=origin, count=len(runs)))
     for item in runs:
         pid = item.get("runner_pid")
         pid_str = (
@@ -2755,6 +2785,18 @@ def _cmd_list(args: argparse.Namespace) -> int:
                 updated_at=item.get("updated_at") or "-",
             )
         )
+    for entry in archived_rows:
+        print(
+            t(
+                "archive.list.archived_item",
+                item_id=entry.get("id") or entry.get("item_id"),
+                run_name=entry.get("run_name") or "-",
+                status=entry.get("status") or "-",
+                compressed=_fmt_bytes(entry.get("archive_size_bytes")),
+                archived_at=entry.get("archived_at") or "-",
+            )
+        )
+    _maybe_print_archive_hint(args)
     return 0
 
 
@@ -3005,6 +3047,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         print(format_doctor_report(report))
+        _maybe_print_archive_hint(args)
     return 0 if report.get("ok") else 1
 
 
@@ -3048,6 +3091,574 @@ def _cmd_self_uninstall(args: argparse.Namespace) -> int:
     preserved = result.get("preserved") or []
     if preserved:
         print(t("cli.self.uninstall.preserved", paths=", ".join(preserved)))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# castrun archive {scan,run,list,restore,purge,pin,unpin,repo}
+# ---------------------------------------------------------------------------
+
+
+def _fmt_bytes(num: Any) -> str:
+    try:
+        size = float(num or 0)
+    except (TypeError, ValueError):
+        size = 0.0
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024.0 or unit == "GB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{size:.1f} GB"
+
+
+def _archive_reasons(reasons: Any) -> str:
+    out: list[str] = []
+    for reason in reasons or []:
+        key = f"archive.block.{reason}"
+        text = t(key)
+        out.append(str(reason) if text == key else text)
+    return ", ".join(out) or "-"
+
+
+def _archive_origins(args: argparse.Namespace) -> list[str]:
+    """Resolve target origin buckets (`--all-origins` scans every bucket that exists on disk)."""
+    from .config import get_archive_dir, get_runs_dir
+    from .origin import KNOWN_ORIGINS, normalize_origin
+
+    if not getattr(args, "all_origins", False):
+        return [_cmd_origin(args)]
+    names: set[str] = set()
+    for root in (get_runs_dir(None, origin=None), get_archive_dir(None, origin=None)):
+        if root.is_dir():
+            for entry in root.iterdir():
+                if entry.is_dir():
+                    try:
+                        names.add(normalize_origin(entry.name, strict=True))
+                    except ValueError:
+                        continue
+    names.add(_cmd_origin(args))
+    ordered = [o for o in KNOWN_ORIGINS if o in names]
+    ordered.extend(sorted(names - set(ordered)))
+    return ordered
+
+
+def _archive_ws_match(entry: Mapping[str, Any], workspace: str | None) -> bool:
+    if not workspace:
+        return True
+    needle = str(workspace).strip()
+    if not needle:
+        return True
+    try:
+        resolved = str(Path(needle).expanduser().resolve())
+    except OSError:
+        resolved = needle
+    for key in ("workspace", "workspace_key", "repo_path"):
+        val = str(entry.get(key) or "")
+        if val and (val == needle or val == resolved or needle in val):
+            return True
+    return False
+
+
+def _archive_json(payload: Any) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _archive_purge_days_left(entry: Mapping[str, Any], purge_days: int) -> int | None:
+    from .archive import _parse_iso_ts
+
+    ts = _parse_iso_ts(entry.get("archived_at"))
+    if ts is None:
+        return None
+    left = purge_days - (time.time() - ts) / 86400.0
+    return max(0, int(left + 0.999999))
+
+
+def _purgeable_entries(origin: str, workspace: str | None = None) -> list[dict[str, Any]]:
+    from .archive import _parse_iso_ts, list_archived, load_retention_config
+
+    purge_days = int(load_retention_config()["purge_after_archive_days"])
+    rows: list[dict[str, Any]] = []
+    for entry in list_archived(origin=origin):
+        if entry.get("pinned") or not _archive_ws_match(entry, workspace):
+            continue
+        ts = _parse_iso_ts(entry.get("archived_at"))
+        if ts is not None and (time.time() - ts) / 86400.0 >= purge_days:
+            rows.append(entry)
+    return rows
+
+
+def _print_repo_scan(repo: Mapping[str, Any]) -> None:
+    tracked = list(repo.get("tracked_warnings") or [])
+    temps = list(repo.get("temp_candidates") or [])
+    print(t("archive.scan.repo_header", count=len(tracked), repo=repo.get("repo_path")))
+    if repo.get("degraded"):
+        print(t("archive.repo.degraded"))
+    if not tracked:
+        print(t("archive.none"))
+    for item in tracked:
+        suffix = t("archive.item.repo_tracked_suffix") if item.get("git_tracked") else ""
+        print(t("archive.item.repo_warning", rel_path=item["rel_path"], age_days=item["age_days"], tracked=suffix))
+    print(t("archive.scan.repo_temp_header", count=len(temps)))
+    if not temps:
+        print(t("archive.none"))
+    for item in temps:
+        blocked = (
+            t("archive.item.repo_blocked_suffix", reasons=_archive_reasons(item.get("blocked_reasons")))
+            if item.get("blocked_reasons")
+            else ""
+        )
+        print(
+            t(
+                "archive.item.repo_temp",
+                rel_path=item["rel_path"],
+                size=_fmt_bytes(item.get("size_bytes")),
+                age_days=item["age_days"],
+                blocked=blocked,
+            )
+        )
+
+
+def _cmd_archive_scan(args: argparse.Namespace) -> int:
+    from .archive import scan_archive, scan_repo_artifacts
+
+    if args.include_repo and not args.workspace:
+        print(t("archive.scan.repo_needs_workspace"), file=sys.stderr)
+        return 2
+    payload: dict[str, Any] = {"origins": {}, "total_reclaimable_bytes": 0}
+    total = 0
+    for origin in _archive_origins(args):
+        scan = scan_archive(origin=origin)
+        eligible = [i for i in scan["eligible"] if _archive_ws_match(i, args.workspace)]
+        blocked = [i for i in scan["blocked"] if _archive_ws_match(i, args.workspace)]
+        purgeable = _purgeable_entries(origin, args.workspace)
+        repo = scan_repo_artifacts(args.workspace, origin=origin) if args.include_repo else None
+        reclaim = sum(int(i.get("size_bytes") or 0) for i in eligible) + sum(
+            int(i.get("archive_size_bytes") or 0) for i in purgeable
+        )
+        total += reclaim
+        payload["origins"][origin] = {
+            "candidates": eligible,
+            "blocked": blocked,
+            "purgeable": purgeable,
+            "repo": repo,
+            "reclaimable_bytes": reclaim,
+        }
+        if args.json:
+            continue
+        print(t("archive.scan.title", origin=origin))
+        print(t("archive.scan.candidates_header", count=len(eligible)))
+        for item in eligible or []:
+            print(
+                t(
+                    "archive.item.candidate",
+                    item_id=item["item_id"],
+                    kind=item["kind"],
+                    size=_fmt_bytes(item.get("size_bytes")),
+                    age_days=item.get("age_days"),
+                    workspace=item.get("workspace") or "-",
+                )
+            )
+        if not eligible:
+            print(t("archive.none"))
+        print(t("archive.scan.blocked_header", count=len(blocked)))
+        for item in blocked:
+            print(
+                t(
+                    "archive.item.blocked",
+                    item_id=item["item_id"],
+                    kind=item["kind"],
+                    reasons=_archive_reasons(item.get("blocked_reasons")),
+                )
+            )
+        if not blocked:
+            print(t("archive.none"))
+        print(t("archive.scan.purgeable_header", count=len(purgeable)))
+        for item in purgeable:
+            print(
+                t(
+                    "archive.item.purgeable",
+                    item_id=item["item_id"],
+                    kind=item.get("kind"),
+                    size=_fmt_bytes(item.get("archive_size_bytes")),
+                    archived_at=item.get("archived_at"),
+                )
+            )
+        if not purgeable:
+            print(t("archive.none"))
+        if repo is not None:
+            _print_repo_scan(repo)
+    payload["total_reclaimable_bytes"] = total
+    if args.json:
+        _archive_json(payload)
+    else:
+        print(t("archive.scan.total", size=_fmt_bytes(total)))
+    return 0
+
+
+def _print_archive_blocked(blocked: list[Mapping[str, Any]]) -> None:
+    print(t("archive.run.blocked_header", count=len(blocked)))
+    for item in blocked:
+        print(
+            t(
+                "archive.item.blocked",
+                item_id=item.get("item_id") or item.get("rel_path"),
+                kind=item.get("kind") or "-",
+                reasons=_archive_reasons(item.get("blocked_reasons")),
+            )
+        )
+
+
+def _cmd_archive_run(args: argparse.Namespace) -> int:
+    from .archive import archive_items, scan_archive
+
+    domains = {"run": ("runs",), "plan": ("plans",), "all": ("runs", "plans")}[args.type]
+    exit_code = 0
+    results: dict[str, Any] = {}
+    for origin in _archive_origins(args):
+        ids: list[str] | None = list(args.ids) if args.ids else None
+        if ids is None and args.workspace:
+            scan = scan_archive(origin=origin, domains=domains)
+            ids = [i["item_id"] for i in scan["eligible"] if _archive_ws_match(i, args.workspace)]
+        res = archive_items(ids, origin=origin, domains=domains, apply=bool(args.apply), operator_surface="cli")
+        results[origin] = res
+        if res.get("errors"):
+            exit_code = 1
+        if args.json:
+            continue
+        if res.get("dry_run"):
+            print(t("archive.run.dry_run_title", origin=origin))
+            would = res.get("would_archive") or []
+            print(t("archive.run.would_archive", count=len(would)))
+            for item in would:
+                print(
+                    t(
+                        "archive.run.would_item",
+                        item_id=item["item_id"],
+                        kind=item["kind"],
+                        size=_fmt_bytes(item.get("size_bytes")),
+                    )
+                )
+            if not would:
+                print(t("archive.run.nothing"))
+        else:
+            done = res.get("archived") or []
+            print(t("archive.run.archived_header", count=len(done)))
+            for item in done:
+                print(
+                    t(
+                        "archive.run.archived_item",
+                        item_id=item["item_id"],
+                        kind=item.get("kind"),
+                        raw=_fmt_bytes(item.get("original_size_bytes")),
+                        compressed=_fmt_bytes(item.get("archive_size_bytes")),
+                    )
+                )
+            print(t("archive.run.done", count=len(done), origin=origin))
+        if res.get("blocked"):
+            _print_archive_blocked(res["blocked"])
+        if res.get("not_found"):
+            print(t("archive.run.not_found", ids=", ".join(res["not_found"])))
+        errs = res.get("errors") or []
+        if errs:
+            print(t("archive.run.errors_header", count=len(errs)))
+            for err in errs:
+                print(t("archive.run.error_item", item_id=err.get("item_id"), error=err.get("error")))
+    if args.json:
+        _archive_json({"origins": results})
+    return exit_code
+
+
+def _cmd_archive_list(args: argparse.Namespace) -> int:
+    from .archive import list_archived, load_retention_config
+
+    purge_days = int(load_retention_config()["purge_after_archive_days"])
+    kind = {"run": "run", "plan": "plan", "repo": "repo_temp"}.get(args.type) if args.type else None
+    out: dict[str, list[dict[str, Any]]] = {}
+    for origin in _archive_origins(args):
+        rows = [
+            e
+            for e in list_archived(origin=origin, kind=kind)
+            if _archive_ws_match(e, args.workspace) and (not args.pinned or e.get("pinned"))
+        ]
+        out[origin] = rows
+        if args.json:
+            continue
+        if not rows:
+            print(t("archive.list.empty", origin=origin))
+            continue
+        print(t("archive.list.title", origin=origin, count=len(rows)))
+        for e in rows:
+            left = _archive_purge_days_left(e, purge_days)
+            if e.get("pinned"):
+                purge = t("archive.list.purge_never")
+            elif left is None or left <= 0:
+                purge = t("archive.list.purge_now")
+            else:
+                purge = t("archive.list.purge_in", days=left)
+            print(
+                t(
+                    "archive.list.row",
+                    item_id=e["item_id"],
+                    kind=e.get("kind"),
+                    workspace=e.get("workspace") or e.get("workspace_key") or "-",
+                    status=e.get("status") or "-",
+                    archived_at=e.get("archived_at") or "-",
+                    raw=_fmt_bytes(e.get("original_size_bytes")),
+                    compressed=_fmt_bytes(e.get("archive_size_bytes")),
+                    pin=t("archive.list.pin_badge") if e.get("pinned") else "",
+                    purge=purge,
+                )
+            )
+    if args.json:
+        _archive_json({"origins": out})
+    return 0
+
+
+def _cmd_archive_restore(args: argparse.Namespace) -> int:
+    from .archive import restore_item
+
+    origin = _cmd_origin(args)
+    try:
+        res = restore_item(args.item_id, origin=origin, operator_surface="cli")
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(t("cli.error.prefix", message=exc), file=sys.stderr)
+        return 1
+    if args.json:
+        _archive_json(res)
+    else:
+        print(t("archive.restore.done", item_id=res["item_id"], path=res["restored_path"]))
+    return 0
+
+
+def _confirm_purge(count: int) -> bool:
+    try:
+        answer = input(t("archive.purge.confirm_prompt", count=count))
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _cmd_archive_purge(args: argparse.Namespace) -> int:
+    from .archive import purge_items
+
+    results: dict[str, Any] = {}
+    for origin in _archive_origins(args):
+        ids = list(args.ids) if args.ids else None
+        preview = purge_items(ids, apply=False, origin=origin, operator_surface="cli")
+        would = preview.get("would_purge") or []
+        res: dict[str, Any] = preview
+        if not args.json:
+            print(t("archive.purge.dry_run_title", origin=origin))
+            print(t("archive.purge.would_purge", count=len(would)))
+            for item in would:
+                print(
+                    t(
+                        "archive.purge.item",
+                        item_id=item["item_id"],
+                        kind=item.get("kind"),
+                        size=_fmt_bytes(item.get("archive_size_bytes")),
+                    )
+                )
+            if not would:
+                print(t("archive.purge.nothing"))
+            if preview.get("blocked"):
+                _print_archive_blocked(preview["blocked"])
+            if preview.get("not_found"):
+                print(t("archive.run.not_found", ids=", ".join(preview["not_found"])))
+        if args.apply and would:
+            confirmed = bool(args.yes)
+            if not confirmed:
+                if not _is_interactive_tty():
+                    print(t("archive.purge.noninteractive"), file=sys.stderr)
+                    return 1
+                confirmed = _confirm_purge(len(would))
+                if not confirmed:
+                    print(t("archive.purge.aborted"))
+                    return 1
+            res = purge_items(
+                [i["item_id"] for i in would],
+                apply=True,
+                confirm=True,
+                origin=origin,
+                operator_surface="cli",
+            )
+            if not args.json:
+                purged = res.get("purged") or []
+                print(t("archive.purge.purged_header", count=len(purged)))
+                print(t("archive.purge.done", count=len(purged), origin=origin))
+        results[origin] = res
+    if args.json:
+        _archive_json({"origins": results})
+    return 0
+
+
+def _cmd_archive_pin(args: argparse.Namespace, *, pinned: bool) -> int:
+    from .archive import set_pin
+
+    origin = _cmd_origin(args)
+    res = set_pin(args.item_id, pinned, origin=origin, operator_surface="cli")
+    if args.json:
+        _archive_json(res)
+    else:
+        key = "archive.pin.done" if pinned else "archive.unpin.done"
+        print(t(key, item_id=res["item_id"], origin=origin))
+    return 0
+
+
+def _cmd_archive_pin_on(args: argparse.Namespace) -> int:
+    return _cmd_archive_pin(args, pinned=True)
+
+
+def _cmd_archive_pin_off(args: argparse.Namespace) -> int:
+    return _cmd_archive_pin(args, pinned=False)
+
+
+def _cmd_archive_repo(args: argparse.Namespace) -> int:
+    from .archive import archive_repo_temp, scan_repo_artifacts
+
+    origin = _cmd_origin(args)
+    if not args.archive_temp:
+        res = scan_repo_artifacts(args.workspace, origin=origin)
+        if args.json:
+            _archive_json(res)
+            return 0
+        print(t("archive.repo.title", repo=res["repo_path"]))
+        _print_repo_scan(res)
+        print(t("archive.repo.hint_temp"))
+        return 0
+
+    res = archive_repo_temp(args.workspace, origin=origin, apply=bool(args.apply), operator_surface="cli")
+    if args.json:
+        _archive_json(res)
+        return 1 if res.get("errors") else 0
+    print(t("archive.repo.title", repo=res.get("repo_path")))
+    if res.get("degraded") or res.get("read_only"):
+        print(t("archive.repo.degraded"))
+    if res.get("dry_run"):
+        print(t("archive.repo.temp_dry_run"))
+        would = res.get("would_archive") or []
+        print(t("archive.repo.would_archive", count=len(would)))
+        for item in would:
+            print(
+                t(
+                    "archive.run.would_item",
+                    item_id=item["rel_path"],
+                    kind=item.get("kind", "repo_temp"),
+                    size=_fmt_bytes(item.get("size_bytes")),
+                )
+            )
+    else:
+        done = res.get("archived") or []
+        print(t("archive.repo.archived_header", count=len(done)))
+        for item in done:
+            print(
+                t(
+                    "archive.run.archived_item",
+                    item_id=item.get("rel_path") or item.get("item_id"),
+                    kind=item.get("kind", "repo_temp"),
+                    raw=_fmt_bytes(item.get("original_size_bytes")),
+                    compressed=_fmt_bytes(item.get("archive_size_bytes")),
+                )
+            )
+    if res.get("blocked"):
+        _print_archive_blocked(res["blocked"])
+    for err in res.get("errors") or []:
+        print(t("archive.run.error_item", item_id=err.get("item_id"), error=err.get("error")))
+    return 1 if res.get("errors") else 0
+
+
+def _maybe_print_archive_hint(args: argparse.Namespace) -> None:
+    """Print a single subtle archive hint (text mode only); never fails the host command."""
+    if getattr(args, "json", False):
+        return
+    try:
+        from .archive import get_archive_summary
+
+        summary = get_archive_summary(origin=_cmd_origin(args))
+        candidates = int(summary.get("eligible_count") or 0)
+        purgeable = int(summary.get("purge_eligible_count") or 0)
+        if candidates > 0 or purgeable > 0:
+            print(t("archive.hint.pending", candidates=candidates, purgeable=purgeable))
+    except Exception:
+        return
+
+
+def _list_archived_runs(origin: str) -> list[dict[str, Any]]:
+    from .archive import list_archived
+
+    return list_archived(origin=origin, kind="run")
+
+
+def _inspect_archived_fallback(args: argparse.Namespace, origin: str) -> int | None:
+    """Read-only inspect preview for archived runs; returns None when not archived."""
+    from .archive import extract_archive_preview
+
+    try:
+        preview = extract_archive_preview(args.run_id, origin=origin)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    pdir = Path(preview["preview_dir"])
+    manifest_path = min(pdir.rglob("manifest.json"), key=lambda p: len(p.parts), default=None)
+    if manifest_path is None:
+        print(t("archive.inspect.no_manifest", run_id=args.run_id), file=sys.stderr)
+        return 1
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print(t("archive.inspect.no_manifest", run_id=args.run_id), file=sys.stderr)
+        return 1
+    run_root = manifest_path.parent
+    results = manifest.get("results") or {}
+    tasks: list[dict[str, Any]] = []
+    for tid, res in results.items():
+        if args.task and tid != args.task:
+            continue
+        res = res if isinstance(res, dict) else {}
+        tasks.append(
+            {
+                "task_id": tid,
+                "result": res,
+                "diff_path": str(run_root / "tasks" / tid / "diff.patch"),
+            }
+        )
+    payload = {
+        "archived": True,
+        "run_id": manifest.get("run_id") or preview["item_id"],
+        "run_name": manifest.get("run_name") or "-",
+        "status": manifest.get("status") or "-",
+        "preview_dir": str(pdir),
+        "tasks": tasks,
+    }
+    if args.json:
+        _archive_json(payload)
+        return 0
+    print(t("archive.inspect.banner", run_id=payload["run_id"]))
+    print(
+        t(
+            "cli.inspect.title",
+            run_id=payload["run_id"],
+            run_name=payload["run_name"],
+            status=payload["status"],
+        )
+    )
+    for item in tasks:
+        res = item["result"]
+        print(f"\n#### Task `{item['task_id']}`")
+        print(
+            t(
+                "cli.inspect.task_meta",
+                status=res.get("status", "-"),
+                worker=res.get("worker", "-"),
+                model=res.get("model", "-"),
+                session_id=res.get("session_id", "-"),
+            )
+        )
+        print(t("cli.inspect.changed_files", files=res.get("changed_files") or t("cli.common.none")))
+        if res.get("error"):
+            print(t("cli.inspect.error", error=res["error"]))
+        print(t("cli.inspect.diff_file", path=item["diff_path"]))
+        if res.get("response_summary"):
+            print(t("cli.inspect.response_summary", summary=str(res["response_summary"])[:600]))
     return 0
 
 
@@ -3309,6 +3920,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=t("cli.argparse.list.help"),
     )
     p_list.add_argument("--limit", type=int, default=20, help=t("cli.argparse.list.limit"))
+    p_list.add_argument("--archived", action="store_true", help=t("cli.argparse.list.archived"))
     p_list.add_argument("--json", action="store_true")
     _add_origin_arg(p_list)
     _add_lang_arg(p_list, suppress_default=True)
@@ -3502,6 +4114,105 @@ def build_parser() -> argparse.ArgumentParser:
     _add_origin_arg(p_clean)
     _add_lang_arg(p_clean, suppress_default=True)
     p_clean.set_defaults(func=_cmd_cleanup)
+
+    p_arch = sub.add_parser(
+        "archive",
+        help=t("cli.argparse.archive.help"),
+        description=t("cli.argparse.archive.help"),
+    )
+    _add_lang_arg(p_arch, suppress_default=True)
+    arch_sub = p_arch.add_subparsers(dest="archive_action", required=True)
+
+    def _arch_common(
+        sp: argparse.ArgumentParser,
+        *,
+        workspace: bool = True,
+        all_origins: bool = True,
+    ) -> None:
+        if workspace:
+            sp.add_argument("--workspace", default=None, help=t("cli.argparse.archive.workspace"))
+        if all_origins:
+            sp.add_argument(
+                "--all-origins", action="store_true", help=t("cli.argparse.archive.all_origins")
+            )
+        sp.add_argument("--json", action="store_true")
+        _add_origin_arg(sp, suppress_default=True)
+        _add_lang_arg(sp, suppress_default=True)
+
+    a_scan = arch_sub.add_parser(
+        "scan",
+        help=t("cli.argparse.archive.scan.help"),
+        description=t("cli.argparse.archive.scan.help"),
+    )
+    a_scan.add_argument("--include-repo", action="store_true", help=t("cli.argparse.archive.include_repo"))
+    _arch_common(a_scan)
+    a_scan.set_defaults(func=_cmd_archive_scan)
+
+    a_run = arch_sub.add_parser(
+        "run",
+        help=t("cli.argparse.archive.run.help"),
+        description=t("cli.argparse.archive.run.help"),
+    )
+    a_run.add_argument("ids", nargs="*", help=t("cli.argparse.archive.ids"))
+    a_run.add_argument("--apply", action="store_true", help=t("cli.argparse.archive.apply"))
+    a_run.add_argument(
+        "--type", choices=["run", "plan", "all"], default="all", help=t("cli.argparse.archive.type")
+    )
+    _arch_common(a_run)
+    a_run.set_defaults(func=_cmd_archive_run)
+
+    a_list = arch_sub.add_parser(
+        "list",
+        help=t("cli.argparse.archive.list.help"),
+        description=t("cli.argparse.archive.list.help"),
+    )
+    a_list.add_argument(
+        "--type", choices=["run", "plan", "repo"], default=None, help=t("cli.argparse.archive.list_type")
+    )
+    a_list.add_argument("--pinned", action="store_true", help=t("cli.argparse.archive.pinned"))
+    _arch_common(a_list)
+    a_list.set_defaults(func=_cmd_archive_list)
+
+    a_restore = arch_sub.add_parser(
+        "restore",
+        help=t("cli.argparse.archive.restore.help"),
+        description=t("cli.argparse.archive.restore.help"),
+    )
+    a_restore.add_argument("item_id", help=t("cli.argparse.archive.restore_id"))
+    _arch_common(a_restore, workspace=False, all_origins=False)
+    a_restore.set_defaults(func=_cmd_archive_restore)
+
+    a_purge = arch_sub.add_parser(
+        "purge",
+        help=t("cli.argparse.archive.purge.help"),
+        description=t("cli.argparse.archive.purge.help"),
+    )
+    a_purge.add_argument("ids", nargs="*", help=t("cli.argparse.archive.purge_ids"))
+    a_purge.add_argument("--apply", action="store_true", help=t("cli.argparse.archive.apply"))
+    a_purge.add_argument("--yes", "-y", action="store_true", help=t("cli.argparse.archive.yes"))
+    _arch_common(a_purge, workspace=False)
+    a_purge.set_defaults(func=_cmd_archive_purge, workspace=None)
+
+    for name, func in (("pin", _cmd_archive_pin_on), ("unpin", _cmd_archive_pin_off)):
+        a_pin = arch_sub.add_parser(
+            name,
+            help=t(f"cli.argparse.archive.{name}.help"),
+            description=t(f"cli.argparse.archive.{name}.help"),
+        )
+        a_pin.add_argument("item_id", help=t("cli.argparse.archive.pin_id"))
+        _arch_common(a_pin, workspace=False, all_origins=False)
+        a_pin.set_defaults(func=func)
+
+    a_repo = arch_sub.add_parser(
+        "repo",
+        help=t("cli.argparse.archive.repo.help"),
+        description=t("cli.argparse.archive.repo.help"),
+    )
+    a_repo.add_argument("workspace", help=t("cli.argparse.archive.repo_workspace"))
+    a_repo.add_argument("--archive-temp", action="store_true", help=t("cli.argparse.archive.archive_temp"))
+    a_repo.add_argument("--apply", action="store_true", help=t("cli.argparse.archive.apply"))
+    _arch_common(a_repo, workspace=False, all_origins=False)
+    a_repo.set_defaults(func=_cmd_archive_repo)
 
     p_rb = sub.add_parser(
         "rollback",

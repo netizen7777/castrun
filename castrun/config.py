@@ -48,6 +48,20 @@ def is_isolated_track(track_cfg: dict[str, Any] | None) -> bool:
     return track_cfg.get("allow_auto_escalate") is False
 
 
+DEFAULT_RETENTION_CONFIG: dict[str, Any] = {
+    "auto_archive": False,
+    "completed_run_days": 7,
+    "failed_run_days": 3,
+    "orphan_plan_days": 7,
+    "repo_temp_days": 7,
+    "repo_tracked_warn_days": 14,
+    "keep_recent_per_workspace": 5,
+    "purge_after_archive_days": 30,
+    "repo_tracked_globs": ["docs/plans/**", "docs/context/**"],
+    "repo_temp_globs": [".qa-artifacts/**", "**/*-briefs/**", "**/*.plan.json"],
+}
+
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "default_track": "default",
     "default_single_isolation": "direct",
@@ -214,6 +228,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enable_mcp": False,
         "ready_timeout_seconds": 45,
     },
+    "retention": copy.deepcopy(DEFAULT_RETENTION_CONFIG),
 }
 
 
@@ -251,6 +266,17 @@ def get_plans_dir(home_override: Path | str | None = None, origin: str | None = 
     if origin is None or not str(origin).strip():
         return base
     return base / normalize_origin(origin, strict=True)
+
+
+def get_archive_dir(home_override: Path | str | None = None, origin: str | None = None) -> Path:
+    base = get_home_dir(home_override) / "archive"
+    if origin is None or not str(origin).strip():
+        return base
+    return base / normalize_origin(origin, strict=True)
+
+
+def get_archive_meta_path(home_override: Path | str | None = None) -> Path:
+    return get_home_dir(home_override) / "state" / "archive-meta.json"
 
 
 def get_runtime_dir(home_override: Path | str | None = None) -> Path:

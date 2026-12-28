@@ -8,7 +8,14 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .config import atomic_write_json, get_config_path, get_home_dir, load_config, parse_jsonc
+from .config import (
+    DEFAULT_RETENTION_CONFIG,
+    atomic_write_json,
+    get_config_path,
+    get_home_dir,
+    load_config,
+    parse_jsonc,
+)
 
 SUPPORTED_OVERLAY_HOSTS: tuple[str, ...] = (
     "antigravity_desktop",
@@ -92,6 +99,7 @@ DEFAULT_MONITOR_CONFIG: dict[str, Any] = {
         "auto_patch_debug_port": False,
         "authorized_hosts": [],
     },
+    "retention": copy.deepcopy(DEFAULT_RETENTION_CONFIG),
 }
 
 
@@ -126,6 +134,20 @@ def _norm_filtered_list(value: Any, allowed: tuple[str, ...], fallback: list[str
     return result
 
 
+def _norm_glob_list(value: Any, fallback: list[str]) -> list[str]:
+    if not isinstance(value, list):
+        return list(fallback)
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in value:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+    return result if result else list(fallback)
+
+
 def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -152,6 +174,9 @@ def _merge_normalized(raw: dict[str, Any], base: dict[str, Any]) -> dict[str, An
 
     svc_base = base["service"]
     svc_raw = _as_dict(raw.get("service"))
+
+    ret_base = base["retention"]
+    ret_raw = _as_dict(raw.get("retention"))
 
     return {
         "schema_version": 1,
@@ -235,6 +260,36 @@ def _merge_normalized(raw: dict[str, Any], base: dict[str, Any]) -> dict[str, An
                 svc_raw.get("authorized_hosts"), SUPPORTED_OVERLAY_HOSTS, svc_base["authorized_hosts"]
             ),
         },
+        "retention": {
+            "auto_archive": _norm_bool(ret_raw.get("auto_archive"), ret_base["auto_archive"]),
+            "completed_run_days": _norm_int(
+                ret_raw.get("completed_run_days"), 1, 365, ret_base["completed_run_days"]
+            ),
+            "failed_run_days": _norm_int(
+                ret_raw.get("failed_run_days"), 1, 365, ret_base["failed_run_days"]
+            ),
+            "orphan_plan_days": _norm_int(
+                ret_raw.get("orphan_plan_days"), 1, 365, ret_base["orphan_plan_days"]
+            ),
+            "repo_temp_days": _norm_int(
+                ret_raw.get("repo_temp_days"), 1, 365, ret_base["repo_temp_days"]
+            ),
+            "repo_tracked_warn_days": _norm_int(
+                ret_raw.get("repo_tracked_warn_days"), 1, 365, ret_base["repo_tracked_warn_days"]
+            ),
+            "keep_recent_per_workspace": _norm_int(
+                ret_raw.get("keep_recent_per_workspace"), 0, 100, ret_base["keep_recent_per_workspace"]
+            ),
+            "purge_after_archive_days": _norm_int(
+                ret_raw.get("purge_after_archive_days"), 1, 3650, ret_base["purge_after_archive_days"]
+            ),
+            "repo_tracked_globs": _norm_glob_list(
+                ret_raw.get("repo_tracked_globs"), ret_base["repo_tracked_globs"]
+            ),
+            "repo_temp_globs": _norm_glob_list(
+                ret_raw.get("repo_temp_globs"), ret_base["repo_temp_globs"]
+            ),
+        },
     }
 
 
@@ -275,7 +330,15 @@ def _load_compat_patch(home_override: Path | str | None = None) -> dict[str, Any
             sound = notif_cfg.get("sound")
             integrations["notify_sound"] = bool(sound) if isinstance(sound, bool) else bool(str(sound or "").strip())
 
-    return {"integrations": integrations} if integrations else {}
+    patch: dict[str, Any] = {}
+    if integrations:
+        patch["integrations"] = integrations
+
+    retention_cfg = cfg.get("retention")
+    if isinstance(retention_cfg, dict) and retention_cfg:
+        patch["retention"] = copy.deepcopy(retention_cfg)
+
+    return patch
 
 
 def _read_monitor_json(path: Path) -> dict[str, Any] | None:

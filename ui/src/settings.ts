@@ -3,6 +3,7 @@ import {t} from './i18n/index.ts';
 import {
   DEFAULT_MONITOR_CONFIG,
   OVERLAY_HOST_LABELS,
+  RETENTION_PRESETS,
   SUPPORTED_OVERLAY_HOSTS,
   deepMergeMonitorConfig,
   mergeMonitorConfigPatches,
@@ -22,6 +23,8 @@ import {
   type OverlayDiagnostics,
   type OverlayHostDiagnostic,
   type OverlayHostId,
+  type RetentionConfig,
+  type RetentionPresetId,
   type ViewDiffMode,
   type ViewScope,
   type ViewTab,
@@ -38,6 +41,7 @@ export type SettingsTabId =
   | 'office'
   | 'appearance'
   | 'integrations'
+  | 'retention'
   | 'service';
 
 export interface SettingsTabMeta {
@@ -72,8 +76,11 @@ export const SETTINGS_TABS: readonly SettingsTabMeta[] = [
   defineSettingsTab('office', 'settings.tab.office.label', 'settings.tab.office.desc'),
   defineSettingsTab('appearance', 'settings.tab.appearance.label', 'settings.tab.appearance.desc'),
   defineSettingsTab('integrations', 'settings.tab.integrations.label', 'settings.tab.integrations.desc'),
+  defineSettingsTab('retention', 'settings.tab.retention.label', 'settings.tab.retention.desc'),
   defineSettingsTab('service', 'settings.tab.service.label', 'settings.tab.service.desc'),
 ] as const;
+
+const RETENTION_PRESET_IDS: readonly RetentionPresetId[] = ['compact', 'balanced', 'relaxed'];
 
 const VALID_TAB_IDS = new Set<string>(SETTINGS_TABS.map((tab) => tab.id));
 
@@ -194,7 +201,40 @@ function parseIntField(rawValue: string, low: number, high: number, fallback: nu
   return Math.max(low, Math.min(high, num));
 }
 
-function readCheckboxChecked(target: HTMLInputElement | HTMLSelectElement): boolean {
+function parseGlobTextarea(rawValue: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of rawValue.split(/[\n,]+/)) {
+    const cleaned = part.trim();
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+function detectRetentionPreset(ret: RetentionConfig): RetentionPresetId | null {
+  for (const id of RETENTION_PRESET_IDS) {
+    const p = RETENTION_PRESETS[id];
+    if (
+      ret.completed_run_days === p.completed_run_days &&
+      ret.failed_run_days === p.failed_run_days &&
+      ret.orphan_plan_days === p.orphan_plan_days &&
+      ret.repo_temp_days === p.repo_temp_days &&
+      ret.repo_tracked_warn_days === p.repo_tracked_warn_days &&
+      ret.keep_recent_per_workspace === p.keep_recent_per_workspace &&
+      ret.purge_after_archive_days === p.purge_after_archive_days
+    ) {
+      return id;
+    }
+  }
+  return null;
+}
+
+function readCheckboxChecked(
+  target: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement,
+): boolean {
   const input = target as HTMLInputElement;
   if (typeof input.checked === 'boolean') return input.checked;
   return typeof input.hasAttribute === 'function' ? input.hasAttribute('checked') : false;
@@ -281,6 +321,31 @@ function renderNumberRow(opts: {
         />
         ${opts.unit ? `<span class="settings-number-unit">${esc(opts.unit)}</span>` : ''}
       </span>
+    </label>`;
+}
+
+function renderTextareaRow(opts: {
+  path: string;
+  label: string;
+  desc?: string;
+  value: string;
+  placeholder?: string;
+  rows?: number;
+  disabled?: boolean;
+}): string {
+  return `
+    <label class="settings-row settings-row-textarea${opts.disabled ? ' is-disabled' : ''}">
+      <span class="settings-row-text">
+        <span class="settings-row-label">${esc(opts.label)}</span>
+        ${opts.desc ? `<span class="settings-row-desc">${esc(opts.desc)}</span>` : ''}
+      </span>
+      <textarea
+        class="settings-textarea"
+        data-setting-path="${esc(opts.path)}"
+        rows="${esc(opts.rows ?? 3)}"
+        ${opts.placeholder ? `placeholder="${esc(opts.placeholder)}"` : ''}
+        ${opts.disabled ? 'disabled' : ''}
+      >${esc(opts.value)}</textarea>
     </label>`;
 }
 
@@ -803,6 +868,133 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
     `;
   }
 
+  function renderRetentionTab(cfg: MonitorConfig): string {
+    const r = cfg.retention;
+    const activePreset = detectRetentionPreset(r);
+    const presetsHtml = RETENTION_PRESET_IDS.map((presetId) => {
+      const isSelected = activePreset === presetId;
+      return `<button
+        type="button"
+        class="settings-preset-btn${isSelected ? ' active' : ''}"
+        data-action="apply-retention-preset"
+        data-preset="${esc(presetId)}"
+        aria-pressed="${isSelected ? 'true' : 'false'}"
+      >
+        <span class="settings-preset-name">${esc(t(`settings.retention.preset.${presetId}.label`))}</span>
+        <span class="settings-preset-desc">${esc(t(`settings.retention.preset.${presetId}.desc`))}</span>
+      </button>`;
+    }).join('');
+
+    return `
+      <section class="settings-section">
+        <h3 class="settings-section-title">${esc(t('settings.retention.section.policy'))}</h3>
+        ${renderToggleRow({
+          path: 'retention.auto_archive',
+          label: t('settings.retention.auto_archive.label'),
+          desc: t('settings.retention.auto_archive.desc'),
+          checked: r.auto_archive,
+        })}
+        <div class="settings-retention-note">${esc(t('settings.retention.purge_manual_note'))}</div>
+      </section>
+      <section class="settings-section">
+        <h3 class="settings-section-title">${esc(t('settings.retention.section.presets'))}</h3>
+        <div class="settings-preset-group">${presetsHtml}</div>
+      </section>
+      <section class="settings-section">
+        <h3 class="settings-section-title">${esc(t('settings.retention.section.thresholds'))}</h3>
+        ${renderNumberRow({
+          path: 'retention.completed_run_days',
+          label: t('settings.retention.completed_run_days.label'),
+          desc: t('settings.retention.completed_run_days.desc'),
+          value: r.completed_run_days,
+          min: 1,
+          max: 365,
+          step: 1,
+          unit: t('settings.unit.days'),
+        })}
+        ${renderNumberRow({
+          path: 'retention.failed_run_days',
+          label: t('settings.retention.failed_run_days.label'),
+          desc: t('settings.retention.failed_run_days.desc'),
+          value: r.failed_run_days,
+          min: 1,
+          max: 365,
+          step: 1,
+          unit: t('settings.unit.days'),
+        })}
+        ${renderNumberRow({
+          path: 'retention.orphan_plan_days',
+          label: t('settings.retention.orphan_plan_days.label'),
+          desc: t('settings.retention.orphan_plan_days.desc'),
+          value: r.orphan_plan_days,
+          min: 1,
+          max: 365,
+          step: 1,
+          unit: t('settings.unit.days'),
+        })}
+        ${renderNumberRow({
+          path: 'retention.repo_temp_days',
+          label: t('settings.retention.repo_temp_days.label'),
+          desc: t('settings.retention.repo_temp_days.desc'),
+          value: r.repo_temp_days,
+          min: 1,
+          max: 365,
+          step: 1,
+          unit: t('settings.unit.days'),
+        })}
+        ${renderNumberRow({
+          path: 'retention.repo_tracked_warn_days',
+          label: t('settings.retention.repo_tracked_warn_days.label'),
+          desc: t('settings.retention.repo_tracked_warn_days.desc'),
+          value: r.repo_tracked_warn_days,
+          min: 1,
+          max: 365,
+          step: 1,
+          unit: t('settings.unit.days'),
+        })}
+        ${renderNumberRow({
+          path: 'retention.keep_recent_per_workspace',
+          label: t('settings.retention.keep_recent_per_workspace.label'),
+          desc: t('settings.retention.keep_recent_per_workspace.desc'),
+          value: r.keep_recent_per_workspace,
+          min: 0,
+          max: 100,
+          step: 1,
+          unit: t('settings.unit.items'),
+        })}
+        ${renderNumberRow({
+          path: 'retention.purge_after_archive_days',
+          label: t('settings.retention.purge_after_archive_days.label'),
+          desc: t('settings.retention.purge_after_archive_days.desc'),
+          value: r.purge_after_archive_days,
+          min: 1,
+          max: 3650,
+          step: 1,
+          unit: t('settings.unit.days'),
+        })}
+      </section>
+      <section class="settings-section">
+        <h3 class="settings-section-title">${esc(t('settings.retention.section.globs'))}</h3>
+        ${renderTextareaRow({
+          path: 'retention.repo_tracked_globs',
+          label: t('settings.retention.repo_tracked_globs.label'),
+          desc: t('settings.retention.repo_tracked_globs.desc'),
+          value: r.repo_tracked_globs.join('\n'),
+          placeholder: 'docs/plans/**\ndocs/context/**',
+          rows: 3,
+        })}
+        ${renderTextareaRow({
+          path: 'retention.repo_temp_globs',
+          label: t('settings.retention.repo_temp_globs.label'),
+          desc: t('settings.retention.repo_temp_globs.desc'),
+          value: r.repo_temp_globs.join('\n'),
+          placeholder: '.qa-artifacts/**\n**/*-briefs/**\n**/*.plan.json',
+          rows: 3,
+        })}
+      </section>
+    `;
+  }
+
   function renderServiceTab(cfg: MonitorConfig): string {
     const svc = cfg.service;
     const hosts = diagnostics?.hosts?.length ? diagnostics.hosts : buildFallbackHosts(cfg);
@@ -953,6 +1145,7 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
     else if (activeTab === 'office') bodyHtml = renderOfficeTab(currentConfig);
     else if (activeTab === 'appearance') bodyHtml = renderAppearanceTab(currentConfig);
     else if (activeTab === 'integrations') bodyHtml = renderIntegrationsTab(currentConfig);
+    else if (activeTab === 'retention') bodyHtml = renderRetentionTab(currentConfig);
     else bodyHtml = renderServiceTab(currentConfig);
 
     panelHostEl.innerHTML = `
@@ -970,7 +1163,10 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
     renderActivePanel();
   }
 
-  function buildPatchFromField(path: string, target: HTMLInputElement | HTMLSelectElement): MonitorConfigPatch | null {
+  function buildPatchFromField(
+    path: string,
+    target: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement,
+  ): MonitorConfigPatch | null {
     const parts = path.split('.');
     if (parts.length < 2) return null;
 
@@ -1081,6 +1277,93 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
       }
       if (parts[1] === 'auto_patch_debug_port') {
         return {service: {auto_patch_debug_port: readCheckboxChecked(target)}};
+      }
+      return null;
+    }
+
+    if (parts[0] === 'retention') {
+      if (parts[1] === 'auto_archive') {
+        return {retention: {auto_archive: readCheckboxChecked(target)}};
+      }
+      if (parts[1] === 'completed_run_days') {
+        return {
+          retention: {
+            completed_run_days: parseIntField(target.value, 1, 365, currentConfig.retention.completed_run_days),
+          },
+        };
+      }
+      if (parts[1] === 'failed_run_days') {
+        return {
+          retention: {
+            failed_run_days: parseIntField(target.value, 1, 365, currentConfig.retention.failed_run_days),
+          },
+        };
+      }
+      if (parts[1] === 'orphan_plan_days') {
+        return {
+          retention: {
+            orphan_plan_days: parseIntField(target.value, 1, 365, currentConfig.retention.orphan_plan_days),
+          },
+        };
+      }
+      if (parts[1] === 'repo_temp_days') {
+        return {
+          retention: {
+            repo_temp_days: parseIntField(target.value, 1, 365, currentConfig.retention.repo_temp_days),
+          },
+        };
+      }
+      if (parts[1] === 'repo_tracked_warn_days') {
+        return {
+          retention: {
+            repo_tracked_warn_days: parseIntField(
+              target.value,
+              1,
+              365,
+              currentConfig.retention.repo_tracked_warn_days,
+            ),
+          },
+        };
+      }
+      if (parts[1] === 'keep_recent_per_workspace') {
+        return {
+          retention: {
+            keep_recent_per_workspace: parseIntField(
+              target.value,
+              0,
+              100,
+              currentConfig.retention.keep_recent_per_workspace,
+            ),
+          },
+        };
+      }
+      if (parts[1] === 'purge_after_archive_days') {
+        return {
+          retention: {
+            purge_after_archive_days: parseIntField(
+              target.value,
+              1,
+              3650,
+              currentConfig.retention.purge_after_archive_days,
+            ),
+          },
+        };
+      }
+      if (parts[1] === 'repo_tracked_globs') {
+        const globs = parseGlobTextarea(target.value);
+        return {
+          retention: {
+            repo_tracked_globs: globs.length > 0 ? globs : [...DEFAULT_MONITOR_CONFIG.retention.repo_tracked_globs],
+          },
+        };
+      }
+      if (parts[1] === 'repo_temp_globs') {
+        const globs = parseGlobTextarea(target.value);
+        return {
+          retention: {
+            repo_temp_globs: globs.length > 0 ? globs : [...DEFAULT_MONITOR_CONFIG.retention.repo_temp_globs],
+          },
+        };
       }
       return null;
     }
@@ -1295,6 +1578,13 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
       if (slot) handleSlotMove(slot, action === 'slot-up' ? -1 : 1);
       return;
     }
+    if (action === 'apply-retention-preset') {
+      const preset = actionEl.getAttribute('data-preset') as RetentionPresetId | null;
+      if (preset && RETENTION_PRESET_IDS.includes(preset)) {
+        schedulePatch({retention: {...RETENTION_PRESETS[preset]}}, true);
+      }
+      return;
+    }
     if (action === 'refresh-diagnostics') {
       void runRefreshDiagnostics();
       return;
@@ -1335,7 +1625,7 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
   }
 
   function handleFormChange(ev: Event): void {
-    const target = ev.target as HTMLInputElement | HTMLSelectElement | null;
+    const target = ev.target as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
     if (!target || typeof target.getAttribute !== 'function') return;
 
     const slot = target.getAttribute('data-capsule-slot') as CapsuleSlot | null;
@@ -1353,7 +1643,8 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
     const needsStructuralRerender =
       settingPath === 'capsule.enabled' ||
       settingPath === 'capsule.hover.enabled' ||
-      settingPath === 'appearance.language';
+      settingPath === 'appearance.language' ||
+      settingPath.startsWith('retention.');
     schedulePatch(patch, needsStructuralRerender);
   }
 
