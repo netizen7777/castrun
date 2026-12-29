@@ -79,6 +79,7 @@
       "track": "default"
     }
   },
+  "cast_panels": {},
   "path_rules": [
     {
       "match": "~/Work/restricted/**",

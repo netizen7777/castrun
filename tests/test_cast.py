@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import io
 import json
@@ -18,16 +19,21 @@ from unittest.mock import patch
 
 from castrun.cast import (
     CastError,
+    PANEL_INLINE_MEMBER_CHAR_LIMIT,
+    PANEL_INLINE_TOTAL_CHAR_LIMIT,
     _is_isolated_only,
     format_cast_show,
+    parse_panel_spec,
+    resolve_cast_panel,
     resolve_cast_worker,
     run_cast,
+    run_cast_panel,
 )
-from castrun.cli import main as cli_main
+from castrun.cli import TERMINAL_RUN_STATUSES, main as cli_main
 from castrun.config import DEFAULT_CONFIG, save_config
 from castrun.i18n import use_lang
-from castrun.models import PlanSpec, QuotaSnapshot, RunManifest, TaskSpec
-from castrun.quota import is_in_cooldown, load_quota_state, record_cooldown
+from castrun.models import PlanSpec, QuotaBucket, QuotaGroup, QuotaSnapshot, RunManifest, TaskSpec
+from castrun.quota import POOL_CLAUDE_GPT, POOL_GEMINI, is_in_cooldown, load_quota_state, record_cooldown
 from castrun.registry import load_agents_registry
 from castrun.runners.base import ProcessResult, RunContext
 from castrun.scenes import BUILTIN_SCENE_IDS, SceneSpec, get_scene, localized_scene_field
@@ -1166,6 +1172,975 @@ class TestCastEngineAndCli(unittest.TestCase):
             self.assertIn("顾问结论仅作参考线索", res_zh["after_guidance"] or "")
             self.assertIn("资深技术顾问", prompt_zh)
             self.assertNotIn("Please respond in English.", prompt_zh)
+
+
+def _make_agy_quota(gemini_frac: float | None, claude_frac: float | None) -> QuotaSnapshot:
+    groups: list[QuotaGroup] = []
+    if gemini_frac is not None:
+        groups.append(
+            QuotaGroup(
+                name=POOL_GEMINI,
+                buckets=[QuotaBucket(id="g-5h", window="5h", remaining_fraction=gemini_frac)],
+            )
+        )
+    if claude_frac is not None:
+        groups.append(
+            QuotaGroup(
+                name=POOL_CLAUDE_GPT,
+                buckets=[QuotaBucket(id="c-5h", window="5h", remaining_fraction=claude_frac)],
+            )
+        )
+    return QuotaSnapshot(fetched_at=time.time(), agy_groups=groups)
+
+
+class TestCastPanelAndLenses(unittest.TestCase):
+    def test_parse_panel_spec_valid_and_invalid(self) -> None:
+        parsed = parse_panel_spec(
+            "antigravity, cursor:auto, claude#skeptic, antigravity:claude-sonnet#INVARIANT"
+        )
+        self.assertEqual(
+            parsed,
+            [
+                ("antigravity", None, None),
+                ("cursor", "auto", None),
+                ("claude", None, "skeptic"),
+                ("antigravity", "claude-sonnet", "invariant"),
+            ],
+        )
+
+        invalid_cases = [
+            "",
+            "   ",
+            "antigravity",  # single seat (<2)
+            "a,b,c,d,e",  # >4 seats
+            "antigravity#unknown_lens,cursor",  # unknown lens
+            "antigravity,,cursor",  # empty segment
+            "antigravity#,cursor",  # empty lens
+            ":gemini-pro,cursor",  # missing worker
+            "antigravity:,cursor",  # missing model
+            "antigravity#skeptic#invariant,cursor",  # multiple '#'
+        ]
+        for raw in invalid_cases:
+            with self.assertRaises(CastError) as ctx:
+                parse_panel_spec(raw)
+            self.assertEqual(ctx.exception.exit_code, 2, msg=f"expected exit_code=2 for {raw!r}")
+
+    def test_resolve_cast_panel_lenses_and_auto_ladder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            save_config(cfg, home_override=home)
+
+            review_scene = get_scene("review", home_override=home)
+            plan_scene = get_scene("plan", home_override=home)
+            ask_scene = get_scene("ask", home_override=home)
+
+            # 1. Explicit `--panel lenses` uses single primary worker + scene default lens pairs
+            members_rev, strat_rev, degrade_rev = resolve_cast_panel(
+                review_scene,
+                "default",
+                panel_spec="lenses",
+                me="antigravity",
+                config=cfg,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["antigravity", "claude"],
+            )
+            self.assertEqual(strat_rev, "lenses")
+            self.assertIsNone(degrade_rev)
+            self.assertEqual([m.worker for m in members_rev], ["antigravity", "antigravity"])
+            self.assertEqual([m.lens for m in members_rev], ["skeptic", "invariant"])
+
+            members_plan, _, _ = resolve_cast_panel(
+                plan_scene,
+                "default",
+                panel_spec="lenses",
+                me="antigravity",
+                config=cfg,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["antigravity"],
+            )
+            self.assertEqual([m.lens for m in members_plan], ["pragmatic", "challenger"])
+
+            members_ask, _, _ = resolve_cast_panel(
+                ask_scene,
+                "default",
+                panel_spec="lenses",
+                me="antigravity",
+                config=cfg,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["antigravity"],
+            )
+            self.assertEqual([m.lens for m in members_ask], ["pragmatic", "skeptic"])
+
+            # 2. L1-a: Cross-model-family workers
+            members_fam, strat_fam, degrade_fam = resolve_cast_panel(
+                review_scene,
+                "default",
+                panel_spec="auto",
+                me="codex",
+                config=cfg,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["antigravity", "claude"],
+            )
+            self.assertEqual(strat_fam, "cross_worker_family")
+            self.assertIsNone(degrade_fam)
+            self.assertEqual({m.worker for m in members_fam}, {"antigravity", "claude"})
+
+            # 3. L1-b: AGY cross-quota-pool when both pools exceed agy_low_threshold
+            quota_abundant = _make_agy_quota(0.85, 0.70)
+            members_pool, strat_pool, degrade_pool = resolve_cast_panel(
+                review_scene,
+                "default",
+                panel_spec="auto",
+                me="antigravity",
+                config=cfg,
+                quota=quota_abundant,
+                home_override=home,
+                installed_workers=["antigravity"],
+            )
+            self.assertEqual(strat_pool, "cross_model_pool")
+            self.assertIsNone(degrade_pool)
+            self.assertEqual([m.worker for m in members_pool], ["antigravity", "antigravity"])
+            self.assertEqual({m.agy_pool for m in members_pool}, {POOL_GEMINI, POOL_CLAUDE_GPT})
+
+            # 4. L2: AGY alt pool below threshold degrades to cross-channel worker
+            quota_alt_low = _make_agy_quota(0.85, 0.05)
+            members_l2, strat_l2, degrade_l2 = resolve_cast_panel(
+                review_scene,
+                "default",
+                panel_spec="auto",
+                me="antigravity",
+                config=cfg,
+                quota=quota_alt_low,
+                home_override=home,
+                installed_workers=["antigravity", "gemini-cli"],
+            )
+            self.assertEqual(strat_l2, "cross_worker")
+            self.assertIsNotNone(degrade_l2)
+            self.assertEqual({m.worker for m in members_l2}, {"antigravity", "gemini-cli"})
+
+            # 5. L3: Single worker with low alt pool degrades to dual-lens with degrade_reason
+            members_l3, strat_l3, degrade_l3 = resolve_cast_panel(
+                review_scene,
+                "default",
+                panel_spec="auto",
+                me="antigravity",
+                config=cfg,
+                quota=quota_alt_low,
+                home_override=home,
+                installed_workers=["antigravity"],
+            )
+            self.assertEqual(strat_l3, "dual_lens")
+            self.assertIsNotNone(degrade_l3)
+            self.assertEqual([m.worker for m in members_l3], ["antigravity", "antigravity"])
+            self.assertEqual([m.lens for m in members_l3], ["skeptic", "invariant"])
+
+    def test_resolve_cast_panel_presets_isolation_and_same_model_auto_lenses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["tracks"]["restricted"] = {
+                "description": "受控隔离赛道",
+                "isolated": True,
+                "allow_auto_escalate": False,
+                "preferred_workers": ["codebuddy"],
+                "default_profile": "fast",
+            }
+            cfg["cast_panels"] = {
+                "default:review": ["antigravity:gemini-pro#skeptic", "claude#invariant"],
+                "default": "antigravity,cursor",
+                "plan": ["claude", "codex"],
+            }
+            save_config(cfg, home_override=home)
+
+            review_scene = get_scene("review", home_override=home)
+            plan_scene = get_scene("plan", home_override=home)
+            ask_scene = get_scene("ask", home_override=home)
+
+            # 1. Preset priority: track:scene > track > scene > default
+            m_ts, s_ts, _ = resolve_cast_panel(
+                review_scene,
+                "default",
+                panel_spec="auto",
+                config=cfg,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["antigravity", "claude", "cursor", "codex"],
+            )
+            self.assertEqual(s_ts, "preset")
+            self.assertEqual([(m.worker, m.lens) for m in m_ts], [("antigravity", "skeptic"), ("claude", "invariant")])
+
+            # `default` track matches `default` preset key before `plan` scene key
+            m_tr, s_tr, _ = resolve_cast_panel(
+                plan_scene,
+                "default",
+                panel_spec="auto",
+                config=cfg,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["antigravity", "claude", "cursor", "codex"],
+            )
+            self.assertEqual(s_tr, "preset")
+            self.assertEqual([m.worker for m in m_tr], ["antigravity", "cursor"])
+
+            # `hard` track has no track preset, so falls through to `plan` scene preset
+            m_sc, s_sc, _ = resolve_cast_panel(
+                plan_scene,
+                "hard",
+                panel_spec="auto",
+                config=cfg,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["antigravity", "claude", "cursor", "codex"],
+            )
+            self.assertEqual(s_sc, "preset")
+            self.assertEqual([m.worker for m in m_sc], ["claude", "codex"])
+
+            # 2. Isolated track never leaks outside workers in auto mode
+            cfg_no_preset = copy.deepcopy(cfg)
+            cfg_no_preset["cast_panels"] = {}
+            m_iso, s_iso, d_iso = resolve_cast_panel(
+                ask_scene,
+                "restricted",
+                panel_spec="auto",
+                me="codebuddy",
+                config=cfg_no_preset,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["codebuddy", "cursor", "antigravity"],
+            )
+            self.assertEqual(s_iso, "dual_lens")
+            self.assertIsNotNone(d_iso)
+            self.assertEqual([m.worker for m in m_iso], ["codebuddy", "codebuddy"])
+            self.assertFalse(any(m.track_override for m in m_iso))
+
+            # Explicit cross-track marks track_override=True on outside seat
+            m_ovr, s_ovr, _ = resolve_cast_panel(
+                ask_scene,
+                "restricted",
+                panel_spec="codebuddy,cursor",
+                me="codebuddy",
+                config=cfg_no_preset,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["codebuddy", "cursor"],
+            )
+            self.assertEqual(s_ovr, "explicit")
+            self.assertFalse(m_ovr[0].track_override)
+            self.assertTrue(m_ovr[1].track_override)
+
+            # 3. Explicit same-(worker, model) 2-seat without lenses auto-fills default lens pair
+            m_same, s_same, _ = resolve_cast_panel(
+                review_scene,
+                "restricted",
+                panel_spec="codebuddy,codebuddy",
+                config=cfg_no_preset,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["codebuddy"],
+            )
+            self.assertEqual(s_same, "explicit")
+            self.assertEqual([m.lens for m in m_same], ["skeptic", "invariant"])
+
+    def test_run_cast_panel_concurrency_diff_once_partial_failure_and_pool_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            repo = root / "repo"
+            _init_git_repo(repo)
+            (repo / "app.py").write_text("def hello():\n    return 'changed'\n", encoding="utf-8")
+
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            save_config(cfg, home_override=home)
+
+            # 1. Non-read scene must be rejected with exit_code=2
+            user_scenes = home / "scenes"
+            user_scenes.mkdir(parents=True, exist_ok=True)
+            (user_scenes / "mutate.md").write_text(
+                "---\nno: 99\nname: 写场景\naccess: write\n---\nwrite prompt\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(CastError) as wr_err:
+                run_cast_panel("mutate", str(repo), "do edit", home_override=home)
+            self.assertEqual(wr_err.exception.exit_code, 2)
+
+            # 2. Concurrent execution, single diff collection, reply.md persistence, lens injection
+            in_flight = 0
+            max_in_flight = 0
+            captured_prompts: dict[str, str] = {}
+
+            async def _concurrent_exec(_runner: Any, ctx: RunContext, *_a: Any, **_kw: Any) -> ProcessResult:
+                nonlocal in_flight, max_in_flight
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                captured_prompts[ctx.task_id] = ctx.prompt
+                await asyncio.sleep(0.05)
+                in_flight -= 1
+                return ProcessResult(
+                    exit_code=0,
+                    duration_seconds=0.05,
+                    session_id=f"sess-{ctx.task_id}",
+                    response_text=f"Reply for {ctx.task_id}",
+                    filtered_stderr="",
+                    rate_limited=False,
+                    is_error=False,
+                )
+
+            with (
+                patch(
+                    "castrun.cast.discover_agents",
+                    return_value=_fake_discover_rows(["antigravity", "cursor"]),
+                ),
+                patch("castrun.cast.execute_process", side_effect=_concurrent_exec),
+                patch(
+                    "castrun.cast.collect_uncommitted_diff",
+                    wraps=__import__("castrun.diff_collector", fromlist=["collect_uncommitted_diff"]).collect_uncommitted_diff,
+                ) as diff_spy,
+            ):
+                res = run_cast_panel(
+                    "review",
+                    str(repo),
+                    "check diff",
+                    panel_spec="lenses",
+                    me="antigravity",
+                    origin="antigravity",
+                    home_override=home,
+                )
+
+            self.assertEqual(res["status"], "completed")
+            self.assertTrue(res["panel"])
+            self.assertEqual(res["strategy"], "lenses")
+            self.assertEqual(max_in_flight, 2)
+            self.assertEqual(diff_spy.call_count, 1)
+            self.assertEqual(len(res["members"]), 2)
+            for member in res["members"]:
+                rpath = Path(member["reply_path"])
+                self.assertTrue(rpath.is_file())
+                self.assertEqual(rpath.read_text(encoding="utf-8"), f"Reply for {member['task_id']}")
+                self.assertIn(member["lens"], captured_prompts[member["task_id"]])
+
+            # 3. Partial failure preserves successful seat & records AGY pool-specific cooldown only
+            async def _partial_exec(_runner: Any, ctx: RunContext, *_a: Any, **_kw: Any) -> ProcessResult:
+                if "claude" in ctx.model:
+                    return ProcessResult(
+                        exit_code=1,
+                        duration_seconds=0.2,
+                        session_id=None,
+                        response_text="",
+                        filtered_stderr="429 rate limit",
+                        rate_limited=True,
+                        is_error=True,
+                        error_message="claude pool 429",
+                    )
+                return ProcessResult(
+                    exit_code=0,
+                    duration_seconds=0.2,
+                    session_id="sess-gemini-ok",
+                    response_text="gemini pool succeeded",
+                    filtered_stderr="",
+                    rate_limited=False,
+                    is_error=False,
+                )
+
+            with (
+                patch(
+                    "castrun.cast.discover_agents",
+                    return_value=_fake_discover_rows(["antigravity"]),
+                ),
+                patch("castrun.cast.execute_process", side_effect=_partial_exec),
+            ):
+                partial_res = run_cast_panel(
+                    "ask",
+                    str(repo),
+                    "compare pools",
+                    panel_spec="antigravity:gemini-pro,antigravity:claude-sonnet",
+                    me="antigravity",
+                    origin="antigravity",
+                    home_override=home,
+                )
+
+            self.assertEqual(partial_res["status"], "partial")
+            statuses = {m["model"]: m["status"] for m in partial_res["members"]}
+            self.assertEqual(statuses["gemini-pro"], "completed")
+            self.assertEqual(statuses["claude-sonnet"], "failed")
+            q_after = load_quota_state(home_override=home)
+            self.assertTrue(is_in_cooldown(q_after, "antigravity", POOL_CLAUDE_GPT))
+            self.assertFalse(is_in_cooldown(q_after, "antigravity", POOL_GEMINI))
+
+            # 4. All seats failing raises CastError(exit_code=1)
+            async def _all_fail_exec(_runner: Any, _ctx: RunContext, *_a: Any, **_kw: Any) -> ProcessResult:
+                return ProcessResult(
+                    exit_code=1,
+                    duration_seconds=0.1,
+                    session_id=None,
+                    response_text="",
+                    filtered_stderr="boom",
+                    rate_limited=False,
+                    is_error=True,
+                    error_message="boom",
+                    skip_cooldown=True,
+                )
+
+            with (
+                patch(
+                    "castrun.cast.discover_agents",
+                    return_value=_fake_discover_rows(["antigravity", "cursor"]),
+                ),
+                patch("castrun.cast.execute_process", side_effect=_all_fail_exec),
+            ):
+                with self.assertRaises(CastError) as all_fail_err:
+                    run_cast_panel(
+                        "ask",
+                        str(repo),
+                        "fail all",
+                        panel_spec="antigravity:gemini-pro,cursor",
+                        me="antigravity",
+                        origin="antigravity",
+                        home_override=home,
+                    )
+                self.assertEqual(all_fail_err.exception.exit_code, 1)
+
+    def test_cli_cast_panel_text_json_truncation_and_mutual_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            repo = root / "repo"
+            _init_git_repo(repo)
+            save_config(DEFAULT_CONFIG, home_override=home)
+
+            with patch.dict(os.environ, _clean_cli_env(home), clear=False):
+                # 1. Mutual exclusion: --panel with --to or --resume returns exit_code=2
+                for bad_args in (
+                    ["cast", "ask", str(repo), "q", "--panel", "--to", "cursor"],
+                    ["cast", "ask", str(repo), "q", "--panel", "--resume", "cast-ask-123"],
+                ):
+                    err_buf = io.StringIO()
+                    with redirect_stderr(err_buf):
+                        rc = cli_main(bad_args)
+                    self.assertEqual(rc, 2)
+                    self.assertIn("--panel", err_buf.getvalue())
+
+                # 2. `--panel lenses --json`
+                async def _short_exec(_runner: Any, ctx: RunContext, *_a: Any, **_kw: Any) -> ProcessResult:
+                    return ProcessResult(
+                        exit_code=0,
+                        duration_seconds=0.3,
+                        session_id=f"s-{ctx.task_id}",
+                        response_text=f"short answer for {ctx.task_id}",
+                        filtered_stderr="",
+                        rate_limited=False,
+                        is_error=False,
+                    )
+
+                json_buf = io.StringIO()
+                with (
+                    patch(
+                        "castrun.cast.discover_agents",
+                        return_value=_fake_discover_rows(["antigravity", "cursor"]),
+                    ),
+                    patch("castrun.cast.execute_process", side_effect=_short_exec),
+                    redirect_stdout(json_buf),
+                ):
+                    rc_json = cli_main(
+                        ["cast", "ask", str(repo), "quick check", "--panel", "lenses", "--json"]
+                    )
+                self.assertEqual(rc_json, 0)
+                data = json.loads(json_buf.getvalue())
+                self.assertTrue(data["panel"])
+                self.assertEqual(data["strategy"], "lenses")
+                self.assertEqual(len(data["members"]), 2)
+                self.assertTrue(all(Path(m["reply_path"]).is_file() for m in data["members"]))
+
+                # 3. `--panel` text mode with single-seat truncation guardrail (>4000 chars)
+                long_text = "A" * (PANEL_INLINE_MEMBER_CHAR_LIMIT + 500)
+
+                async def _long_member_exec(_runner: Any, ctx: RunContext, *_a: Any, **_kw: Any) -> ProcessResult:
+                    return ProcessResult(
+                        exit_code=0,
+                        duration_seconds=0.4,
+                        session_id=f"s-{ctx.task_id}",
+                        response_text=long_text,
+                        filtered_stderr="",
+                        rate_limited=False,
+                        is_error=False,
+                    )
+
+                text_buf = io.StringIO()
+                with (
+                    patch(
+                        "castrun.cast.discover_agents",
+                        return_value=_fake_discover_rows(["antigravity"]),
+                    ),
+                    patch("castrun.cast.execute_process", side_effect=_long_member_exec),
+                    redirect_stdout(text_buf),
+                ):
+                    rc_text = cli_main(["cast", "ask", str(repo), "long output", "--panel"])
+                self.assertEqual(rc_text, 0)
+                rendered = text_buf.getvalue()
+                self.assertIn("### Cast 多席会诊", rendered)
+                self.assertIn("reply.md", rendered)
+                self.assertIn(f"{PANEL_INLINE_MEMBER_CHAR_LIMIT}/{len(long_text)}", rendered)
+                self.assertIn("主控核实指引", rendered)
+                self.assertIn("分歧", rendered)
+
+                # 4. Total-output truncation guardrail (>10000 chars across 3 seats, each <4000)
+                per_seat_len = 3800
+                self.assertLess(per_seat_len, PANEL_INLINE_MEMBER_CHAR_LIMIT)
+                self.assertGreater(per_seat_len * 3, PANEL_INLINE_TOTAL_CHAR_LIMIT)
+
+                async def _total_limit_exec(_runner: Any, ctx: RunContext, *_a: Any, **_kw: Any) -> ProcessResult:
+                    return ProcessResult(
+                        exit_code=0,
+                        duration_seconds=0.2,
+                        session_id=f"s-{ctx.task_id}",
+                        response_text="B" * per_seat_len,
+                        filtered_stderr="",
+                        rate_limited=False,
+                        is_error=False,
+                    )
+
+                total_buf = io.StringIO()
+                with (
+                    patch(
+                        "castrun.cast.discover_agents",
+                        return_value=_fake_discover_rows(["antigravity", "cursor", "claude"]),
+                    ),
+                    patch("castrun.cast.execute_process", side_effect=_total_limit_exec),
+                    redirect_stdout(total_buf),
+                ):
+                    rc_total = cli_main(
+                        [
+                            "cast",
+                            "ask",
+                            str(repo),
+                            "three seats",
+                            "--panel",
+                            "antigravity,cursor,claude",
+                        ]
+                    )
+                self.assertEqual(rc_total, 0)
+                total_out = total_buf.getvalue()
+                self.assertIn(f"/{per_seat_len}", total_out)
+                self.assertIn("reply.md", total_out)
+
+    def test_panel_isolated_presets_global_model_and_l1b_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["tracks"]["restricted"] = {
+                "description": "受控隔离赛道",
+                "isolated": True,
+                "allow_auto_escalate": False,
+                "preferred_workers": ["codebuddy"],
+                "default_profile": "fast",
+            }
+            save_config(cfg, home_override=home)
+
+            review_scene = get_scene("review", home_override=home)
+            ask_scene = get_scene("ask", home_override=home)
+
+            # 1. Isolated track ignores global `default` / `review` presets and stays inside track
+            cfg_global_presets = copy.deepcopy(cfg)
+            cfg_global_presets["cast_panels"] = {
+                "default": ["antigravity", "cursor"],
+                "review": ["antigravity", "claude"],
+            }
+            m_iso, s_iso, d_iso = resolve_cast_panel(
+                review_scene,
+                "restricted",
+                panel_spec="auto",
+                me="codebuddy",
+                config=cfg_global_presets,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["codebuddy", "antigravity", "cursor", "claude"],
+            )
+            self.assertEqual(s_iso, "dual_lens")
+            self.assertIsNotNone(d_iso)
+            self.assertEqual([m.worker for m in m_iso], ["codebuddy", "codebuddy"])
+
+            # Track-specific preset containing outside worker in isolated track raises exit_code=2
+            cfg_bad_iso_preset = copy.deepcopy(cfg)
+            cfg_bad_iso_preset["cast_panels"] = {"restricted:review": ["codebuddy", "cursor"]}
+            with self.assertRaises(CastError) as iso_err:
+                resolve_cast_panel(
+                    review_scene,
+                    "restricted",
+                    panel_spec="auto",
+                    config=cfg_bad_iso_preset,
+                    quota=QuotaSnapshot(),
+                    home_override=home,
+                    installed_workers=["codebuddy", "cursor"],
+                )
+            self.assertEqual(iso_err.exception.exit_code, 2)
+
+            # Track-specific preset violating allowed_workers raises exit_code=2
+            cfg_allowed = copy.deepcopy(cfg)
+            cfg_allowed["allowed_workers"] = ["antigravity", "cursor"]
+            cfg_allowed["cast_panels"] = {"default:review": ["antigravity", "claude"]}
+            with self.assertRaises(CastError) as allow_err:
+                resolve_cast_panel(
+                    review_scene,
+                    "default",
+                    panel_spec="auto",
+                    config=cfg_allowed,
+                    quota=QuotaSnapshot(),
+                    home_override=home,
+                    installed_workers=["antigravity", "cursor", "claude"],
+                )
+            self.assertEqual(allow_err.exception.exit_code, 2)
+
+            # 2. Global model with explicit or preset heterogeneous workers raises exit_code=2
+            with self.assertRaises(CastError) as gm_exp_err:
+                resolve_cast_panel(
+                    ask_scene,
+                    "default",
+                    panel_spec="antigravity,claude",
+                    model="gemini-flash",
+                    config=cfg,
+                    quota=QuotaSnapshot(),
+                    home_override=home,
+                    installed_workers=["antigravity", "claude"],
+                )
+            self.assertEqual(gm_exp_err.exception.exit_code, 2)
+
+            cfg_het_preset = copy.deepcopy(cfg)
+            cfg_het_preset["cast_panels"] = {"default": ["antigravity", "claude"]}
+            with self.assertRaises(CastError) as gm_pre_err:
+                resolve_cast_panel(
+                    ask_scene,
+                    "default",
+                    panel_spec="auto",
+                    model="gemini-flash",
+                    config=cfg_het_preset,
+                    quota=QuotaSnapshot(),
+                    home_override=home,
+                    installed_workers=["antigravity", "claude"],
+                )
+            self.assertEqual(gm_pre_err.exception.exit_code, 2)
+
+            # Auto mode with global model does NOT overwrite heterogeneous second worker's model
+            m_auto_gm, s_auto_gm, _ = resolve_cast_panel(
+                ask_scene,
+                "default",
+                panel_spec="auto",
+                me="codex",
+                model="gemini-flash",
+                config=cfg,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["antigravity", "claude"],
+            )
+            self.assertEqual(s_auto_gm, "cross_worker_family")
+            by_worker = {m.worker: m.model for m in m_auto_gm}
+            self.assertEqual(by_worker["antigravity"], "gemini-flash")
+            self.assertNotEqual(by_worker["claude"], "gemini-flash")
+
+            # 3. L1-b degradation details & boundaries
+            # 3a. Alt pool unsampled
+            _, s_unsampled, d_unsampled = resolve_cast_panel(
+                review_scene,
+                "default",
+                panel_spec="auto",
+                me="antigravity",
+                config=cfg,
+                quota=_make_agy_quota(0.85, None),
+                home_override=home,
+                installed_workers=["antigravity"],
+            )
+            self.assertEqual(s_unsampled, "dual_lens")
+            self.assertIn(POOL_CLAUDE_GPT, d_unsampled or "")
+
+            # 3b. Alt pool cooling -> degrades unless force=True
+            quota_alt_cooling = _make_agy_quota(0.85, 0.80)
+            quota_alt_cooling.cooldowns = {
+                f"antigravity:{POOL_CLAUDE_GPT}": {
+                    "worker": "antigravity",
+                    "pool": POOL_CLAUDE_GPT,
+                    "until": time.time() + 600,
+                    "reason": "429",
+                }
+            }
+            _, s_alt_cd, d_alt_cd = resolve_cast_panel(
+                review_scene,
+                "default",
+                panel_spec="auto",
+                me="antigravity",
+                force=False,
+                config=cfg,
+                quota=quota_alt_cooling,
+                home_override=home,
+                installed_workers=["antigravity"],
+            )
+            self.assertEqual(s_alt_cd, "dual_lens")
+            self.assertIn(POOL_CLAUDE_GPT, d_alt_cd or "")
+
+            # force=True skips cooldown and uses cross_model_pool
+            m_forced, s_forced, d_forced = resolve_cast_panel(
+                review_scene,
+                "default",
+                panel_spec="auto",
+                me="antigravity",
+                force=True,
+                config=cfg,
+                quota=quota_alt_cooling,
+                home_override=home,
+                installed_workers=["antigravity"],
+            )
+            self.assertEqual(s_forced, "cross_model_pool")
+            self.assertIsNone(d_forced)
+            self.assertEqual({m.agy_pool for m in m_forced}, {POOL_GEMINI, POOL_CLAUDE_GPT})
+
+            # 3c. Primary pool low -> degrade_reason points to primary pool, not alt pool
+            _, s_pri_low, d_pri_low = resolve_cast_panel(
+                review_scene,
+                "default",
+                panel_spec="auto",
+                me="antigravity",
+                config=cfg,
+                quota=_make_agy_quota(0.05, 0.80),
+                home_override=home,
+                installed_workers=["antigravity"],
+            )
+            self.assertEqual(s_pri_low, "dual_lens")
+            self.assertIn(POOL_GEMINI, d_pri_low or "")
+            self.assertNotIn(POOL_CLAUDE_GPT, d_pri_low or "")
+
+            # 3d. Primary pool cooling while alt pool healthy -> switches to alt pool for dual_lens
+            quota_pri_cooling = _make_agy_quota(0.85, 0.80)
+            quota_pri_cooling.cooldowns = {
+                f"antigravity:{POOL_GEMINI}": {
+                    "worker": "antigravity",
+                    "pool": POOL_GEMINI,
+                    "until": time.time() + 600,
+                    "reason": "primary 429",
+                }
+            }
+            m_alt_dl, s_alt_dl, d_alt_dl = resolve_cast_panel(
+                review_scene,
+                "default",
+                panel_spec="auto",
+                me="antigravity",
+                force=False,
+                config=cfg,
+                quota=quota_pri_cooling,
+                home_override=home,
+                installed_workers=["antigravity"],
+            )
+            self.assertEqual(s_alt_dl, "dual_lens")
+            self.assertIsNotNone(d_alt_dl)
+            self.assertEqual([m.agy_pool for m in m_alt_dl], [POOL_CLAUDE_GPT, POOL_CLAUDE_GPT])
+            self.assertEqual([m.lens for m in m_alt_dl], ["skeptic", "invariant"])
+
+            # 4. Empty string panel_spec, 'lenses' preset string, and invalid preset type (123)
+            with self.assertRaises(CastError) as empty_err:
+                resolve_cast_panel(
+                    ask_scene,
+                    "default",
+                    panel_spec="",
+                    config=cfg,
+                    quota=QuotaSnapshot(),
+                    home_override=home,
+                    installed_workers=["antigravity"],
+                )
+            self.assertEqual(empty_err.exception.exit_code, 2)
+
+            cfg_lenses_preset = copy.deepcopy(cfg)
+            cfg_lenses_preset["cast_panels"] = {"default": "lenses"}
+            m_lp, s_lp, _ = resolve_cast_panel(
+                ask_scene,
+                "default",
+                panel_spec="auto",
+                me="antigravity",
+                config=cfg_lenses_preset,
+                quota=QuotaSnapshot(),
+                home_override=home,
+                installed_workers=["antigravity", "cursor"],
+            )
+            self.assertEqual(s_lp, "lenses")
+            self.assertEqual([m.lens for m in m_lp], ["pragmatic", "skeptic"])
+
+            cfg_bad_type = copy.deepcopy(cfg)
+            cfg_bad_type["cast_panels"] = {"default": 123}
+            with self.assertRaises(CastError) as bad_type_err:
+                resolve_cast_panel(
+                    ask_scene,
+                    "default",
+                    panel_spec="auto",
+                    config=cfg_bad_type,
+                    quota=QuotaSnapshot(),
+                    home_override=home,
+                    installed_workers=["antigravity"],
+                )
+            self.assertEqual(bad_type_err.exception.exit_code, 2)
+            self.assertIn("default", str(bad_type_err.exception))
+
+    def test_panel_clean_diff_readonly_violation_and_cli_regressions(self) -> None:
+        self.assertIn("partial", TERMINAL_RUN_STATUSES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            repo = root / "repo"
+            _init_git_repo(repo)
+
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["tracks"]["restricted"] = {
+                "description": "受控隔离赛道",
+                "isolated": True,
+                "allow_auto_escalate": False,
+                "preferred_workers": ["codebuddy"],
+                "default_profile": "fast",
+            }
+            save_config(cfg, home_override=home)
+
+            # 1. Clean repo with diff-required scene raises CastError(exit_code=1)
+            with patch(
+                "castrun.cast.discover_agents",
+                return_value=_fake_discover_rows(["antigravity", "cursor"]),
+            ):
+                with self.assertRaises(CastError) as clean_err:
+                    run_cast_panel(
+                        "review",
+                        str(repo),
+                        "review clean repo",
+                        panel_spec="lenses",
+                        me="antigravity",
+                        origin="antigravity",
+                        home_override=home,
+                    )
+            self.assertEqual(clean_err.exception.exit_code, 1)
+
+            # 2. read_only_violation=True propagates when a seat mutates workspace
+            async def _mutating_exec(_runner: Any, ctx: RunContext, *_a: Any, **_kw: Any) -> ProcessResult:
+                if "p1" in ctx.task_id:
+                    (repo / "sneaky.txt").write_text("mutated", encoding="utf-8")
+                return ProcessResult(
+                    exit_code=0,
+                    duration_seconds=0.1,
+                    session_id=f"s-{ctx.task_id}",
+                    response_text="done",
+                    filtered_stderr="",
+                    rate_limited=False,
+                    is_error=False,
+                )
+
+            with (
+                patch(
+                    "castrun.cast.discover_agents",
+                    return_value=_fake_discover_rows(["antigravity"]),
+                ),
+                patch("castrun.cast.execute_process", side_effect=_mutating_exec),
+            ):
+                vio_res = run_cast_panel(
+                    "ask",
+                    str(repo),
+                    "do not touch files",
+                    panel_spec="lenses",
+                    me="antigravity",
+                    origin="antigravity",
+                    home_override=home,
+                )
+            self.assertTrue(vio_res["read_only_violation"])
+            self.assertTrue(any("sneaky.txt" in p for p in vio_res["touched_files"]))
+            (repo / "sneaky.txt").unlink(missing_ok=True)
+
+            with patch.dict(os.environ, _clean_cli_env(home), clear=False):
+                # 3. CLI `--panel` + `--allow-ask` mutual exclusion returns exit_code=2
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    rc_ask = cli_main(["cast", "ask", str(repo), "q", "--panel", "--allow-ask"])
+                self.assertEqual(rc_ask, 2)
+                self.assertIn("--allow-ask", err_buf.getvalue())
+
+                # 4. CLI partial status text rendering (shows failed seat and returns 0)
+                async def _partial_cli_exec(_runner: Any, ctx: RunContext, *_a: Any, **_kw: Any) -> ProcessResult:
+                    if "cursor" in ctx.task_id:
+                        return ProcessResult(
+                            exit_code=1,
+                            duration_seconds=0.2,
+                            session_id=None,
+                            response_text="",
+                            filtered_stderr="cursor timeout",
+                            rate_limited=False,
+                            is_error=True,
+                            error_message="cursor timeout",
+                            skip_cooldown=True,
+                        )
+                    return ProcessResult(
+                        exit_code=0,
+                        duration_seconds=0.2,
+                        session_id="s-agy",
+                        response_text="agy ok response",
+                        filtered_stderr="",
+                        rate_limited=False,
+                        is_error=False,
+                    )
+
+                partial_buf = io.StringIO()
+                with (
+                    patch(
+                        "castrun.cast.discover_agents",
+                        return_value=_fake_discover_rows(["antigravity", "cursor"]),
+                    ),
+                    patch("castrun.cast.execute_process", side_effect=_partial_cli_exec),
+                    redirect_stdout(partial_buf),
+                ):
+                    rc_partial = cli_main(
+                        ["cast", "ask", str(repo), "partial test", "--panel", "antigravity,cursor"]
+                    )
+                self.assertEqual(rc_partial, 0)
+                partial_out = partial_buf.getvalue()
+                self.assertIn("`partial`", partial_out)
+                self.assertIn("agy ok response", partial_out)
+                self.assertIn("cursor timeout", partial_out)
+
+                # 5. CLI track_override banner on isolated repo + `--lang en` English output
+                (repo / ".castrun.json").write_text(json.dumps({"track": "restricted"}), encoding="utf-8")
+
+                async def _ok_exec(_runner: Any, ctx: RunContext, *_a: Any, **_kw: Any) -> ProcessResult:
+                    return ProcessResult(
+                        exit_code=0,
+                        duration_seconds=0.1,
+                        session_id=f"s-{ctx.task_id}",
+                        response_text=f"ok from {ctx.task_id}",
+                        filtered_stderr="",
+                        rate_limited=False,
+                        is_error=False,
+                    )
+
+                en_buf = io.StringIO()
+                with (
+                    patch(
+                        "castrun.cast.discover_agents",
+                        return_value=_fake_discover_rows(["codebuddy", "cursor"]),
+                    ),
+                    patch("castrun.cast.execute_process", side_effect=_ok_exec),
+                    redirect_stdout(en_buf),
+                ):
+                    rc_en = cli_main(
+                        [
+                            "cast",
+                            "ask",
+                            str(repo),
+                            "cross track check",
+                            "--panel",
+                            "codebuddy,cursor",
+                            "--lang",
+                            "en",
+                        ]
+                    )
+                self.assertEqual(rc_en, 0)
+                en_out = en_buf.getvalue()
+                self.assertIn("### Cast Panel:", en_out)
+                self.assertIn("Cross-track override", en_out)
+                self.assertIn("cursor", en_out)
+                self.assertIn("| Seat | Worker | Model | Lens | Status | Duration | Full Reply |", en_out)
+                self.assertIn("Tip: when panel seats disagree", en_out)
 
 
 if __name__ == "__main__":

@@ -80,6 +80,29 @@ castrun cast reset plan
 castrun cast reset
 ```
 
-## 4. 本地执行规则扩展（`~/.castrun/rules/executor.local.md`）
+## 4. 多席会诊预设（`cast_panels`）与内置视角（Lens）
+
+在 `~/.castrun/config.json` 中可通过 `cast_panels` 为 `--panel`（自动模式）配置固定席位预设；查找优先级为 `"<track>:<scene>"` → `"<track>"` → `"<scene>"` → `"default"`：
+
+```json
+{
+  "cast_panels": {
+    "default:review": ["antigravity:gemini-pro#skeptic", "cursor#invariant"],
+    "restricted": "lenses",
+    "plan": "antigravity#pragmatic,claude#challenger",
+    "default": ["antigravity", "cursor"]
+  }
+}
+```
+
+- 取值支持 `"lenses"`（单主力双视角盲跑）、逗号分隔的席位串或席位数组（2–4 席，语法 `worker[:model][#lens]`）；未配置时自动按三层阶梯（跨模型家族 → 同工具跨配额池 → 跨渠道 → 单模型双视角）组盘。
+- 4 个内置只读视角（Lens）：
+  - `skeptic`（悲观漏洞与回归猎手）：主动构造反例、极端输入、并发竞态与未覆盖分支。
+  - `invariant`（架构边界与不变量审计）：核查跨模块契约、状态一致性、只读/权限边界与调用链约束。
+  - `pragmatic`（最小改动务实派）：优先复用现有基础设施，收敛最小变更面与低风险可验证路径。
+  - `challenger`（隐藏假设挑战者）：质疑隐含前提与隐性耦合，给出结构不同的替代方案取舍。
+- 场景默认双视角配对：`review` / `blast-radius` 为 `skeptic + invariant`；`plan` / `check` 为 `pragmatic + challenger`；其余场景为 `pragmatic + skeptic`。
+
+## 5. 本地执行规则扩展（`~/.castrun/rules/executor.local.md`）
 
 如需在内置 Worker 执行纪律之外追加个人或团队本地规则（不提交到 Git 仓库），可创建 `~/.castrun/rules/executor.local.md`。加载内置执行规则时，若该文件存在且非空，会自动追加到规则末尾；缺失或仅含空白时不会影响默认规则。

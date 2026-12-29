@@ -20,7 +20,14 @@ from typing import Any
 
 from . import platform_utils
 from .audit import audit_conversation, current_context_tokens, format_audit
-from .cast import CastError, format_cast_show, run_cast
+from .cast import (
+    CastError,
+    PANEL_INLINE_MEMBER_CHAR_LIMIT,
+    PANEL_INLINE_TOTAL_CHAR_LIMIT,
+    format_cast_show,
+    run_cast,
+    run_cast_panel,
+)
 from .config import (
     atomic_write_json,
     get_runs_dir,
@@ -80,7 +87,7 @@ from .toolchain_probe import format_toolchain_facts_markdown, probe_repo_toolcha
 from .usage import has_token_usage, summarize_run_usage
 from .workspace import resolve_target
 
-TERMINAL_RUN_STATUSES = ("completed", "completed_with_errors", "failed")
+TERMINAL_RUN_STATUSES = ("completed", "completed_with_errors", "failed", "partial")
 HANDOFF_LARGE_DIFF_FILES = 8
 HANDOFF_LARGE_DIFF_BYTES = 16_384
 HANDOFF_LARGE_DIFF_LINES = 300
@@ -803,6 +810,131 @@ def _parse_cast_model_overrides(raw_items: list[str] | None) -> dict[str, str]:
     return result
 
 
+_PANEL_STRATEGY_KEYS: dict[str, str] = {
+    "cross_model_pool": "cast.panel.strategy.cross_model_pool",
+    "cross_worker": "cast.panel.strategy.cross_worker",
+    "cross_worker_family": "cast.panel.strategy.cross_worker_family",
+    "dual_lens": "cast.panel.strategy.dual_lens",
+    "explicit": "cast.panel.strategy.explicit",
+    "lenses": "cast.panel.strategy.lenses",
+    "preset": "cast.panel.strategy.preset",
+}
+
+
+def _format_cast_panel_output(payload: dict[str, Any]) -> str:
+    strategy_raw = str(payload.get("strategy") or "")
+    strategy_key = _PANEL_STRATEGY_KEYS.get(strategy_raw)
+    strategy_label = t(strategy_key) if strategy_key else strategy_raw
+
+    lines: list[str] = [
+        t(
+            "cli.cast.panel.header",
+            run_id=payload["run_id"],
+            scene=payload["scene"],
+            track=payload["track"],
+            strategy=strategy_label,
+            status=payload["status"],
+            duration=payload["duration_seconds"],
+        )
+    ]
+
+    if payload.get("degrade_reason"):
+        lines.append(t("cli.cast.panel.degrade_notice", reason=payload["degrade_reason"]))
+
+    members: list[dict[str, Any]] = list(payload.get("members") or [])
+    override_workers: list[str] = []
+    for m in members:
+        if m.get("track_override"):
+            w = str(m.get("worker") or "")
+            if w and w not in override_workers:
+                override_workers.append(w)
+    if override_workers:
+        lines.append(
+            t(
+                "cli.cast.panel.track_override",
+                track=payload["track"],
+                workers=", ".join(override_workers),
+            )
+        )
+
+    lines.extend(
+        [
+            "",
+            t("cli.cast.panel.table_header"),
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for m in members:
+        lens_cell = f"`{m['lens']}`" if m.get("lens") else "-"
+        lines.append(
+            f"| `{m['slot']}` | `{m['worker']}` | `{m['model']}` | {lens_cell} | "
+            f"`{m['status']}` | {m['duration_seconds']}s | `{m['reply_path']}` |"
+        )
+
+    completed_members = [m for m in members if m.get("status") == "completed"]
+    total_chars = sum(len(str(m.get("response") or "")) for m in completed_members)
+    completed_count = max(1, len(completed_members))
+    remaining_total = PANEL_INLINE_TOTAL_CHAR_LIMIT
+
+    for m in members:
+        lens_part = f"#{m['lens']}" if m.get("lens") else ""
+        lines.extend(
+            [
+                "",
+                t(
+                    "cli.cast.panel.member_heading",
+                    slot=m["slot"],
+                    worker=m["worker"],
+                    model=m["model"],
+                    lens_part=lens_part,
+                    status=m["status"],
+                ),
+            ]
+        )
+        if m.get("status") != "completed":
+            err_text = str(m.get("error") or t("cli.common.empty"))
+            lines.append(t("cli.cast.panel.member_failed", error=err_text))
+            continue
+
+        body = str(m.get("response") or "")
+        if not body:
+            lines.append(t("cli.common.empty"))
+            continue
+
+        if total_chars > PANEL_INLINE_TOTAL_CHAR_LIMIT:
+            per_seat_limit = min(
+                PANEL_INLINE_MEMBER_CHAR_LIMIT,
+                max(500, PANEL_INLINE_TOTAL_CHAR_LIMIT // completed_count),
+            )
+        else:
+            per_seat_limit = PANEL_INLINE_MEMBER_CHAR_LIMIT
+
+        limit = min(per_seat_limit, remaining_total)
+        if len(body) > limit:
+            preview = body[:limit]
+            remaining_total = max(0, remaining_total - len(preview))
+            if preview:
+                lines.append(preview)
+            lines.append(
+                t(
+                    "cli.cast.panel.truncated_hint",
+                    shown=len(preview),
+                    total=len(body),
+                    reply_path=m["reply_path"],
+                )
+            )
+        else:
+            remaining_total = max(0, remaining_total - len(body))
+            lines.append(body)
+
+    if payload.get("read_only_violation"):
+        lines.append(t("cli.cast.read_only_violation", files=payload.get("touched_files")))
+    if payload.get("after_guidance"):
+        lines.append(t("cli.cast.after_guidance", guidance=payload["after_guidance"]))
+    lines.extend(["", t("cli.cast.panel.divergence_hint")])
+    return "\n".join(lines)
+
+
 def _cmd_cast(args: argparse.Namespace) -> int:
     raw_tokens = list(getattr(args, "cast_args", []) or [])
     lifted_origin, tokens = _split_leading_origin(raw_tokens)
@@ -897,6 +1029,14 @@ def _cmd_cast(args: argparse.Namespace) -> int:
     p_exec.add_argument("workspace", help=t("cli.argparse.cast.exec.workspace"))
     p_exec.add_argument("task", nargs="?", default=None, help=t("cli.argparse.cast.exec.task"))
     p_exec.add_argument("--to", dest="to_worker", help=t("cli.argparse.cast.exec.to"))
+    p_exec.add_argument(
+        "--panel",
+        nargs="?",
+        const="auto",
+        default=None,
+        metavar="SPEC",
+        help=t("cli.argparse.cast.exec.panel"),
+    )
     p_exec.add_argument("--me", help=t("cli.argparse.cast.me"))
     p_exec.add_argument("--model", help=t("cli.argparse.cast.exec.model"))
     p_exec.add_argument("--effort", help=t("cli.argparse.cast.exec.effort"))
@@ -920,6 +1060,34 @@ def _cmd_cast(args: argparse.Namespace) -> int:
     sub_args = p_exec.parse_args(lifted_origin + tokens)
 
     origin = _cmd_origin(sub_args)
+    if sub_args.panel is not None:
+        if sub_args.to_worker:
+            raise CastError(t("cast.panel.error.mutual_exclusive", flag="--to"), exit_code=2)
+        if sub_args.resume_ref:
+            raise CastError(t("cast.panel.error.mutual_exclusive", flag="--resume"), exit_code=2)
+        if sub_args.allow_ask:
+            raise CastError(t("cast.panel.error.mutual_exclusive", flag="--allow-ask"), exit_code=2)
+        panel_payload = run_cast_panel(
+            sub_args.scene,
+            sub_args.workspace,
+            sub_args.task,
+            panel_spec=sub_args.panel,
+            me=sub_args.me,
+            model=sub_args.model,
+            effort=sub_args.effort,
+            diff_ref=sub_args.diff,
+            context_files=list(sub_args.context or []),
+            allow_dirty=bool(sub_args.allow_dirty),
+            force=bool(sub_args.force),
+            timeout_seconds=sub_args.timeout,
+            origin=origin,
+        )
+        if sub_args.json:
+            print(json.dumps(panel_payload, ensure_ascii=False, indent=2))
+            return 0
+        print(_format_cast_panel_output(panel_payload))
+        return 0
+
     payload = run_cast(
         sub_args.scene,
         sub_args.workspace,

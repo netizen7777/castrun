@@ -26,7 +26,7 @@ description: >-
 castrun cast show [--me <client>] [--cwd <dir>]
 ```
 
-按返回指引执行 `castrun cast <scene> <workspace_or_dir> [task_or_file] [--to <worker>] [--diff [BASE]] [--resume <run_id>]`。拿到结果后严格按输出末尾 `after` 核实代码与行号，标出一致与分歧，不盲信外援。
+按返回指引执行 `castrun cast <scene> <workspace_or_dir> [task_or_file] [--to <worker>] [--diff [BASE]] [--resume <run_id>]`。需要多席并发会诊时可加 `--panel`（自动 2 席异构或双视角兜底）、`--panel lenses`（单主力双视角盲跑）或 `--panel worker[:model][#lens],...`（2–4 席显式指定）。拿到结果后严格按输出末尾 `after` 核实代码与行号，标出一致与分歧，不盲信外援。
 
 ## 按需参考文档
 

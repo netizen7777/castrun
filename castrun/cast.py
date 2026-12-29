@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,11 @@ from .models import PlanSpec, QuotaSnapshot, RouteDecision, TaskQuestion, TaskRe
 from .notify import notify_run_needs_input
 from .origin import detect_me, resolve_origin
 from .quota import (
+    _agy_pool_ready,
+    _find_alt_agy_model,
     classify_agy_pool,
     get_quota_snapshot,
+    is_in_cooldown,
     record_cooldown,
     resolve_model_for_worker,
 )
@@ -51,6 +55,64 @@ _EFFORT_TO_PROFILE: dict[str, str] = {
     "max": "strong",
     "xhigh": "strong",
 }
+
+PANEL_MIN_MEMBERS = 2
+PANEL_MAX_MEMBERS = 4
+PANEL_INLINE_MEMBER_CHAR_LIMIT = 4000
+PANEL_INLINE_TOTAL_CHAR_LIMIT = 10000
+
+BUILTIN_CAST_LENSES: dict[str, dict[str, str]] = {
+    "skeptic": {
+        "name_key": "cast.lens.skeptic.name",
+        "prompt_key": "cast.lens.skeptic.prompt",
+    },
+    "invariant": {
+        "name_key": "cast.lens.invariant.name",
+        "prompt_key": "cast.lens.invariant.prompt",
+    },
+    "pragmatic": {
+        "name_key": "cast.lens.pragmatic.name",
+        "prompt_key": "cast.lens.pragmatic.prompt",
+    },
+    "challenger": {
+        "name_key": "cast.lens.challenger.name",
+        "prompt_key": "cast.lens.challenger.prompt",
+    },
+}
+
+DEFAULT_LENS_PAIR: tuple[str, str] = ("pragmatic", "skeptic")
+
+SCENE_DEFAULT_LENS_PAIRS: dict[str, tuple[str, str]] = {
+    "review": ("skeptic", "invariant"),
+    "blast-radius": ("skeptic", "invariant"),
+    "plan": ("pragmatic", "challenger"),
+    "check": ("pragmatic", "challenger"),
+}
+
+_WORKER_DEFAULT_FAMILY: dict[str, str] = {
+    "antigravity": "gemini",
+    "geminidock": "gemini",
+    "gemini-cli": "gemini",
+    "claude": "claude",
+    "codex": "openai",
+    "grok": "grok",
+    "qwen": "qwen",
+    "kimi": "kimi",
+    "minimax": "minimax",
+}
+
+
+@dataclass
+class CastPanelMember:
+    """Resolved seat in a multi-agent cast panel."""
+
+    slot: str
+    worker: str
+    model: str
+    effort: str
+    lens: str | None = None
+    track_override: bool = False
+    agy_pool: str | None = None
 
 def _self_explicit_notice() -> str:
     return t("cast.notice.self_explicit")
@@ -467,6 +529,7 @@ def format_cast_show(
             f"| {no_str} | `{spec.id}` | {scene_name} | {usage} | {default_member} | {prefer_str} | {meta_str} |"
         )
 
+    lines.extend(["", t("cast.show.panel_hint")])
     return "\n".join(lines)
 
 
@@ -565,10 +628,20 @@ def _compose_cast_prompt(
     task_text: str,
     context_files: Sequence[str] | None,
     collected_diff: CollectedDiff | None,
+    lens: str | None = None,
 ) -> str:
     sections: list[str] = []
     if scene_body.strip():
         sections.append(scene_body.strip())
+
+    if lens:
+        lens_id = str(lens).strip().lower()
+        lens_spec = BUILTIN_CAST_LENSES.get(lens_id)
+        if lens_spec is not None:
+            lens_name = t(lens_spec["name_key"])
+            lens_prompt = t(lens_spec["prompt_key"])
+            lens_heading = t("cast.panel.lens_heading", lens_name=lens_name, lens_id=lens_id)
+            sections.append(f"{lens_heading}\n{lens_prompt}")
 
     if task_text.strip():
         sections.append(f"## 任务\n{task_text.strip()}")
@@ -1114,3 +1187,952 @@ def run_cast(
         payload_out["pending_question"] = result.pending_question.to_dict()
         payload_out["ask_count"] = result.ask_count
     return payload_out
+
+
+def parse_panel_spec(raw: str) -> list[tuple[str, str | None, str | None]]:
+    """Parse comma-separated `worker[:model][#lens]` specs with strict validation."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise CastError(t("cast.panel.error.empty_spec"), exit_code=2)
+
+    parts = raw.split(",")
+    parsed: list[tuple[str, str | None, str | None]] = []
+    available_lenses = ", ".join(BUILTIN_CAST_LENSES.keys())
+
+    for raw_part in parts:
+        item = raw_part.strip()
+        if not item or item.count("#") > 1:
+            raise CastError(t("cast.panel.error.invalid_format", item=raw_part), exit_code=2)
+
+        lens: str | None = None
+        lhs = item
+        if "#" in item:
+            lhs, raw_lens = item.split("#", 1)
+            lens = raw_lens.strip().lower()
+            if not lens:
+                raise CastError(t("cast.panel.error.invalid_format", item=item), exit_code=2)
+            if lens not in BUILTIN_CAST_LENSES:
+                raise CastError(
+                    t("cast.panel.error.unknown_lens", lens=lens, available=available_lenses),
+                    exit_code=2,
+                )
+
+        model_id: str | None = None
+        if ":" in lhs:
+            worker_raw, model_raw = lhs.split(":", 1)
+            worker = worker_raw.strip()
+            model_id = model_raw.strip()
+            if not worker or not model_id or any(ch.isspace() for ch in worker):
+                raise CastError(t("cast.panel.error.invalid_format", item=item), exit_code=2)
+        else:
+            worker = lhs.strip()
+            if not worker or any(ch.isspace() for ch in worker):
+                raise CastError(t("cast.panel.error.invalid_format", item=item), exit_code=2)
+
+        parsed.append((worker, model_id, lens))
+
+    if len(parsed) < PANEL_MIN_MEMBERS or len(parsed) > PANEL_MAX_MEMBERS:
+        raise CastError(
+            t(
+                "cast.panel.error.member_count",
+                min_members=PANEL_MIN_MEMBERS,
+                max_members=PANEL_MAX_MEMBERS,
+                actual=len(parsed),
+            ),
+            exit_code=2,
+        )
+
+    return parsed
+
+
+def _infer_model_family(worker: str, model: str) -> str:
+    """Infer broad model family for heterogeneity routing."""
+    lower = (model or "").strip().lower()
+    if lower and lower not in ("default", "auto"):
+        if "gemini" in lower:
+            return "gemini"
+        if "claude" in lower:
+            return "claude"
+        if "gpt" in lower or "codex" in lower or re.match(r"^o[134](?:[-_.]|$)", lower):
+            return "openai"
+        if "grok" in lower:
+            return "grok"
+        if "qwen" in lower:
+            return "qwen"
+        if "kimi" in lower or "moonshot" in lower:
+            return "kimi"
+        if "minimax" in lower or "abab" in lower:
+            return "minimax"
+        if "deepseek" in lower:
+            return "deepseek"
+        if "glm" in lower:
+            return "glm"
+    return _WORKER_DEFAULT_FAMILY.get(worker.strip().lower(), worker.strip().lower())
+
+
+def _is_panel_worker_ready(
+    worker: str,
+    model_id: str,
+    quota: QuotaSnapshot,
+    now: float,
+    force: bool,
+) -> bool:
+    if force:
+        return True
+    if worker == "antigravity":
+        return not is_in_cooldown(quota, "antigravity", classify_agy_pool(model_id), now=now)
+    cd_secs, _ = _resolve_cooldown_for_agent(worker, quota, now)
+    return cd_secs == 0
+
+
+def _assign_unique_panel_slots(members: list[CastPanelMember]) -> list[CastPanelMember]:
+    worker_counts: dict[str, int] = {}
+    for m in members:
+        worker_counts[m.worker] = worker_counts.get(m.worker, 0) + 1
+
+    base_slots: list[str] = []
+    for m in members:
+        if m.lens:
+            base = f"{m.worker}#{m.lens}"
+        elif worker_counts.get(m.worker, 0) > 1:
+            base = f"{m.worker}:{m.model}"
+        else:
+            base = m.worker
+        base_slots.append(base)
+
+    slot_totals: dict[str, int] = {}
+    for s in base_slots:
+        slot_totals[s] = slot_totals.get(s, 0) + 1
+
+    seen_counts: dict[str, int] = {}
+    for m, base in zip(members, base_slots):
+        if slot_totals[base] > 1:
+            seen_counts[base] = seen_counts.get(base, 0) + 1
+            m.slot = f"{base}-{seen_counts[base]}"
+        else:
+            m.slot = base
+    return members
+
+
+def _lookup_cast_panel_preset(
+    config: dict[str, Any],
+    track_name: str,
+    scene_id: str,
+    *,
+    is_isolated: bool = False,
+) -> tuple[str, Any] | None:
+    presets = config.get("cast_panels")
+    if not isinstance(presets, dict):
+        return None
+    keys = (
+        (f"{track_name}:{scene_id}", track_name)
+        if is_isolated
+        else (f"{track_name}:{scene_id}", track_name, scene_id, "default")
+    )
+    for key in keys:
+        val = presets.get(key)
+        if val is not None and val != "" and val != []:
+            return key, val
+    return None
+
+
+def resolve_cast_panel(
+    scene: SceneSpec,
+    track_name: str,
+    *,
+    panel_spec: str | None = "auto",
+    me: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    force: bool = False,
+    config: dict[str, Any],
+    quota: QuotaSnapshot,
+    home_override: Path | str | None = None,
+    installed_workers: Sequence[str] | set[str] | None = None,
+) -> tuple[list[CastPanelMember], str, str | None]:
+    """Resolve `(members, strategy, degrade_reason)` for a concurrent cast panel."""
+    registry = load_agents_registry(home_override=home_override)
+    installed_list = _get_installed_workers(
+        installed_workers,
+        home_override=home_override,
+        config=config,
+        quota=quota,
+    )
+    installed_set = set(installed_list)
+
+    tracks = config.get("tracks") or {}
+    default_track = str(config.get("default_track", "default"))
+    track_cfg = tracks.get(track_name) or tracks.get(default_track) or {}
+    track_preferred = [
+        str(w).strip() for w in (track_cfg.get("preferred_workers") or []) if str(w).strip()
+    ]
+    is_isolated = is_isolated_track(track_cfg)
+    allowed = _parse_allowed_workers(config)
+    norm_me = str(me).strip().lower() if me and str(me).strip() else None
+    if norm_me == "unknown":
+        norm_me = None
+
+    raw_effort = (
+        str(effort).strip().lower()
+        if (effort is not None and str(effort).strip())
+        else str(scene.effort or "medium").strip().lower()
+    )
+    profile = _effort_to_profile(raw_effort)
+    global_model = str(model).strip() if (model and str(model).strip()) else None
+    agy_low_threshold = float((config.get("quota_policy") or {}).get("agy_low_threshold", 0.15))
+    lens_pair = SCENE_DEFAULT_LENS_PAIRS.get(scene.id, DEFAULT_LENS_PAIR)
+    now = time.time()
+
+    if not is_isolated:
+        ordered_pool: list[str] = []
+        seen_pool: set[str] = set()
+        for w in [*track_preferred, *installed_list]:
+            if w in seen_pool or w not in installed_set:
+                continue
+            if _is_isolated_only(w, registry, config):
+                continue
+            if allowed is not None and w not in allowed:
+                continue
+            seen_pool.add(w)
+            ordered_pool.append(w)
+    else:
+        ordered_pool = [
+            w
+            for w in track_preferred
+            if w in installed_set and (allowed is None or w in allowed)
+        ]
+
+    pool_set = set(ordered_pool)
+    prefer_hits = [w for w in scene.prefer if w in pool_set]
+    rest_hits = [w for w in ordered_pool if w not in prefer_hits]
+    scene_ordered_pool = prefer_hits + rest_hits
+
+    def _default_model_for_worker(worker: str) -> str:
+        if scene.models.get(worker):
+            return scene.models[worker]
+        return resolve_model_for_worker(worker, profile, None, config)
+
+    def _resolve_member_cfg(
+        worker: str,
+        explicit_model: str | None = None,
+        *,
+        use_global_model: bool = True,
+    ) -> tuple[str, str, str | None]:
+        if explicit_model and str(explicit_model).strip():
+            eff_model = str(explicit_model).strip()
+        elif use_global_model and global_model:
+            eff_model = global_model
+        else:
+            eff_model = _default_model_for_worker(worker)
+        clamped_effort, _ = clamp_effort_for_model(raw_effort, eff_model, config)
+        eff_effort = clamped_effort or raw_effort
+        agy_pool = classify_agy_pool(eff_model) if worker == "antigravity" else None
+        return eff_model, eff_effort, agy_pool
+
+    def _make_member(
+        worker: str,
+        *,
+        explicit_model: str | None = None,
+        lens: str | None = None,
+        track_override: bool = False,
+        use_global_model: bool = True,
+    ) -> CastPanelMember:
+        eff_model, eff_effort, agy_pool = _resolve_member_cfg(
+            worker, explicit_model, use_global_model=use_global_model
+        )
+        return CastPanelMember(
+            slot="",
+            worker=worker,
+            model=eff_model,
+            effort=eff_effort,
+            lens=lens,
+            track_override=track_override,
+            agy_pool=agy_pool,
+        )
+
+    def _pick_ready_model_for_auto(worker: str, *, allow_global: bool) -> str | None:
+        base_model = _default_model_for_worker(worker)
+        candidate = base_model
+        if allow_global and global_model:
+            if _infer_model_family(worker, base_model) == _infer_model_family(worker, global_model):
+                candidate = global_model
+        if _is_panel_worker_ready(worker, candidate, quota, now, force):
+            return candidate
+        if worker == "antigravity":
+            alt_candidate = _find_alt_agy_model(profile, classify_agy_pool(candidate), config)
+            if alt_candidate and _is_panel_worker_ready(worker, alt_candidate, quota, now, force):
+                return alt_candidate
+        return None
+
+    def _raise_no_worker_or_cooling() -> None:
+        if scene_ordered_pool:
+            first_w = scene_ordered_pool[0]
+            cd_secs, cd_reason = _resolve_cooldown_for_agent(first_w, quota, now)
+            alt_base = installed_list if is_isolated else ordered_pool
+            alts = _collect_non_cooling_alternatives(
+                first_w, scene_ordered_pool[1:], alt_base, quota, now, me=norm_me
+            )
+            raise CastError(
+                _format_cooldown_error(first_w, max(1, cd_secs), cd_reason, alts),
+                exit_code=1,
+                alternatives=alts,
+            )
+        alts = _collect_non_cooling_alternatives(
+            "", installed_list, installed_list, quota, now, me=norm_me
+        )
+        need_str = ", ".join(track_preferred) if track_preferred else t("cli.common.none")
+        alt_hint = t("cast.error.track_no_worker_alts", alternatives=", ".join(alts)) if alts else ""
+        raise CastError(
+            t(
+                "cast.error.track_no_worker",
+                track=track_name,
+                allowed=need_str,
+                alt_hint=alt_hint,
+            ),
+            exit_code=1,
+            alternatives=alts,
+        )
+
+    def _resolve_lenses_mode() -> tuple[list[CastPanelMember], str, str | None]:
+        chosen: str | None = None
+        chosen_model: str | None = None
+
+        def _try_pick_lenses_worker(worker: str) -> str | None:
+            cand_model, _, _ = _resolve_member_cfg(worker, None, use_global_model=True)
+            if _is_panel_worker_ready(worker, cand_model, quota, now, force):
+                return cand_model
+            if worker == "antigravity" and not global_model:
+                alt_cand = _find_alt_agy_model(profile, classify_agy_pool(cand_model), config)
+                if alt_cand and _is_panel_worker_ready(worker, alt_cand, quota, now, force):
+                    return alt_cand
+            return None
+
+        if norm_me and norm_me in pool_set:
+            picked = _try_pick_lenses_worker(norm_me)
+            if picked is not None:
+                chosen = norm_me
+                chosen_model = picked
+        if chosen is None:
+            for candidate in scene_ordered_pool:
+                picked = _try_pick_lenses_worker(candidate)
+                if picked is not None:
+                    chosen = candidate
+                    chosen_model = picked
+                    break
+        if chosen is None:
+            _raise_no_worker_or_cooling()
+            assert False  # unreachable
+        members = [
+            _make_member(chosen, explicit_model=chosen_model, lens=lens_pair[0]),
+            _make_member(chosen, explicit_model=chosen_model, lens=lens_pair[1]),
+        ]
+        return _assign_unique_panel_slots(members), "lenses", None
+
+    def _resolve_explicit_specs(
+        specs: list[tuple[str, str | None, str | None]],
+        strategy_name: str,
+        *,
+        preset_key: str | None = None,
+    ) -> tuple[list[CastPanelMember], str, str | None]:
+        distinct_workers: list[str] = []
+        for w, _, _ in specs:
+            if w not in distinct_workers:
+                distinct_workers.append(w)
+        if global_model and len(distinct_workers) > 1:
+            raise CastError(
+                t(
+                    "cast.panel.error.global_model_heterogeneous",
+                    workers=", ".join(distinct_workers),
+                ),
+                exit_code=2,
+            )
+
+        members: list[CastPanelMember] = []
+        for worker, spec_model, spec_lens in specs:
+            if worker not in registry:
+                known = ", ".join(sorted(registry.keys()))
+                raise CastError(
+                    t("cast.error.unknown_worker", target=worker, known=known),
+                    exit_code=2,
+                )
+            if strategy_name == "preset":
+                violates_allowed = allowed is not None and worker not in allowed
+                violates_isolated = is_isolated and worker not in track_preferred
+                violates_isolated_only = (not is_isolated) and _is_isolated_only(
+                    worker, registry, config
+                )
+                if violates_allowed or violates_isolated or violates_isolated_only:
+                    raise CastError(
+                        t(
+                            "cast.panel.error.preset_worker_forbidden",
+                            preset=preset_key or "",
+                            worker=worker,
+                            track=track_name,
+                        ),
+                        exit_code=2,
+                    )
+            if worker not in installed_set:
+                entry = registry[worker]
+                alts = _collect_non_cooling_alternatives(
+                    worker, track_preferred, installed_list, quota, now, me=norm_me
+                )
+                login_hint = (
+                    t("cast.error.worker_login_hint", login=entry.login) if entry.login else ""
+                )
+                alt_hint = (
+                    t("cast.error.worker_alt_hint", alternatives=", ".join(alts)) if alts else ""
+                )
+                raise CastError(
+                    t(
+                        "cast.error.worker_not_installed",
+                        target=worker,
+                        login_hint=login_hint,
+                        alt_hint=alt_hint,
+                    ).strip(),
+                    exit_code=1,
+                    alternatives=alts,
+                )
+            eff_model, eff_effort, agy_pool = _resolve_member_cfg(worker, spec_model)
+            if not _is_panel_worker_ready(worker, eff_model, quota, now, force):
+                cd_secs, cd_reason = _resolve_cooldown_for_agent(worker, quota, now)
+                alts = _collect_non_cooling_alternatives(
+                    worker,
+                    [w for w in scene.prefer if w in installed_set] + track_preferred,
+                    installed_list,
+                    quota,
+                    now,
+                    me=norm_me,
+                )
+                raise CastError(
+                    _format_cooldown_error(worker, max(1, cd_secs), cd_reason, alts),
+                    exit_code=1,
+                    alternatives=alts,
+                )
+            track_override = (
+                (worker not in track_preferred) if strategy_name == "explicit" else False
+            )
+            members.append(
+                CastPanelMember(
+                    slot="",
+                    worker=worker,
+                    model=eff_model,
+                    effort=eff_effort,
+                    lens=spec_lens,
+                    track_override=track_override,
+                    agy_pool=agy_pool,
+                )
+            )
+
+        if (
+            len(members) == 2
+            and members[0].worker == members[1].worker
+            and members[0].model == members[1].model
+            and members[0].lens is None
+            and members[1].lens is None
+        ):
+            members[0].lens = lens_pair[0]
+            members[1].lens = lens_pair[1]
+
+        return _assign_unique_panel_slots(members), strategy_name, None
+
+    if panel_spec is None:
+        raw_spec = "auto"
+    else:
+        raw_spec = str(panel_spec).strip()
+        if not raw_spec:
+            parse_panel_spec("")
+    lower_spec = raw_spec.lower()
+
+    if lower_spec == "lenses":
+        return _resolve_lenses_mode()
+
+    if lower_spec != "auto":
+        return _resolve_explicit_specs(parse_panel_spec(raw_spec), "explicit")
+
+    # `"auto"`: check configured `cast_panels` presets first.
+    preset_hit = _lookup_cast_panel_preset(
+        config, track_name, scene.id, is_isolated=is_isolated
+    )
+    if preset_hit is not None:
+        preset_key, preset_val = preset_hit
+        if isinstance(preset_val, str):
+            trimmed = preset_val.strip()
+            if trimmed.lower() == "lenses":
+                return _resolve_lenses_mode()
+            return _resolve_explicit_specs(
+                parse_panel_spec(trimmed), "preset", preset_key=preset_key
+            )
+        if isinstance(preset_val, (list, tuple)):
+            joined = ",".join(str(item).strip() for item in preset_val)
+            return _resolve_explicit_specs(
+                parse_panel_spec(joined), "preset", preset_key=preset_key
+            )
+        raise CastError(t("cast.panel.error.invalid_preset", preset=preset_key), exit_code=2)
+
+    # Unmatched `"auto"`: three-tier automatic heterogeneity ladder.
+    ready_workers: list[str] = []
+    ready_models: dict[str, str] = {}
+    for w in scene_ordered_pool:
+        w_model = _pick_ready_model_for_auto(w, allow_global=True)
+        if w_model is not None:
+            ready_workers.append(w)
+            ready_models[w] = w_model
+
+    ordered_ready = [w for w in ready_workers if w != norm_me] + [
+        w for w in ready_workers if w == norm_me
+    ]
+    if not ordered_ready:
+        _raise_no_worker_or_cooling()
+
+    # L1-a: Cross-model-family workers (>=2 different model families in track).
+    first_w = ordered_ready[0]
+    first_family = _infer_model_family(first_w, ready_models[first_w])
+    for second_w in ordered_ready[1:]:
+        second_family = _infer_model_family(second_w, ready_models[second_w])
+        if second_family != first_family:
+            members = [
+                _make_member(first_w, explicit_model=ready_models[first_w]),
+                _make_member(second_w, explicit_model=ready_models[second_w]),
+            ]
+            return _assign_unique_panel_slots(members), "cross_worker_family", None
+
+    def _check_agy_pool_for_panel(pool: str) -> Any:
+        if not force:
+            return _agy_pool_ready(quota, pool, agy_low_threshold)
+        group = quota.get_agy_group(pool)
+        if group is None or group.min_remaining < agy_low_threshold:
+            return None
+        return group
+
+    def _agy_pool_fail_reason(pool: str) -> str:
+        if not force and is_in_cooldown(quota, "antigravity", pool, now=now):
+            return t("cast.panel.degrade.alt_pool_cooling", pool=pool)
+        if quota.get_agy_group(pool) is None:
+            return t("cast.panel.degrade.alt_pool_unsampled", pool=pool)
+        return t(
+            "cast.panel.degrade.alt_pool_low",
+            pool=pool,
+            threshold=f"{agy_low_threshold:.0%}",
+        )
+
+    # L1-b: Same-tool Antigravity cross-quota-pool split.
+    agy_degrade_reason: str | None = None
+    if "antigravity" in ordered_ready:
+        agy_primary_model = global_model if global_model else ready_models["antigravity"]
+        agy_primary_pool = classify_agy_pool(agy_primary_model)
+        alt_model = _find_alt_agy_model(profile, agy_primary_pool, config)
+        if alt_model:
+            alt_pool = classify_agy_pool(alt_model)
+            primary_ready = _check_agy_pool_for_panel(agy_primary_pool)
+            alt_ready = _check_agy_pool_for_panel(alt_pool)
+            if primary_ready is not None and alt_ready is not None:
+                members = [
+                    _make_member("antigravity", explicit_model=agy_primary_model),
+                    _make_member("antigravity", explicit_model=alt_model),
+                ]
+                return _assign_unique_panel_slots(members), "cross_model_pool", None
+            failed_pool = alt_pool if alt_ready is None else agy_primary_pool
+            agy_degrade_reason = _agy_pool_fail_reason(failed_pool)
+        else:
+            agy_degrade_reason = t("cast.panel.degrade.no_alt_pool_model")
+
+    # L2: Cross-channel workers (>=2 different installed non-cooling workers in track).
+    if len(ordered_ready) >= 2:
+        w1, w2 = ordered_ready[0], ordered_ready[1]
+        degrade_reason = agy_degrade_reason or t(
+            "cast.panel.degrade.same_family_workers", w1=w1, w2=w2
+        )
+        members = [
+            _make_member(w1, explicit_model=ready_models[w1]),
+            _make_member(w2, explicit_model=ready_models[w2]),
+        ]
+        return _assign_unique_panel_slots(members), "cross_worker", degrade_reason
+
+    # L3: Single-worker dual-lens blind run fallback.
+    only_w = ordered_ready[0]
+    only_model = (
+        global_model
+        if (global_model and _is_panel_worker_ready(only_w, global_model, quota, now, force))
+        else ready_models[only_w]
+    )
+    degrade_reason = agy_degrade_reason or t(
+        "cast.panel.degrade.single_worker", worker=only_w, track=track_name
+    )
+    members = [
+        _make_member(only_w, explicit_model=only_model, lens=lens_pair[0]),
+        _make_member(only_w, explicit_model=only_model, lens=lens_pair[1]),
+    ]
+    return _assign_unique_panel_slots(members), "dual_lens", degrade_reason
+
+
+def run_cast_panel(
+    scene_id: str,
+    target: str,
+    task_text_or_file: str | Path | None = None,
+    *,
+    panel_spec: str | None = "auto",
+    me: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    diff_ref: str | bool | None = None,
+    context_files: Sequence[str] | None = None,
+    allow_dirty: bool = False,
+    force: bool = False,
+    timeout_seconds: int = 600,
+    origin: str | None = None,
+    home_override: Path | str | None = None,
+) -> dict[str, Any]:
+    """Execute a concurrent read-only multi-seat cast panel."""
+    del allow_dirty
+
+    try:
+        scene = get_scene(scene_id, home_override=home_override)
+    except KeyError as exc:
+        available = ", ".join(load_scenes(home_override=home_override).keys()) or t("cli.common.none")
+        raise CastError(
+            t("cast.error.unknown_scene", scene=scene_id, available=available),
+            exit_code=2,
+        ) from exc
+
+    if scene.access != "read":
+        raise CastError(
+            t("cast.error.read_only_scene_required", scene=scene.id, access=repr(scene.access)),
+            exit_code=2,
+        )
+
+    effective_origin = resolve_origin(origin)
+    effective_me = detect_me(me) if (me is not None and str(me).strip()) else effective_origin
+    config = load_config(home_override=home_override, origin=effective_origin)
+    store = RunStore(home_override=home_override, origin=effective_origin)
+
+    ws_info = resolve_target(target, config)
+    if not ws_info.repos:
+        raise CastError(t("cast.error.empty_workspace", target=target), exit_code=2)
+
+    primary_dir = ws_info.repos[0].path
+    read_dirs = [r.path for r in ws_info.repos if r.path != primary_dir]
+    probe_task = TaskSpec(id=scene.id, prompt="", workspace=target, read_only=True)
+    track_name, track_reason = resolve_track(probe_task, ws_info, list(ws_info.repos), config)
+
+    task_text = _load_task_text(task_text_or_file)
+    if not task_text and scene.task_hint:
+        task_text = scene.task_hint
+
+    quota = get_quota_snapshot(config, fetch=False, home_override=home_override)
+    members, strategy, degrade_reason = resolve_cast_panel(
+        scene,
+        track_name,
+        panel_spec=panel_spec,
+        me=effective_me,
+        model=model,
+        effort=effort,
+        force=force,
+        config=config,
+        quota=quota,
+        home_override=home_override,
+    )
+
+    want_diff = bool(scene.diff) or (diff_ref is not None and diff_ref is not False)
+    collected_diff: CollectedDiff | None = None
+    if want_diff:
+        base_ref = diff_ref.strip() if isinstance(diff_ref, str) and diff_ref.strip() else None
+        collected_diff = _collect_workspace_diff(
+            [r.path for r in ws_info.repos],
+            base_ref=base_ref,
+        )
+        if (
+            not collected_diff.changed_files
+            and not collected_diff.untracked_files
+            and not collected_diff.skipped_binary
+        ):
+            raise CastError(t("cast.error.no_changes_to_review"), exit_code=1)
+
+    ctx_files = [str(f) for f in (context_files or []) if str(f).strip()]
+    add_dirs = list(read_dirs)
+    for ext_dir in _collect_external_context_dirs(ctx_files, [primary_dir, *add_dirs]):
+        if ext_dir not in add_dirs:
+            add_dirs.append(ext_dir)
+
+    first_task_line = ""
+    for _line in (task_text or "").splitlines():
+        _cleaned = re.sub(r"^[#>*`\-\s]+", "", _line).strip()
+        if _cleaned:
+            first_task_line = " ".join(_cleaned.split())
+            break
+
+    run_id = make_cast_run_id(scene.id)
+    role_name = scene.id if scene.id in (config.get("roles") or {}) else None
+    localized_scene_name = localized_scene_field(scene, "name")
+    localized_after = localized_scene_field(scene, "after") or None
+
+    task_specs: list[TaskSpec] = []
+    routes: list[RouteDecision] = []
+    seat_plans: list[tuple[CastPanelMember, str, str, RunContext]] = []
+
+    for idx, member in enumerate(members, start=1):
+        slot_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", member.slot).strip("-").lower()[:32] or f"s{idx}"
+        task_id = f"{scene.id}-p{idx}-{slot_slug}"
+        full_prompt = _compose_cast_prompt(
+            scene_body=scene.first_prompt,
+            task_text=task_text,
+            context_files=ctx_files,
+            collected_diff=collected_diff,
+            lens=member.lens,
+        )
+        task_specs.append(
+            TaskSpec(
+                id=task_id,
+                prompt=task_text,
+                workspace=target,
+                write_repos=[],
+                read_repos=[r.name for r in ws_info.repos],
+                worker=member.worker,
+                model=member.model,
+                track=track_name,
+                role=role_name,
+                isolation="direct",
+                context_files=ctx_files,
+                timeout_seconds=timeout_seconds,
+                read_only=True,
+                allow_fallback=False,
+                effort=member.effort,
+                allow_ask=False,
+            )
+        )
+        reason_parts = [track_reason, f"cast-panel:{scene.id} ({strategy})"]
+        if member.lens:
+            reason_parts.append(f"lens:{member.lens}")
+        if member.track_override:
+            reason_parts.append(t("cast.route.track_override"))
+        routes.append(
+            RouteDecision(
+                task_id=task_id,
+                track=track_name,
+                worker=member.worker,
+                model=member.model,
+                agy_pool=member.agy_pool,
+                isolation="direct",
+                reason=t("cast.route.reason_sep").join(reason_parts),
+                workspace_path=ws_info.workspace_file or primary_dir,
+                primary_repo=primary_dir,
+                write_repos=[],
+                read_repos=[r.name for r in ws_info.repos],
+                role=role_name,
+            )
+        )
+        first_to, idle_to = _watchdog_for(member.worker, config)
+        seat_title = (
+            f"{scene.id} [{member.slot}]: {first_task_line}"
+            if first_task_line
+            else f"{scene.id} [{member.slot}]"
+        )
+        run_ctx = RunContext(
+            task_id=task_id,
+            prompt=full_prompt,
+            primary_dir=primary_dir,
+            add_dirs=add_dirs,
+            model=member.model,
+            timeout_seconds=max(10, int(timeout_seconds)),
+            read_only=True,
+            enable_mcp=False,
+            effort=member.effort,
+            first_activity_timeout=first_to,
+            idle_timeout=idle_to,
+            system_prefix="",
+            title=seat_title,
+        )
+        seat_plans.append((member, task_id, full_prompt, run_ctx))
+
+    plan = PlanSpec(run_name=f"cast-panel-{scene.id}-{ws_info.alias}", tasks=task_specs)
+    manifest = store.init_run(run_id, plan, routes, status="running", origin=effective_origin)
+    manifest.mode = "cast"
+    manifest.scene = scene.id
+    manifest.round = 1
+    manifest.track_override = any(m.track_override for m in members)
+    manifest.after_guidance = localized_after
+    store.save_manifest(manifest)
+
+    started_ts = time.time()
+    for member, task_id, full_prompt, _ in seat_plans:
+        store.save_task_prompt(run_id, task_id, full_prompt)
+        store.save_task_status(
+            run_id,
+            task_id,
+            {
+                "status": "running",
+                "worker": member.worker,
+                "model": member.model,
+                "lens": member.lens,
+                "slot": member.slot,
+                "started_at": started_ts,
+            },
+        )
+
+    snapshots = _capture_snapshots([primary_dir, *read_dirs])
+
+    async def _run_seat(
+        member: CastPanelMember,
+        task_id: str,
+        run_ctx: RunContext,
+    ) -> tuple[ProcessResult | None, Exception | None]:
+        tdir = store.task_dir(run_id, task_id)
+        tdir.mkdir(parents=True, exist_ok=True)
+        try:
+            runner = get_runner(member.worker, home_override=home_override)
+            proc_res = await execute_process(
+                runner,
+                run_ctx,
+                tdir / "events.jsonl",
+                tdir / "stderr.log",
+            )
+            return proc_res, None
+        except Exception as exc:
+            return None, exc
+
+    async def _exec_panel() -> list[tuple[ProcessResult | None, Exception | None]]:
+        return list(
+            await asyncio.gather(
+                *[_run_seat(member, task_id, run_ctx) for member, task_id, _, run_ctx in seat_plans]
+            )
+        )
+
+    t0 = time.monotonic()
+    seat_outcomes = asyncio.run(_exec_panel())
+    panel_duration = round(time.monotonic() - t0, 3)
+
+    touched_files = _diff_snapshots(snapshots)
+    read_only_violation = bool(touched_files)
+    cooldown_minutes = int((config.get("quota_policy") or {}).get("cooldown_minutes", 30))
+
+    member_outputs: list[dict[str, Any]] = []
+    succeeded_count = 0
+    failure_details: list[str] = []
+
+    for (member, task_id, _, _), (proc_res, exec_exc) in zip(seat_plans, seat_outcomes):
+        tdir = store.task_dir(run_id, task_id)
+        tdir.mkdir(parents=True, exist_ok=True)
+        reply_path = tdir / "reply.md"
+
+        if exec_exc is not None or proc_res is None:
+            err_msg = str(exec_exc) if exec_exc is not None else "Worker execution failed"
+            response_text = ""
+            result = TaskResult(
+                task_id=task_id,
+                status="failed",
+                worker=member.worker,
+                model=member.model,
+                exit_code=-1,
+                duration_seconds=0.0,
+                error=err_msg,
+                touched_files=touched_files,
+                read_only_violation=read_only_violation,
+                effort=member.effort,
+            )
+        else:
+            response_text = proc_res.response_text or ""
+            seat_status = "failed" if proc_res.is_error else "completed"
+            err_msg = (
+                proc_res.error_message
+                or proc_res.stall_reason
+                or (f"{member.worker} exited with {proc_res.exit_code}" if seat_status == "failed" else None)
+            )
+            result = TaskResult(
+                task_id=task_id,
+                status=seat_status,
+                worker=member.worker,
+                model=member.model,
+                session_id=proc_res.session_id,
+                exit_code=proc_res.exit_code,
+                duration_seconds=proc_res.duration_seconds,
+                response_summary=response_text[:16000],
+                rate_limited=proc_res.rate_limited,
+                error=err_msg if seat_status == "failed" else None,
+                usage=dict(proc_res.usage or {}),
+                touched_files=touched_files,
+                read_only_violation=read_only_violation,
+                effort=member.effort,
+            )
+
+        reply_path.write_text(response_text, encoding="utf-8")
+        manifest.results[task_id] = result
+        store.save_task_summary(run_id, result)
+        store.save_task_status(
+            run_id,
+            task_id,
+            {
+                "status": result.status,
+                "worker": member.worker,
+                "model": member.model,
+                "lens": member.lens,
+                "slot": member.slot,
+                "duration_seconds": result.duration_seconds,
+            },
+        )
+        store.save_task_diff(run_id, task_id, "")
+
+        if result.status == "completed":
+            succeeded_count += 1
+        else:
+            reason = result.error or f"{member.worker} exited with {result.exit_code}"
+            failure_details.append(f"{member.slot}: {reason}")
+            skip_cooldown = bool(proc_res is not None and proc_res.skip_cooldown)
+            if not skip_cooldown:
+                record_cooldown(
+                    member.worker,
+                    member.agy_pool,
+                    cooldown_minutes,
+                    reason[:200],
+                    home_override=home_override,
+                )
+
+        member_outputs.append(
+            {
+                "slot": member.slot,
+                "task_id": task_id,
+                "worker": member.worker,
+                "model": member.model,
+                "effort": member.effort,
+                "lens": member.lens,
+                "track_override": member.track_override,
+                "status": result.status,
+                "duration_seconds": result.duration_seconds,
+                "response": response_text,
+                "response_summary": result.response_summary,
+                "reply_path": str(reply_path),
+                "error": result.error,
+                "usage": result.usage,
+            }
+        )
+
+    if succeeded_count == 0:
+        manifest.status = "failed"
+        store.save_manifest(manifest)
+        raise CastError(
+            t(
+                "cast.panel.error.all_failed",
+                run_id=run_id,
+                details="; ".join(failure_details),
+            ),
+            exit_code=1,
+        )
+
+    panel_status = "completed" if succeeded_count == len(members) else "partial"
+    manifest.status = panel_status
+    store.save_manifest(manifest)
+
+    return {
+        "run_id": run_id,
+        "mode": "cast",
+        "panel": True,
+        "scene": scene.id,
+        "scene_name": localized_scene_name,
+        "track": track_name,
+        "strategy": strategy,
+        "degrade_reason": degrade_reason,
+        "status": panel_status,
+        "duration_seconds": panel_duration,
+        "members": member_outputs,
+        "touched_files": touched_files,
+        "read_only_violation": read_only_violation,
+        "after_guidance": localized_after,
+        "origin": effective_origin,
+    }
