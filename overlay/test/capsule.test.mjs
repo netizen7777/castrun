@@ -159,6 +159,7 @@ function createMiniDom() {
     }
     setAttribute(k, v) { this.attributes.set(k, String(v)); }
     getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    removeAttribute(k) { this.attributes.delete(k); }
     attachShadow() {
       this.shadowRoot = new MockNode('#shadow-root');
       return this.shadowRoot;
@@ -1795,7 +1796,7 @@ test('buildInjectScript renders amber breathing dot, respects reduced_motion, av
     // Capsule trigger is visible even under idle_mode=hidden, with amber pulsing dot & short text
     assert.equal(host.style.display, 'inline-flex');
     assert.ok(triggerBtn.classList.contains('tone-needs-input'));
-    assert.equal(triggerBtn.title, 'CastRun · 2 待回复');
+    assert.equal(triggerBtn.title, '', 'native title must be suppressed when hover card is enabled');
     assert.ok(collectTexts(triggerBtn).includes('❓2'));
 
     const dot = findAllByClass(triggerBtn, 'cr-dot')[0];
@@ -1838,7 +1839,7 @@ test('buildInjectScript renders amber breathing dot, respects reduced_motion, av
     assert.ok(dotStatic.classList.contains('tone-needs-input'));
     assert.equal(dotStatic.classList.contains('is-pulsing'), false, 'reduced_motion=always must disable pulse');
     assert.ok(collectTexts(triggerBtn).includes('❓2'));
-    assert.equal(triggerBtn.title, 'CastRun · 2 needs you');
+    assert.equal(triggerBtn.title, '', 'native title stays suppressed when hover card is enabled');
 
     win[UNMOUNT_HOOK_NAME]();
   } finally {
@@ -2052,15 +2053,19 @@ test('computeCapsuleViewModel v2 supports compact running progress, needs_input 
   assert.equal(justDoneVm.hoverBubble.tone, 'ok');
   assert.match(justDoneVm.hoverBubble.text, /Release v2/);
 
-  // After 20s expires -> falls back to pure idle with silent hoverBubble: null
+  // After 20s expires -> falls back to pure idle with structured idle hoverBubble
   const expiredVm = computeCapsuleViewModel(
-    { active_count: 0, runs: [{ run_id: 'r-done', run_name: 'Release v2', status: 'completed' }] },
+    { active_count: 0, runs: [{ run_id: 'r-done', run_name: 'Release v2', status: 'completed', completed_count: 4, task_count: 4, elapsed_seconds: 42 }] },
     { enabled: true, idle_mode: 'icon', language: 'zh-CN' },
     { nowMs: 120000, doneLatch }
   );
   assert.equal(expiredVm.state, 'idle');
   assert.equal(expiredVm.justCompleted, false);
-  assert.equal(expiredVm.hoverBubble, null);
+  assert.ok(expiredVm.hoverBubble && expiredVm.hoverBubble.visible);
+  assert.equal(expiredVm.hoverBubble.mode, 'idle');
+  assert.equal(expiredVm.hoverBubble.title, 'CastRun · 空闲');
+  assert.equal(expiredVm.hoverBubble.recentRuns.length, 1);
+  assert.equal(expiredVm.hoverBubble.recentRuns[0].runName, 'Release v2');
 
   // 4. Unread failure signature acknowledgement clears red dot
   const failSnap = {
@@ -2074,6 +2079,7 @@ test('computeCapsuleViewModel v2 supports compact running progress, needs_input 
   assert.equal(unackedVm.badgeTone, 'bad');
   assert.ok(unackedVm.failureSignature.length > 0);
   assert.ok(unackedVm.hoverBubble && unackedVm.hoverBubble.visible);
+  assert.equal(unackedVm.hoverBubble.mode, 'alert');
 
   const ackedVm = computeCapsuleViewModel(
     failSnap,
@@ -2083,7 +2089,8 @@ test('computeCapsuleViewModel v2 supports compact running progress, needs_input 
   assert.equal(ackedVm.hasUnreadFailure, false);
   assert.equal(ackedVm.state, 'idle');
   assert.equal(ackedVm.badgeTone, 'none');
-  assert.equal(ackedVm.hoverBubble, null);
+  assert.ok(ackedVm.hoverBubble && ackedVm.hoverBubble.visible);
+  assert.equal(ackedVm.hoverBubble.mode, 'idle');
 
   // 5. Current workspace pinning sorts matching project runs to top while preserving active-first & recency
   const pinnedVm = computeCapsuleViewModel(
@@ -2335,7 +2342,7 @@ test('Topbar Capsule v2 Tier 0: 2px micro-progress bar, 20s doneLatch transition
   }
 });
 
-test('Topbar Capsule v2 Tier 1: hover bubble is strictly silent on pure idle, visible on active, and hidden when Tier 2 opens', () => {
+test('Topbar Capsule v2 Tier 1: hover summary card shows on idle and active after 220ms, and hides when Tier 2 opens', () => {
   const script = buildInjectScript({
     origin: 'cursor',
     snapshot: { origin: 'cursor', active_count: 0, runs: [] },
@@ -2375,14 +2382,21 @@ test('Topbar Capsule v2 Tier 1: hover bubble is strictly silent on pure idle, vi
     const popoverEl = findByClass(portalHost.shadowRoot, 'cr-popover');
     assert.ok(hoverBubble, 'portal should contain .cr-hover-bubble element');
 
-    // Pure idle: hovering 300ms must NOT open Tier 1 bubble
+    // Pure idle: hovering 220ms opens structured idle summary card with empty-runs state
     triggerBtn.dispatch('mouseenter');
-    timers.advanceBy(300);
-    assert.equal(hoverBubble.classList.contains('is-open'), false, 'pure idle must stay silent on hover');
+    timers.advanceBy(219);
+    assert.equal(hoverBubble.classList.contains('is-open'), false);
+    timers.advanceBy(1);
+    assert.equal(hoverBubble.classList.contains('is-open'), true, 'idle state should show Tier 1 summary card');
+    assert.equal(hoverBubble.getAttribute('data-mode'), 'idle');
+    const idleText = collectTexts(hoverBubble).join(' ');
+    assert.ok(idleText.includes('CastRun · 空闲'));
+    assert.ok(idleText.includes('暂无最近运行记录'));
     triggerBtn.dispatch('mouseleave');
     timers.advanceBy(200);
+    assert.equal(hoverBubble.classList.contains('is-open'), false);
 
-    // Active run: hovering 220ms opens single-line Tier 1 bubble
+    // Active run: hovering 220ms opens 3-section Tier 1 summary card
     win[UPDATE_HOOK_NAME]({
       snapshot: {
         origin: 'cursor',
@@ -2403,9 +2417,12 @@ test('Topbar Capsule v2 Tier 1: hover bubble is strictly silent on pure idle, vi
     assert.equal(hoverBubble.classList.contains('is-open'), false);
     timers.advanceBy(1);
     assert.equal(hoverBubble.classList.contains('is-open'), true);
-    assert.ok(collectTexts(hoverBubble).join(' ').includes('Implementing Tier 1 bubble'));
+    assert.equal(hoverBubble.getAttribute('data-mode'), 'active');
+    const activeText = collectTexts(hoverBubble).join(' ');
+    assert.ok(activeText.includes('Overlay v2'));
+    assert.ok(activeText.includes('Implementing Tier 1 bubble'));
 
-    // Clicking trigger opens Tier 2 and immediately hides Tier 1 bubble
+    // Clicking trigger opens Tier 2 and immediately hides Tier 1 summary card
     triggerBtn.dispatch('click');
     assert.equal(popoverEl.classList.contains('is-open'), true);
     assert.equal(hoverBubble.classList.contains('is-open'), false);
@@ -3000,5 +3017,346 @@ test('Topbar Capsule v2 Stage & Deduplicated Run List: 368x112 canvas mini-offic
     Date.now = origDateNow;
     globalThis.requestAnimationFrame = origRaf;
     globalThis.cancelAnimationFrame = origCancelRaf;
+  }
+});
+
+test('computeCapsuleViewModel Tier 1 hoverBubble covers all 5 states with structured fields and respects hover.enabled', () => {
+  // 0. hover.enabled = false or disabled capsule -> hoverBubble: null
+  const disabledHoverVm = computeCapsuleViewModel(
+    { active_count: 1, completed_tasks: 1, total_tasks: 2, elapsed_seconds: 15 },
+    { enabled: true, hover: { enabled: false }, language: 'zh-CN' }
+  );
+  assert.equal(disabledHoverVm.hoverBubble, null);
+
+  const hiddenCapsuleVm = computeCapsuleViewModel(
+    { active_count: 0 },
+    { enabled: false, language: 'zh-CN' }
+  );
+  assert.equal(hiddenCapsuleVm.hoverBubble, null);
+
+  // 1. active: primary run, progress/elapsed, max 3 prioritized agents (needs_input > running > failed), overflow, locks & +N Run badges
+  const activeVm = computeCapsuleViewModel(
+    {
+      origin: 'antigravity_desktop',
+      active_count: 3,
+      running_tasks: 5,
+      queued_tasks: 2,
+      completed_tasks: 2,
+      total_tasks: 6,
+      elapsed_seconds: 85,
+      active_locks: [{ resource: 'db-schema' }, { resource: 'api-contract' }],
+      mini_office_agents: [
+        { key: 'r1:t1', run_id: 'r1', task_id: 't1', role: 'qa', worker: 'gemini-cli', status: 'failed', latest_title: 'E2E assertion failed' },
+        { key: 'r1:t2', run_id: 'r1', task_id: 't2', role: 'builder', worker: 'codebuddy', status: 'running', latest_title: 'Refactoring parser' },
+        { key: 'r1:t3', run_id: 'r1', task_id: 't3', role: 'scout', worker: 'cursor', status: 'running', latest_title: 'Scanning endpoints' },
+        { key: 'r1:t4', run_id: 'r1', task_id: 't4', role: 'planner', worker: 'antigravity', status: 'running', latest_title: 'Drafting spec' },
+        { key: 'r1:t5', run_id: 'r1', task_id: 't5', role: 'reviewer', worker: 'cursor', status: 'queued', latest_title: 'Waiting review' },
+      ],
+      runs: [
+        {
+          run_id: 'r1',
+          run_name: 'Hover Card Refactor',
+          status: 'running',
+          completed_count: 2,
+          task_count: 6,
+          elapsed_seconds: 85,
+          project_path: '/Users/demo/sample-app',
+          project_label: 'sample-app',
+        },
+        { run_id: 'r2', run_name: 'Background Sync', status: 'running', completed_count: 1, task_count: 2, elapsed_seconds: 30 },
+        { run_id: 'r3', run_name: 'Docs Lint', status: 'running', completed_count: 0, task_count: 1, elapsed_seconds: 10 },
+      ],
+    },
+    { enabled: true, language: 'zh-CN' },
+    { workspaceHint: { workspace: '/Users/demo/sample-app', projectLabel: 'sample-app' } }
+  );
+  const ahb = activeVm.hoverBubble;
+  assert.ok(ahb && ahb.visible);
+  assert.equal(ahb.mode, 'active');
+  assert.equal(ahb.title, 'Hover Card Refactor');
+  assert.equal(ahb.metaText, '2/6 · 1m25s');
+  assert.equal(ahb.isCurrentWorkspace, true);
+  assert.equal(ahb.progressRatio, 2 / 6);
+  assert.equal(ahb.agents.length, 3);
+  assert.deepEqual(
+    ahb.agents.map((a) => a.statusKey),
+    ['running', 'running', 'running']
+  );
+  assert.equal(ahb.overflowActiveCount, 2);
+  assert.equal(ahb.overflowQueuedCount, 2);
+  assert.ok(ahb.badges.some((b) => b.key === 'locks' && b.text === '🔒 2'));
+  assert.ok(ahb.badges.some((b) => b.key === 'extra_runs' && b.text === '+2 Run'));
+  assert.ok(ahb.footerHint.length > 0);
+
+  // 2. needs_input: preserves long readable question up to 160 chars & extraCount
+  const longQuestion =
+    'Should we migrate the session store to Redis Cluster with automatic failover enabled, or keep the existing single-node PostgreSQL backing table for this release?';
+  const niVm = computeCapsuleViewModel(
+    {
+      origin: 'cursor',
+      active_count: 1,
+      completed_tasks: 1,
+      total_tasks: 4,
+      elapsed_seconds: 50,
+      needs_input_count: 3,
+      needs_input_tasks: [
+        {
+          run_id: 'r-ni',
+          run_name: 'Session Migration',
+          task_id: 't-1',
+          role: 'planner',
+          worker: 'cursor',
+          question: longQuestion,
+        },
+      ],
+      runs: [{ run_id: 'r-ni', run_name: 'Session Migration', status: 'needs_input', completed_count: 1, task_count: 4 }],
+    },
+    { enabled: true, language: 'en' }
+  );
+  assert.equal(niVm.hoverBubble.mode, 'needs_input');
+  assert.equal(niVm.hoverBubble.needsInput.count, 3);
+  assert.equal(niVm.hoverBubble.needsInput.extraCount, 2);
+  assert.equal(niVm.hoverBubble.needsInput.roleLabel, 'Architect');
+  assert.ok(
+    niVm.hoverBubble.needsInput.question.length > 80 && niVm.hoverBubble.needsInput.question.length <= 160,
+    'needs_input hover question should preserve readable 2-line length up to 160 chars'
+  );
+
+  // 3. just_completed
+  const doneVm = computeCapsuleViewModel(
+    {
+      origin: 'cursor',
+      active_count: 0,
+      runs: [{ run_id: 'r-done', run_name: 'Release Prep', status: 'completed', completed_count: 4, task_count: 4, elapsed_seconds: 42 }],
+    },
+    { enabled: true, language: 'zh-CN' },
+    {
+      nowMs: 10000,
+      doneLatch: { runId: 'r-done', runName: 'Release Prep', completedCount: 4, totalCount: 4, expiresAtMs: 25000 },
+    }
+  );
+  assert.equal(doneVm.hoverBubble.mode, 'just_completed');
+  assert.equal(doneVm.hoverBubble.title, 'Release Prep');
+  assert.equal(doneVm.hoverBubble.metaText, '4/4 · 42s');
+  assert.equal(doneVm.hoverBubble.progressRatio, 1);
+
+  // 4. alert (paused & failed with recent failed run)
+  const pausedAlertVm = computeCapsuleViewModel(
+    {
+      origin: 'local',
+      active_count: 0,
+      pause_writes: { paused: true, reason: 'Deploy freeze window' },
+      runs: [{ run_id: 'r-f', run_name: 'Hotfix', status: 'failed', completed_count: 1, task_count: 2, failed_count: 1, elapsed_seconds: 18 }],
+    },
+    { enabled: true, language: 'zh-CN' }
+  );
+  assert.equal(pausedAlertVm.hoverBubble.mode, 'alert');
+  assert.equal(pausedAlertVm.hoverBubble.tone, 'paused');
+  assert.equal(pausedAlertVm.hoverBubble.alertText, 'Deploy freeze window');
+  assert.equal(pausedAlertVm.hoverBubble.recentRuns.length, 1);
+  assert.equal(pausedAlertVm.hoverBubble.recentRuns[0].runId, 'r-f');
+
+  const failAlertVm = computeCapsuleViewModel(
+    {
+      origin: 'local',
+      active_count: 0,
+      has_unread_failure: true,
+      failed_tasks: 2,
+      runs: [{ run_id: 'r-f2', run_name: 'CI Pipeline', status: 'failed', completed_count: 1, task_count: 3, failed_count: 2, elapsed_seconds: 35 }],
+    },
+    { enabled: true, language: 'en' }
+  );
+  assert.equal(failAlertVm.hoverBubble.mode, 'alert');
+  assert.equal(failAlertVm.hoverBubble.tone, 'failed');
+  assert.match(failAlertVm.hoverBubble.alertText, /2 task/);
+  assert.equal(failAlertVm.hoverBubble.recentRuns.length, 1);
+
+  // 5. idle: up to 2 recent runs & empty runs
+  const idleWithRunsVm = computeCapsuleViewModel(
+    {
+      origin: 'local',
+      active_count: 0,
+      runs: [
+        { run_id: 'r-1', run_name: 'Run One', status: 'completed', completed_count: 3, task_count: 3, elapsed_seconds: 25 },
+        { run_id: 'r-2', run_name: 'Run Two', status: 'completed', completed_count: 2, task_count: 2, elapsed_seconds: 15 },
+        { run_id: 'r-3', run_name: 'Run Three', status: 'completed', completed_count: 1, task_count: 1, elapsed_seconds: 10 },
+      ],
+    },
+    { enabled: true, language: 'zh-CN' }
+  );
+  assert.equal(idleWithRunsVm.hoverBubble.mode, 'idle');
+  assert.equal(idleWithRunsVm.hoverBubble.recentRuns.length, 2);
+  assert.deepEqual(idleWithRunsVm.hoverBubble.recentRuns.map((r) => r.runId), ['r-1', 'r-2']);
+
+  const idleEmptyVm = computeCapsuleViewModel(
+    { origin: 'local', active_count: 0, runs: [] },
+    { enabled: true, language: 'en' }
+  );
+  assert.equal(idleEmptyVm.hoverBubble.mode, 'idle');
+  assert.equal(idleEmptyVm.hoverBubble.recentRuns.length, 0);
+  assert.equal(idleEmptyVm.hoverBubble.text, 'No recent runs');
+});
+
+test('Topbar Capsule Tier 1: positionFloatingEl right-aligns with measured width, clamps left/bottom, suppresses native title, and enforces pointer-events: none', () => {
+  const script = buildInjectScript({
+    origin: 'cursor',
+    snapshot: {
+      origin: 'cursor',
+      active_count: 1,
+      running_tasks: 2,
+      queued_tasks: 1,
+      completed_tasks: 1,
+      total_tasks: 4,
+      elapsed_seconds: 40,
+      active_locks: [{ resource: 'lock-a' }],
+      mini_office_agents: [
+        { key: 'r1:t1', run_id: 'r1', task_id: 't1', role: 'builder', worker: 'cursor', status: 'running', latest_title: 'Building hover card' },
+      ],
+      runs: [{ run_id: 'r1', run_name: 'Tier 1 Polish', status: 'running', completed_count: 1, task_count: 4, elapsed_seconds: 40 }],
+    },
+    config: { enabled: true, hover: { enabled: true }, appearance: { language: 'zh-CN' } },
+  });
+
+  // Verify read-only CSS contract & zero innerHTML
+  assert.match(script, /\.cr-hover-bubble\s*\{[^}]*width:\s*300px;[^}]*pointer-events:\s*none;/);
+
+  const { MockNode, doc, win } = createMiniDom();
+  doc.createElementNS = (_ns, tag) => new MockNode(tag);
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const timers = createFakeTimerHarness();
+  globalThis.setTimeout = timers.setTimer;
+  globalThis.clearTimeout = timers.clearTimer;
+
+  const findByClass = (root, cls) => {
+    if (root.className && root.className.split(/\s+/).includes(cls)) return root;
+    for (const ch of root.children || []) {
+      const hit = findByClass(ch, cls);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const collectTexts = (node) => {
+    const out = [];
+    if (node._textContent) out.push(node._textContent);
+    for (const ch of node.children || []) out.push(...collectTexts(ch));
+    return out;
+  };
+
+  try {
+    new Function('window', 'document', script)(win, doc);
+
+    const host = doc.getElementById(ROOT_ELEMENT_ID);
+    const portalHost = doc.getElementById(PORTAL_ELEMENT_ID);
+    const triggerBtn = findByClass(host.shadowRoot, 'cr-capsule');
+    const hoverBubble = findByClass(portalHost.shadowRoot, 'cr-hover-bubble');
+    const popoverEl = findByClass(portalHost.shadowRoot, 'cr-popover');
+
+    // 1. Native title suppressed when hover.enabled = true
+    assert.equal(triggerBtn.title, '');
+    assert.equal(triggerBtn.getAttribute('title'), null);
+
+    // 2. Measured width (280px) right-aligns strictly to triggerBtn.right (1020) -> left = 1020 - 280 = 740px
+    triggerBtn.getBoundingClientRect = () => ({ left: 900, right: 1020, top: 4, bottom: 26, width: 120, height: 22 });
+    hoverBubble.getBoundingClientRect = () => ({ left: 0, right: 280, top: 0, bottom: 150, width: 280, height: 150 });
+
+    triggerBtn.dispatch('mouseenter');
+    timers.advanceBy(220);
+    assert.equal(hoverBubble.classList.contains('is-open'), true);
+    assert.equal(hoverBubble.style.left, '740px');
+    assert.equal(hoverBubble.style.top, '32px');
+
+    // 3. Left edge clamping: capsule near left (right = 150) with 280px card clamps left to 8px
+    triggerBtn.getBoundingClientRect = () => ({ left: 30, right: 150, top: 4, bottom: 26, width: 120, height: 22 });
+    win[UPDATE_HOOK_NAME]({
+      snapshot: {
+        origin: 'cursor',
+        active_count: 1,
+        completed_tasks: 2,
+        total_tasks: 4,
+        elapsed_seconds: 45,
+        runs: [{ run_id: 'r1', run_name: 'Tier 1 Polish', status: 'running', completed_count: 2, task_count: 4, elapsed_seconds: 45 }],
+      },
+      config: { enabled: true, hover: { enabled: true }, appearance: { language: 'zh-CN' } },
+    });
+    assert.equal(hoverBubble.style.left, '8px');
+
+    // 4. Bottom overflow clamping: capsule near bottom (bottom = 720, vh = 800, card height = 180) -> top = 800 - 180 - 8 = 612px
+    triggerBtn.getBoundingClientRect = () => ({ left: 900, right: 1020, top: 698, bottom: 720, width: 120, height: 22 });
+    hoverBubble.getBoundingClientRect = () => ({ left: 0, right: 300, top: 0, bottom: 180, width: 300, height: 180 });
+    win[UPDATE_HOOK_NAME]({
+      snapshot: {
+        origin: 'cursor',
+        active_count: 1,
+        completed_tasks: 3,
+        total_tasks: 4,
+        elapsed_seconds: 50,
+        runs: [{ run_id: 'r1', run_name: 'Tier 1 Polish', status: 'running', completed_count: 3, task_count: 4, elapsed_seconds: 50 }],
+      },
+      config: { enabled: true, hover: { enabled: true }, appearance: { language: 'zh-CN' } },
+    });
+    assert.equal(hoverBubble.style.left, '720px');
+    assert.equal(hoverBubble.style.top, '612px');
+
+    // 5. Fallback width when elRect.width === 0 (uses HOVER_CARD_WIDTH = 300)
+    hoverBubble.getBoundingClientRect = () => ({ left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 });
+    triggerBtn.getBoundingClientRect = () => ({ left: 900, right: 1020, top: 4, bottom: 26, width: 120, height: 22 });
+    win[UPDATE_HOOK_NAME]({
+      snapshot: {
+        origin: 'cursor',
+        active_count: 1,
+        completed_tasks: 3,
+        total_tasks: 4,
+        elapsed_seconds: 55,
+        runs: [{ run_id: 'r1', run_name: 'Tier 1 Polish', status: 'running', completed_count: 3, task_count: 4, elapsed_seconds: 55 }],
+      },
+      config: { enabled: true, hover: { enabled: true }, appearance: { language: 'zh-CN' } },
+    });
+    assert.equal(hoverBubble.style.left, '720px');
+    assert.equal(hoverBubble.style.top, '32px');
+
+    // 6. Verify needs_input & alert & idle DOM rendering in hover card
+    win[UPDATE_HOOK_NAME]({
+      snapshot: {
+        origin: 'cursor',
+        active_count: 1,
+        completed_tasks: 1,
+        total_tasks: 3,
+        needs_input_count: 2,
+        needs_input_tasks: [
+          { run_id: 'r-q', run_name: 'Auth Flow', task_id: 't-1', role: 'planner', worker: 'cursor', question: 'Keep OAuth2 PKCE flow?' },
+        ],
+        runs: [{ run_id: 'r-q', run_name: 'Auth Flow', status: 'needs_input', completed_count: 1, task_count: 3 }],
+      },
+      config: { enabled: true, hover: { enabled: true }, appearance: { language: 'zh-CN' } },
+    });
+    assert.equal(hoverBubble.getAttribute('data-mode'), 'needs_input');
+    const niDomText = collectTexts(hoverBubble).join(' ');
+    assert.ok(niDomText.includes('Keep OAuth2 PKCE flow?'));
+    assert.ok(niDomText.includes('还有 1 条待回复'));
+
+    // 7. Click opens Tier 2 and hides Tier 1 immediately
+    triggerBtn.dispatch('click');
+    assert.equal(popoverEl.classList.contains('is-open'), true);
+    assert.equal(hoverBubble.classList.contains('is-open'), false);
+
+    // 8. hover.enabled = false restores fallback native triggerBtn.title
+    win[UPDATE_HOOK_NAME]({
+      snapshot: {
+        origin: 'cursor',
+        active_count: 1,
+        completed_tasks: 1,
+        total_tasks: 3,
+        elapsed_seconds: 60,
+        runs: [{ run_id: 'r1', run_name: 'Tier 1 Polish', status: 'running', completed_count: 1, task_count: 3 }],
+      },
+      config: { enabled: true, hover: { enabled: false }, appearance: { language: 'zh-CN' } },
+    });
+    assert.match(triggerBtn.title, /CastRun · /);
+
+    win[UNMOUNT_HOOK_NAME]();
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
   }
 });

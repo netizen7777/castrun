@@ -87,6 +87,16 @@ export const CAPSULE_MESSAGES = Object.freeze({
     desk_duck_quack: '小黄鸭调试法：嘎嘎！',
     desk_lucky_cat_wave: '招财猫挥手保佑零 Bug',
     desk_prop_hint: '桌面小摆件 · 点一下互动',
+    hover_footer_active: '点击展开小办公室与详情 · 双击打开完整面板',
+    hover_footer_needs_input: '点击内联回复 · 双击打开完整面板',
+    hover_footer_just_completed: '点击查看详情或复制交接 · 双击打开完整面板',
+    hover_footer_alert: '点击查看异常并处理 · 双击打开完整面板',
+    hover_footer_idle: '点击展开小办公室 · 双击打开完整面板',
+    hover_more_needs_input: '还有 {count} 条待回复',
+    hover_extra_runs: '+{count} Run',
+    hover_just_completed_summary: '已完成 {completed}/{total} 项任务',
+    hover_alert_failed_summary: '{count} 项任务执行失败，请及时处理',
+    hover_alert_paused_summary: '全局写入已暂停，新写入操作将被拦截',
   }),
   en: Object.freeze({
     status_coding: 'Coding',
@@ -157,6 +167,16 @@ export const CAPSULE_MESSAGES = Object.freeze({
     desk_duck_quack: 'Rubber duck debug: Quack!',
     desk_lucky_cat_wave: 'Lucky cat waves for zero bugs',
     desk_prop_hint: 'Desk prop · Click to interact',
+    hover_footer_active: 'Click for mini-office & details · Double-click for panel',
+    hover_footer_needs_input: 'Click to reply inline · Double-click for panel',
+    hover_footer_just_completed: 'Click to inspect or copy handoff · Double-click for panel',
+    hover_footer_alert: 'Click to inspect & resolve · Double-click for panel',
+    hover_footer_idle: 'Click to open mini-office · Double-click for panel',
+    hover_more_needs_input: '+{count} more awaiting reply',
+    hover_extra_runs: '+{count} Run',
+    hover_just_completed_summary: 'Completed {completed}/{total} tasks',
+    hover_alert_failed_summary: '{count} task(s) failed, needs attention',
+    hover_alert_paused_summary: 'Writes are paused; new write operations are blocked',
   }),
 });
 
@@ -590,6 +610,18 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     return `${firstLine.slice(0, maxLen - 1).trimEnd()}…`;
   }
 
+  function summarizeQuestionPreview(raw, maxLen = 160) {
+    if (typeof raw !== 'string') return '';
+    const cleaned = raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .join(' ');
+    if (!cleaned) return '';
+    if (cleaned.length <= maxLen) return cleaned;
+    return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
+  }
+
   const normalizeOptions = (rawOpts) => {
     if (!Array.isArray(rawOpts)) return [];
     const out = [];
@@ -610,6 +642,7 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
   const hasExplicitNeedsInputTasks = Array.isArray(snap.needs_input_tasks);
   const collectedNeedsInputTasks = [];
   const seenNeedsInputKeys = new Set();
+  const questionPreviewByKey = new Map();
   const pushNeedsInputTask = (entry) => {
     if (!entry || typeof entry !== 'object') return;
     const runId = String(entry.run_id || '').trim();
@@ -622,6 +655,10 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     const resolvedRoleLabel =
       resolveOverlayRoleLabel(normRole, entry.role_label, locale) ||
       tCapsule(locale, `role_${normRole}`);
+    const previewText = summarizeQuestionPreview(entry.question || '', 160);
+    if (previewText) {
+      questionPreviewByKey.set(key, previewText);
+    }
     collectedNeedsInputTasks.push({
       key,
       run_id: runId,
@@ -854,7 +891,8 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     });
   }
 
-  const runs = mappedRunsWithOrder.slice(0, recentRunsLimit).map((entry) => entry.run);
+  const allRuns = mappedRunsWithOrder.map((entry) => entry.run);
+  const runs = allRuns.slice(0, recentRunsLimit);
 
   const activeRunEntry =
     rawRuns.find((r) => r && activeStatuses.has(String(r.status || '')) && r.run_id) || null;
@@ -1101,31 +1139,144 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
   }
 
   let hoverBubble = null;
-  if (hover.enabled && state !== 'idle' && state !== 'hidden') {
+  if (hover.enabled && state !== 'hidden') {
+    const toHoverRun = (r) => ({
+      runId: r.runId,
+      runName: r.runName,
+      status: r.status,
+      isFailed: Boolean(r.isFailed),
+      isActive: Boolean(r.isActive),
+      isNeedsInput: Boolean(r.isNeedsInput),
+      isCurrentWorkspace: Boolean(r.isCurrentWorkspace),
+      completedCount: r.completedCount,
+      taskCount: r.taskCount,
+      failedCount: r.failedCount,
+      elapsedText: r.elapsedText,
+    });
+
+    const primaryActiveRun =
+      allRuns.find((r) => r.isNeedsInput || r.isActive) || allRuns[0] || null;
+    const activeRunTotal = Math.max(
+      activeCount,
+      allRuns.filter((r) => r.isActive || r.isNeedsInput).length
+    );
+    const extraActiveRunCount = Math.max(0, activeRunTotal - 1);
+
+    const buildBaseBadges = ({ includeExtraRuns = false, includeActiveFail = false } = {}) => {
+      const list = [];
+      if (origin) {
+        list.push({ key: 'origin', text: origin, tone: 'neutral' });
+      }
+      if (activeLocks.length > 0) {
+        list.push({ key: 'locks', text: `🔒 ${activeLocks.length}`, tone: 'lock' });
+      }
+      if (isPaused) {
+        list.push({ key: 'paused', text: tCapsule(locale, 'paused_chip'), tone: 'warn' });
+      }
+      if (includeActiveFail && hasUnreadFailure && !isPaused) {
+        list.push({
+          key: 'failed',
+          text: tCapsule(locale, 'failed_short', { count: failureCount }),
+          tone: 'bad',
+        });
+      }
+      if (includeExtraRuns && extraActiveRunCount > 0) {
+        list.push({
+          key: 'extra_runs',
+          text: tCapsule(locale, 'hover_extra_runs', { count: extraActiveRunCount }),
+          tone: 'info',
+        });
+      }
+      return list;
+    };
+
     if (state === 'just_completed' && doneLatch) {
       const doneCompleted = Math.max(0, Math.trunc(Number(doneLatch.completedCount || 0)));
       const doneTotal = Math.max(doneCompleted, Math.trunc(Number(doneLatch.totalCount || 0)));
+      const matchedDoneRun =
+        (doneLatch.runId && allRuns.find((r) => r.runId === String(doneLatch.runId))) ||
+        allRuns[0] ||
+        null;
+      const doneTitle = String(
+        doneLatch.runName || doneLatch.runId || tCapsule(locale, 'unnamed_run')
+      );
+      const doneElapsed = matchedDoneRun && matchedDoneRun.elapsedText ? matchedDoneRun.elapsedText : '';
+      const metaText = doneElapsed
+        ? `${doneCompleted}/${doneTotal} · ${doneElapsed}`
+        : `${doneCompleted}/${doneTotal}`;
       hoverBubble = {
         visible: true,
+        mode: 'just_completed',
         tone: 'ok',
         badge: '✓',
         roleLabel: '',
+        title: doneTitle,
+        subtitle: metaText,
+        metaText,
+        isCurrentWorkspace: Boolean(matchedDoneRun && matchedDoneRun.isCurrentWorkspace),
+        progressRatio: 1,
+        badges: buildBaseBadges(),
         text: tCapsule(locale, 'just_completed_bubble', {
-          name: String(doneLatch.runName || doneLatch.runId || tCapsule(locale, 'unnamed_run')),
+          name: doneTitle,
           completed: doneCompleted,
           total: doneTotal,
         }),
+        completedCount: doneCompleted,
+        totalCount: doneTotal,
+        elapsedText: doneElapsed,
+        needsInput: null,
+        agents: [],
+        overflowActiveCount: 0,
+        overflowQueuedCount: 0,
+        recentRuns: [],
+        alertText: '',
+        footerHint: tCapsule(locale, 'hover_footer_just_completed'),
       };
     } else if (state === 'needs_input') {
       const firstNi = needsInputTasks[0] || null;
+      const niQuestion =
+        (firstNi && (questionPreviewByKey.get(firstNi.key) || firstNi.question)) ||
+        tCapsule(locale, 'needs_input_short', { count: needsInputCount });
+      const niRun =
+        (firstNi && firstNi.run_id && allRuns.find((r) => r.runId === firstNi.run_id)) ||
+        primaryActiveRun;
+      const title =
+        (firstNi && firstNi.run_name) ||
+        (niRun && niRun.runName) ||
+        tCapsule(locale, 'needs_input_section');
+      const metaText =
+        totalTasks > 0
+          ? elapsedSeconds > 0
+            ? `${completedTasks}/${totalTasks} · ${formatElapsed(elapsedSeconds)}`
+            : `${completedTasks}/${totalTasks}`
+          : tCapsule(locale, 'needs_input_short', { count: needsInputCount });
       hoverBubble = {
         visible: true,
+        mode: 'needs_input',
         tone: 'needs_input',
         badge: '❓',
         roleLabel: firstNi ? firstNi.role_label : '',
-        text:
-          (firstNi && firstNi.question) ||
-          tCapsule(locale, 'needs_input_short', { count: needsInputCount }),
+        title,
+        subtitle: metaText,
+        metaText,
+        isCurrentWorkspace: Boolean(niRun && niRun.isCurrentWorkspace),
+        progressRatio,
+        badges: buildBaseBadges({ includeExtraRuns: true }),
+        text: niQuestion,
+        needsInput: {
+          count: needsInputCount,
+          extraCount: Math.max(0, needsInputCount - 1),
+          roleLabel: firstNi ? firstNi.role_label : '',
+          runName: firstNi ? firstNi.run_name : '',
+          worker: firstNi ? firstNi.worker : '',
+          question: niQuestion,
+        },
+        agents: [],
+        overflowActiveCount: 0,
+        overflowQueuedCount: 0,
+        recentRuns: [],
+        alertText: '',
+        footerHint: tCapsule(locale, 'hover_footer_needs_input'),
       };
     } else if (state === 'active') {
       const primaryAgent =
@@ -1133,24 +1284,122 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
         miniAgents.find((a) => a.statusKey === 'needs_input') ||
         miniAgents[0] ||
         null;
+      const priorityRank = (statusKey) => {
+        if (statusKey === 'needs_input') return 0;
+        if (statusKey === 'running') return 1;
+        if (statusKey === 'failed') return 2;
+        return 9;
+      };
+      const prioritizedAgents = miniAgents
+        .filter((a) => a.statusKey === 'needs_input' || a.statusKey === 'running' || a.statusKey === 'failed')
+        .sort((a, b) => priorityRank(a.statusKey) - priorityRank(b.statusKey));
+      const shownAgents = prioritizedAgents.slice(0, 3).map((a) => ({
+        key: a.key,
+        roleLabel: a.roleLabel,
+        worker: a.worker,
+        workerColor: a.workerColor,
+        statusKey: a.statusKey,
+        statusBubble: a.statusBubble,
+        latestTitle: a.latestTitle,
+      }));
+      const totalActiveAgents = Math.max(
+        prioritizedAgents.length,
+        runningTasks + needsInputCount
+      );
+      const overflowActiveCount = Math.max(0, totalActiveAgents - shownAgents.length);
+      const queuedFromAgents = miniAgents.filter((a) => a.statusKey === 'queued').length;
+      const overflowQueuedCount = Math.max(queuedTasks, queuedFromAgents);
+      const title =
+        (primaryActiveRun && primaryActiveRun.runName) ||
+        tCapsule(locale, 'active_count', { count: activeCount });
+      const metaText =
+        totalTasks > 0 || completedTasks > 0
+          ? `${completedTasks}/${totalTasks} · ${formatElapsed(elapsedSeconds)}`
+          : `${tCapsule(locale, 'active_count', { count: activeCount })} · ${formatElapsed(elapsedSeconds)}`;
       hoverBubble = {
         visible: true,
+        mode: 'active',
         tone,
         badge: isPaused ? '⏸' : hasUnreadFailure ? '⚠' : '⌨',
         roleLabel: primaryAgent ? primaryAgent.roleLabel : '',
+        title,
+        subtitle: metaText,
+        metaText,
+        isCurrentWorkspace: Boolean(primaryActiveRun && primaryActiveRun.isCurrentWorkspace),
+        progressRatio,
+        badges: buildBaseBadges({ includeExtraRuns: true, includeActiveFail: true }),
         text:
           (primaryAgent && (primaryAgent.latestTitle || primaryAgent.statusBubble)) ||
           label,
+        needsInput: null,
+        agents: shownAgents,
+        overflowActiveCount,
+        overflowQueuedCount,
+        recentRuns: [],
+        alertText: '',
+        footerHint: tCapsule(locale, 'hover_footer_active'),
       };
     } else if (state === 'alert') {
+      const failedRun = allRuns.find((r) => r.isFailed) || null;
+      const title = isPaused
+        ? tCapsule(locale, 'tooltip_paused')
+        : tCapsule(locale, 'tooltip_failed', { count: failureCount });
+      const metaText =
+        isPaused && hasUnreadFailure
+          ? tCapsule(locale, 'failed_short', { count: failureCount })
+          : isPaused
+            ? tCapsule(locale, 'paused_short')
+            : tCapsule(locale, 'failed_short', { count: failureCount });
+      const alertText = isPaused
+        ? pauseReason || tCapsule(locale, 'hover_alert_paused_summary')
+        : tCapsule(locale, 'hover_alert_failed_summary', { count: failureCount });
       hoverBubble = {
         visible: true,
+        mode: 'alert',
         tone: isPaused ? 'paused' : 'failed',
         badge: isPaused ? '⏸' : '⚠',
         roleLabel: '',
+        title,
+        subtitle: metaText,
+        metaText,
+        isCurrentWorkspace: Boolean(failedRun && failedRun.isCurrentWorkspace),
+        progressRatio: null,
+        badges: buildBaseBadges(),
         text: isPaused
           ? pauseReason || tCapsule(locale, 'paused_label')
           : tCapsule(locale, 'failed_short', { count: failureCount }),
+        needsInput: null,
+        agents: [],
+        overflowActiveCount: 0,
+        overflowQueuedCount: 0,
+        recentRuns: failedRun ? [toHoverRun(failedRun)] : [],
+        alertText,
+        footerHint: tCapsule(locale, 'hover_footer_alert'),
+      };
+    } else if (state === 'idle') {
+      const idleRuns = allRuns.slice(0, 2).map(toHoverRun);
+      const title = tCapsule(locale, 'tooltip_idle');
+      const metaText = tCapsule(locale, 'idle');
+      hoverBubble = {
+        visible: true,
+        mode: 'idle',
+        tone: 'idle',
+        badge: '',
+        roleLabel: '',
+        title,
+        subtitle: metaText,
+        metaText,
+        isCurrentWorkspace: false,
+        progressRatio: null,
+        badges: buildBaseBadges(),
+        text: idleRuns.length > 0 ? idleRuns[0].runName : tCapsule(locale, 'no_recent_runs'),
+        needsInput: null,
+        agents: [],
+        overflowActiveCount: 0,
+        overflowQueuedCount: 0,
+        recentRuns: idleRuns,
+        alertText: '',
+        footerHint: tCapsule(locale, 'hover_footer_idle'),
       };
     }
   }

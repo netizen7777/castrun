@@ -3,7 +3,7 @@
  * Electron/IDE renderer windows. Mounts a Shadow DOM topbar capsule v2 with
  * three-tier progressive disclosure:
  * - Tier 0: sleek topbar pill with tabular-nums, 2px micro-progress bar, 20s doneLatch, and acked failure dot
- * - Tier 1: idle-silent frosted single-line hover bubble
+ * - Tier 1: read-only 300px frosted 3-section summary card across active/needs_input/just_completed/alert/idle states
  * - Tier 2: click-stable 368px frosted popover with compact header, accordion inline reply (draft memory + replyTask RPC),
  *           368x112px Canvas miniature pixel-office stage (desks, lounge, gitcat, coffee machine, desk props), and deduplicated Run rows with hover inline actions
  */
@@ -283,44 +283,36 @@ const STYLESHEET = `
 .cr-seg-info { color: #38bdf8; }
 .cr-seg-ok { color: #22c55e; font-weight: 600; font-variant-numeric: tabular-nums; }
 
-/* Tier 1: Frosted Single-Line Hover Bubble */
+/* Tier 1: Frosted 3-Section Read-Only Summary Card (300px) */
 .cr-hover-bubble {
   position: fixed;
-  max-width: min(320px, calc(100vw - 16px));
+  width: 300px;
+  max-width: calc(100vw - 16px);
   display: none;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border-radius: 8px;
+  flex-direction: column;
+  border-radius: 10px;
   border: 1px solid var(--cr-popover-border);
   background: var(--cr-popover-bg);
   color: var(--cr-fg);
   box-shadow: var(--cr-shadow);
   font-size: 11px;
-  line-height: 1.3;
-  white-space: nowrap;
+  line-height: 1.35;
   overflow: hidden;
-  text-overflow: ellipsis;
   pointer-events: none;
+  transform-origin: top right;
   z-index: 2147483000;
 }
 .cr-hover-bubble.is-open {
-  display: inline-flex;
+  display: flex;
+  animation: cr-pop-in 130ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-.cr-hover-badge {
-  flex-shrink: 0;
-  font-size: 11px;
+.cr-hover-bubble[data-motion="static"].is-open {
+  animation: none;
 }
-.cr-hover-role {
-  flex-shrink: 0;
-  font-weight: 600;
-  color: var(--cr-fg);
-}
-.cr-hover-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--cr-muted);
+@media (prefers-reduced-motion: reduce) {
+  .cr-hover-bubble.is-open {
+    animation: none;
+  }
 }
 .cr-hover-bubble.tone-needs-input {
   border-color: rgba(245, 158, 11, 0.45);
@@ -330,6 +322,298 @@ const STYLESHEET = `
 }
 .cr-hover-bubble.tone-failed {
   border-color: rgba(239, 68, 68, 0.45);
+}
+.cr-hover-bubble.tone-paused {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.cr-hc-header {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px 7px;
+  border-bottom: 1px solid var(--cr-popover-border);
+}
+.cr-hc-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.cr-hc-head-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+.cr-hc-badge-icon {
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 1;
+}
+.cr-hc-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--cr-fg);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cr-hc-meta {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--cr-muted);
+  white-space: nowrap;
+}
+.cr-hc-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.cr-hc-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  background: var(--cr-surface);
+  color: var(--cr-muted);
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cr-hc-badge.is-lock {
+  background: rgba(56, 189, 248, 0.15);
+  color: #38bdf8;
+}
+.cr-hc-badge.is-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #f59e0b;
+}
+.cr-hc-badge.is-info {
+  background: rgba(59, 130, 246, 0.16);
+  color: #60a5fa;
+}
+.cr-hc-badge.is-bad {
+  background: rgba(239, 68, 68, 0.16);
+  color: #ef4444;
+}
+.cr-hc-progress-track {
+  width: 100%;
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--cr-track);
+  overflow: hidden;
+}
+.cr-hc-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #3b82f6;
+  transition: width 220ms ease;
+}
+.cr-hc-progress-fill.tone-needs-input,
+.cr-hc-progress-fill.tone-paused {
+  background: #f59e0b;
+}
+.cr-hc-progress-fill.tone-ok {
+  background: #22c55e;
+}
+.cr-hc-progress-fill.tone-failed {
+  background: #ef4444;
+}
+.cr-hc-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 10px;
+}
+.cr-hc-ni-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 158, 11, 0.34);
+  background: rgba(245, 158, 11, 0.1);
+}
+.cr-hc-ni-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #f59e0b;
+}
+.cr-hc-ni-role {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cr-hc-ni-question {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--cr-fg);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.cr-hc-ni-extra {
+  font-size: 10px;
+  font-weight: 600;
+  color: #f59e0b;
+}
+.cr-hc-agent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cr-hc-agent-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 10.5px;
+}
+.cr-hc-agent-role {
+  flex-shrink: 0;
+  font-weight: 600;
+  color: var(--cr-fg);
+  max-width: 76px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cr-hc-agent-worker {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--cr-surface);
+  color: var(--cr-muted);
+  white-space: nowrap;
+}
+.cr-hc-agent-detail {
+  flex: 1;
+  min-width: 0;
+  color: var(--cr-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cr-hc-overflow-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+}
+.cr-hc-summary-text {
+  font-size: 11px;
+  color: var(--cr-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cr-hc-done-box {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(34, 197, 94, 0.34);
+  background: rgba(34, 197, 94, 0.1);
+}
+.cr-hc-done-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: #22c55e;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cr-hc-done-meta {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cr-muted);
+}
+.cr-hc-alert-box {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  background: rgba(239, 68, 68, 0.1);
+  font-size: 11px;
+  color: var(--cr-fg);
+  line-height: 1.38;
+  word-break: break-word;
+}
+.cr-hc-alert-box.is-warn {
+  border-color: rgba(245, 158, 11, 0.34);
+  background: rgba(245, 158, 11, 0.1);
+}
+.cr-hc-run-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cr-hc-run-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--cr-surface);
+  min-width: 0;
+}
+.cr-hc-run-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+.cr-hc-run-name {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--cr-fg);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cr-hc-run-meta {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cr-muted);
+  white-space: nowrap;
+}
+.cr-hc-empty {
+  padding: 4px 2px;
+  font-size: 10.5px;
+  color: var(--cr-muted);
+  text-align: center;
+}
+.cr-hc-footer {
+  padding: 5px 10px;
+  border-top: 1px solid var(--cr-popover-border);
+  font-size: 10px;
+  color: var(--cr-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Tier 2: Click-Stable Popover (368px) */
@@ -1030,6 +1314,9 @@ export function buildInjectScript(initialOptions = {}) {
   const REPLY_RESULT_NAME = ${JSON.stringify(REPLY_RESULT_HOOK_NAME)};
   const INITIAL_OPTIONS = ${safeInit};
   const CSS_TEXT = ${JSON.stringify(STYLESHEET)};
+  const HOVER_CARD_WIDTH = 300;
+  const POPOVER_WIDTH = 368;
+  const CONTEXT_MENU_WIDTH = 158;
 
   ${sharedRuntime}
 
@@ -1555,9 +1842,9 @@ export function buildInjectScript(initialOptions = {}) {
       detectHostTheme();
       const st = interactionCtrl.getState();
       if (st.tier2Open) {
-        positionFloatingEl(popoverEl, 368);
+        positionFloatingEl(popoverEl, POPOVER_WIDTH);
       } else if (st.tier1Open) {
-        positionFloatingEl(hoverBubbleEl, 300);
+        positionFloatingEl(hoverBubbleEl, HOVER_CARD_WIDTH);
       }
     }
     syncHostWorkspaceContextIfChanged(false);
@@ -1586,18 +1873,27 @@ export function buildInjectScript(initialOptions = {}) {
   function positionFloatingEl(el, preferWidth, alignX, alignY) {
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 720;
-    const width = Math.min(preferWidth, Math.max(160, vw - 16));
+    const maxW = Math.max(160, vw - 16);
+    const elRect = el && typeof el.getBoundingClientRect === 'function'
+      ? el.getBoundingClientRect()
+      : null;
+    const width = elRect && Number.isFinite(elRect.width) && elRect.width > 0
+      ? Math.min(elRect.width, maxW)
+      : Math.min(preferWidth, maxW);
+    const measuredHeight = elRect && Number.isFinite(elRect.height) && elRect.height > 0
+      ? elRect.height
+      : 120;
     let left;
     let top;
     if (typeof alignX === 'number' && typeof alignY === 'number') {
       left = Math.min(Math.max(8, alignX), Math.max(8, vw - width - 8));
-      top = Math.min(Math.max(8, alignY), Math.max(8, vh - 140));
+      top = Math.min(Math.max(8, alignY), Math.max(8, vh - measuredHeight - 8));
     } else {
       const rect = typeof triggerBtn.getBoundingClientRect === 'function'
         ? triggerBtn.getBoundingClientRect()
         : { right: vw - 16, bottom: 32, left: vw - 100 };
       left = Math.min(Math.max(8, rect.right - width), Math.max(8, vw - width - 8));
-      top = Math.min(Math.max(8, rect.bottom + 6), Math.max(8, vh - 120));
+      top = Math.min(Math.max(8, rect.bottom + 6), Math.max(8, vh - measuredHeight - 8));
     }
     el.style.left = Math.round(left) + 'px';
     el.style.top = Math.round(top) + 'px';
@@ -1767,7 +2063,7 @@ export function buildInjectScript(initialOptions = {}) {
 
     contextMenuOpen = true;
     menuEl.classList.add('is-open');
-    positionFloatingEl(menuEl, 158, x, y);
+    positionFloatingEl(menuEl, CONTEXT_MENU_WIDTH, x, y);
   }
 
   const interactionCtrl = createCapsuleInteractionController({
@@ -1840,6 +2136,17 @@ export function buildInjectScript(initialOptions = {}) {
     triggerBtn.appendChild(track);
   }
 
+  function applyTriggerTitle(vm, fallbackText) {
+    if (vm && vm.hover && vm.hover.enabled) {
+      triggerBtn.title = '';
+      if (typeof triggerBtn.removeAttribute === 'function') {
+        triggerBtn.removeAttribute('title');
+      }
+      return;
+    }
+    triggerBtn.title = fallbackText || '';
+  }
+
   function renderTrigger() {
     const vm = currentVm;
     if (!vm.visible || vm.mode === 'hidden') {
@@ -1880,7 +2187,7 @@ export function buildInjectScript(initialOptions = {}) {
       textEl.textContent = vm.label || t('needs_input_short', { count: vm.needsInputCount });
       triggerBtn.appendChild(textEl);
       appendTriggerProgressBar(vm);
-      triggerBtn.title = vm.tooltip || t('tooltip_needs_input', { count: vm.needsInputCount });
+      applyTriggerTitle(vm, vm.tooltip || t('tooltip_needs_input', { count: vm.needsInputCount }));
       return;
     }
 
@@ -1894,7 +2201,7 @@ export function buildInjectScript(initialOptions = {}) {
       textEl.textContent = vm.label;
       triggerBtn.appendChild(textEl);
       appendTriggerProgressBar(vm);
-      triggerBtn.title = vm.tooltip || t('tooltip_label', { label: vm.label });
+      applyTriggerTitle(vm, vm.tooltip || t('tooltip_label', { label: vm.label }));
       return;
     }
 
@@ -1905,11 +2212,14 @@ export function buildInjectScript(initialOptions = {}) {
         badge.className = 'cr-badge tone-' + vm.badgeTone;
         triggerBtn.appendChild(badge);
       }
-      triggerBtn.title = vm.isPaused
-        ? t('tooltip_paused')
-        : vm.hasUnreadFailure
-          ? t('tooltip_failed', { count: vm.failureCount })
-          : t('tooltip_idle');
+      applyTriggerTitle(
+        vm,
+        vm.isPaused
+          ? t('tooltip_paused')
+          : vm.hasUnreadFailure
+            ? t('tooltip_failed', { count: vm.failureCount })
+            : t('tooltip_idle')
+      );
       return;
     }
 
@@ -1948,7 +2258,7 @@ export function buildInjectScript(initialOptions = {}) {
       }
       triggerBtn.appendChild(segWrap);
       appendTriggerProgressBar(vm);
-      triggerBtn.title = t('tooltip_label', { label: vm.label });
+      applyTriggerTitle(vm, t('tooltip_label', { label: vm.label }));
       return;
     }
 
@@ -1959,7 +2269,46 @@ export function buildInjectScript(initialOptions = {}) {
     if (vm.badgeTone === 'warn') textEl.className = 'cr-seg-warn';
     if (vm.badgeTone === 'bad') textEl.className = 'cr-seg-bad';
     triggerBtn.appendChild(textEl);
-    triggerBtn.title = t('tooltip_label', { label: vm.label || t('idle') });
+    applyTriggerTitle(vm, t('tooltip_label', { label: vm.label || t('idle') }));
+  }
+
+  function appendHoverRunRow(container, run) {
+    const row = document.createElement('div');
+    row.className = 'cr-hc-run-row';
+
+    const left = document.createElement('div');
+    left.className = 'cr-hc-run-left';
+
+    const dot = document.createElement('span');
+    dot.className = 'cr-worker-dot';
+    dot.style.background = run.isNeedsInput
+      ? '#f59e0b'
+      : run.isActive
+        ? '#3b82f6'
+        : run.isFailed
+          ? '#ef4444'
+          : '#22c55e';
+    left.appendChild(dot);
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'cr-hc-run-name';
+    nameEl.textContent = run.runName || run.runId || t('unnamed_run');
+    left.appendChild(nameEl);
+
+    if (run.isCurrentWorkspace) {
+      const ws = document.createElement('span');
+      ws.className = 'cr-ws-badge';
+      ws.textContent = t('current_workspace');
+      left.appendChild(ws);
+    }
+
+    const metaEl = document.createElement('span');
+    metaEl.className = 'cr-hc-run-meta';
+    metaEl.textContent = run.completedCount + '/' + run.taskCount + ' · ' + run.elapsedText;
+
+    row.appendChild(left);
+    row.appendChild(metaEl);
+    container.appendChild(row);
   }
 
   function renderHoverBubble() {
@@ -1971,30 +2320,250 @@ export function buildInjectScript(initialOptions = {}) {
       return;
     }
     ensurePortalMounted();
-    hoverBubbleEl.className = 'cr-hover-bubble is-open';
-    if (hb.tone) {
-      hoverBubbleEl.classList.add('tone-' + String(hb.tone).replace(/_/g, '-'));
-    }
+    const motionMode = resolveMotionMode(vm);
+    const toneClass = hb.tone ? 'tone-' + String(hb.tone).replace(/_/g, '-') : 'tone-idle';
+    const modeName = hb.mode || 'idle';
+    hoverBubbleEl.className = 'cr-hover-bubble is-open ' + toneClass + ' mode-' + modeName.replace(/_/g, '-');
+    hoverBubbleEl.setAttribute('data-motion', motionMode);
+    hoverBubbleEl.setAttribute('data-mode', modeName);
     hoverBubbleEl.textContent = '';
 
-    if (hb.badge) {
-      const bEl = document.createElement('span');
-      bEl.className = 'cr-hover-badge';
-      bEl.textContent = hb.badge;
-      hoverBubbleEl.appendChild(bEl);
-    }
-    if (hb.roleLabel) {
-      const rEl = document.createElement('span');
-      rEl.className = 'cr-hover-role';
-      rEl.textContent = hb.roleLabel;
-      hoverBubbleEl.appendChild(rEl);
-    }
-    const textEl = document.createElement('span');
-    textEl.className = 'cr-hover-text';
-    textEl.textContent = hb.text || '';
-    hoverBubbleEl.appendChild(textEl);
+    // 1. Header
+    const header = document.createElement('div');
+    header.className = 'cr-hc-header';
 
-    positionFloatingEl(hoverBubbleEl, 320);
+    const headRow = document.createElement('div');
+    headRow.className = 'cr-hc-head-row';
+
+    const headLeft = document.createElement('div');
+    headLeft.className = 'cr-hc-head-left';
+
+    if (hb.badge) {
+      const badgeIcon = document.createElement('span');
+      badgeIcon.className = 'cr-hc-badge-icon';
+      badgeIcon.textContent = hb.badge;
+      headLeft.appendChild(badgeIcon);
+    } else {
+      const dot = document.createElement('span');
+      dot.className = 'cr-dot';
+      if (modeName === 'idle') {
+        dot.style.background = '#64748b';
+      } else if (hb.tone === 'needs_input') {
+        dot.classList.add('tone-needs-input');
+      } else if (hb.tone === 'paused') {
+        dot.classList.add('tone-warn');
+      } else if (hb.tone === 'failed') {
+        dot.classList.add('tone-bad');
+      } else if (hb.tone === 'ok') {
+        dot.classList.add('tone-ok');
+      }
+      headLeft.appendChild(dot);
+    }
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'cr-hc-title';
+    titleEl.textContent = hb.title || 'CastRun';
+    headLeft.appendChild(titleEl);
+
+    if (hb.isCurrentWorkspace) {
+      const wsBadge = document.createElement('span');
+      wsBadge.className = 'cr-ws-badge';
+      wsBadge.textContent = t('current_workspace');
+      headLeft.appendChild(wsBadge);
+    }
+
+    headRow.appendChild(headLeft);
+
+    if (hb.metaText) {
+      const metaEl = document.createElement('span');
+      metaEl.className = 'cr-hc-meta';
+      metaEl.textContent = hb.metaText;
+      headRow.appendChild(metaEl);
+    }
+
+    header.appendChild(headRow);
+
+    if (Array.isArray(hb.badges) && hb.badges.length > 0) {
+      const badgesWrap = document.createElement('div');
+      badgesWrap.className = 'cr-hc-badges';
+      for (const b of hb.badges) {
+        const chip = document.createElement('span');
+        chip.className = 'cr-hc-badge' + (b.tone && b.tone !== 'neutral' ? ' is-' + b.tone : '');
+        chip.textContent = b.text;
+        badgesWrap.appendChild(chip);
+      }
+      header.appendChild(badgesWrap);
+    }
+
+    if (hb.progressRatio !== null && hb.progressRatio !== undefined) {
+      const pct = Math.max(0, Math.min(100, Math.round(hb.progressRatio * 100)));
+      const track = document.createElement('div');
+      track.className = 'cr-hc-progress-track';
+      const fill = document.createElement('div');
+      fill.className = 'cr-hc-progress-fill ' + toneClass;
+      fill.style.width = pct + '%';
+      track.appendChild(fill);
+      header.appendChild(track);
+    }
+
+    hoverBubbleEl.appendChild(header);
+
+    // 2. Body
+    const body = document.createElement('div');
+    body.className = 'cr-hc-body';
+
+    if (modeName === 'needs_input' && hb.needsInput) {
+      const niBox = document.createElement('div');
+      niBox.className = 'cr-hc-ni-box';
+
+      const niHead = document.createElement('div');
+      niHead.className = 'cr-hc-ni-head';
+      const niRole = document.createElement('span');
+      niRole.className = 'cr-hc-ni-role';
+      const showRunSuffix =
+        hb.needsInput.runName && hb.needsInput.runName !== hb.title;
+      const roleParts = [];
+      if (hb.needsInput.roleLabel) roleParts.push(hb.needsInput.roleLabel);
+      if (showRunSuffix) roleParts.push(hb.needsInput.runName);
+      niRole.textContent = roleParts.join(' · ') || t('needs_input_section');
+      niHead.appendChild(niRole);
+      if (hb.needsInput.worker && hb.needsInput.worker !== 'unknown') {
+        const wTag = document.createElement('span');
+        wTag.className = 'cr-hc-agent-worker';
+        wTag.textContent = hb.needsInput.worker;
+        niHead.appendChild(wTag);
+      }
+      niBox.appendChild(niHead);
+
+      const qEl = document.createElement('div');
+      qEl.className = 'cr-hc-ni-question';
+      qEl.textContent = hb.needsInput.question || hb.text || '';
+      niBox.appendChild(qEl);
+
+      if (hb.needsInput.extraCount > 0) {
+        const extraEl = document.createElement('div');
+        extraEl.className = 'cr-hc-ni-extra';
+        extraEl.textContent = t('hover_more_needs_input', { count: hb.needsInput.extraCount });
+        niBox.appendChild(extraEl);
+      }
+
+      body.appendChild(niBox);
+    } else if (modeName === 'active') {
+      if (Array.isArray(hb.agents) && hb.agents.length > 0) {
+        const agentList = document.createElement('div');
+        agentList.className = 'cr-hc-agent-list';
+        for (const ag of hb.agents) {
+          const row = document.createElement('div');
+          row.className = 'cr-hc-agent-row';
+
+          const dot = document.createElement('span');
+          dot.className = 'cr-worker-dot';
+          dot.style.background = ag.workerColor || '#64748b';
+          row.appendChild(dot);
+
+          const roleEl = document.createElement('span');
+          roleEl.className = 'cr-hc-agent-role';
+          roleEl.textContent = ag.roleLabel || '';
+          row.appendChild(roleEl);
+
+          if (ag.worker && ag.worker !== 'unknown') {
+            const workerEl = document.createElement('span');
+            workerEl.className = 'cr-hc-agent-worker';
+            workerEl.textContent = ag.worker;
+            row.appendChild(workerEl);
+          }
+
+          const detailEl = document.createElement('span');
+          detailEl.className = 'cr-hc-agent-detail';
+          detailEl.textContent = ag.latestTitle || ag.statusBubble || '';
+          row.appendChild(detailEl);
+
+          agentList.appendChild(row);
+        }
+        body.appendChild(agentList);
+      } else if (hb.text) {
+        const sumEl = document.createElement('div');
+        sumEl.className = 'cr-hc-summary-text';
+        sumEl.textContent = hb.text;
+        body.appendChild(sumEl);
+      }
+
+      if (hb.overflowActiveCount > 0 || hb.overflowQueuedCount > 0) {
+        const ovRow = document.createElement('div');
+        ovRow.className = 'cr-hc-overflow-row';
+        if (hb.overflowActiveCount > 0) {
+          const pill = document.createElement('span');
+          pill.className = 'cr-stage-overflow-pill is-active';
+          pill.textContent = t('stage_more_active', { count: hb.overflowActiveCount });
+          ovRow.appendChild(pill);
+        }
+        if (hb.overflowQueuedCount > 0) {
+          const pill = document.createElement('span');
+          pill.className = 'cr-stage-overflow-pill is-queued';
+          pill.textContent = t('stage_more_queued', { count: hb.overflowQueuedCount });
+          ovRow.appendChild(pill);
+        }
+        body.appendChild(ovRow);
+      }
+    } else if (modeName === 'just_completed') {
+      const doneBox = document.createElement('div');
+      doneBox.className = 'cr-hc-done-box';
+
+      const doneTitle = document.createElement('div');
+      doneTitle.className = 'cr-hc-done-title';
+      doneTitle.textContent = '✓ ' + (hb.title || t('unnamed_run'));
+      doneBox.appendChild(doneTitle);
+
+      const doneMeta = document.createElement('div');
+      doneMeta.className = 'cr-hc-done-meta';
+      const summary = t('hover_just_completed_summary', {
+        completed: hb.completedCount ?? 0,
+        total: hb.totalCount ?? 0,
+      });
+      doneMeta.textContent = hb.elapsedText ? summary + ' · ' + hb.elapsedText : summary;
+      doneBox.appendChild(doneMeta);
+
+      body.appendChild(doneBox);
+    } else if (modeName === 'alert') {
+      const alertBox = document.createElement('div');
+      alertBox.className = 'cr-hc-alert-box' + (hb.tone === 'paused' ? ' is-warn' : '');
+      alertBox.textContent = hb.alertText || hb.text || '';
+      body.appendChild(alertBox);
+
+      if (Array.isArray(hb.recentRuns) && hb.recentRuns.length > 0) {
+        const runList = document.createElement('div');
+        runList.className = 'cr-hc-run-list';
+        appendHoverRunRow(runList, hb.recentRuns[0]);
+        body.appendChild(runList);
+      }
+    } else {
+      // idle
+      if (Array.isArray(hb.recentRuns) && hb.recentRuns.length > 0) {
+        const runList = document.createElement('div');
+        runList.className = 'cr-hc-run-list';
+        for (const run of hb.recentRuns) {
+          appendHoverRunRow(runList, run);
+        }
+        body.appendChild(runList);
+      } else {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'cr-hc-empty';
+        emptyEl.textContent = t('no_recent_runs');
+        body.appendChild(emptyEl);
+      }
+    }
+
+    hoverBubbleEl.appendChild(body);
+
+    // 3. Footer
+    if (hb.footerHint) {
+      const footer = document.createElement('div');
+      footer.className = 'cr-hc-footer';
+      footer.textContent = hb.footerHint;
+      hoverBubbleEl.appendChild(footer);
+    }
+
+    positionFloatingEl(hoverBubbleEl, HOVER_CARD_WIDTH);
   }
 
   function formatActorCaption(actor) {
@@ -2997,7 +3566,7 @@ export function buildInjectScript(initialOptions = {}) {
     popoverEl.appendChild(runsBox);
 
     popoverEl.classList.add('is-open');
-    positionFloatingEl(popoverEl, 368);
+    positionFloatingEl(popoverEl, POPOVER_WIDTH);
 
     if (restoreInputEl && typeof restoreInputEl.focus === 'function') {
       try {
@@ -3082,9 +3651,9 @@ export function buildInjectScript(initialOptions = {}) {
     }
     const st = interactionCtrl.getState();
     if (st.tier2Open) {
-      positionFloatingEl(popoverEl, 368);
+      positionFloatingEl(popoverEl, POPOVER_WIDTH);
     } else if (st.tier1Open) {
-      positionFloatingEl(hoverBubbleEl, 300);
+      positionFloatingEl(hoverBubbleEl, HOVER_CARD_WIDTH);
     }
     hideContextMenu();
   };
@@ -3816,9 +4385,9 @@ export function buildInjectScript(initialOptions = {}) {
         detectHostTheme();
         const st = interactionCtrl.getState();
         if (st.tier2Open) {
-          positionFloatingEl(popoverEl, 368);
+          positionFloatingEl(popoverEl, POPOVER_WIDTH);
         } else if (st.tier1Open) {
-          positionFloatingEl(hoverBubbleEl, 300);
+          positionFloatingEl(hoverBubbleEl, HOVER_CARD_WIDTH);
         }
       }
       scheduleReconcile();
