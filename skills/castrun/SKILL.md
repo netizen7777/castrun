@@ -12,11 +12,11 @@ description: >-
 
 - **重型工程 `run`**：多文件/跨模块实现、修复或重构。
 - **浏览器/E2E QA 验收**：已完成任务补测，或 `direct` 串行链末尾按需挂载。
-- **轻量只读 `cast`**：盲出方案（`plan`）、挑刺（`check`）、审改动（`review`）、提问（`ask`）、摸底（`scout`）、爆炸半径（`blast-radius`）。
+- **轻量协作 `cast`**：只读（`plan`/`check`/`review`/`ask`/`scout`/`blast-radius`）与沙箱红军（`interrogate`）。
 
 ## 三条不可违背红线
 
-1. **读写分离门禁**：只读 `cast` 经用户点名或同意后直接执行；写任务（`run`/QA/修复）须先 `castrun probe <workspace>` 再 `castrun preview <plan.json> --refresh-quota`（缺失环境将拦截返回 `2`），**等用户回复「开跑」**再 `run`；验收报错可先 `castrun verify` 复验。
+1. **读写分离门禁**：只读 `cast` 与沙箱 `interrogate` 经用户同意后直接执行；写任务（`run`/QA/修复）须先 `castrun probe <workspace>` 再 `castrun preview <plan.json> --refresh-quota`（缺失环境将拦截返回 `2`），**等用户回复「开跑」**再 `run`；验收报错可先 `castrun verify` 复验。
 2. **赛道红线**：尊重工作区赛道（`castrun preview` / `castrun cast show`）；受控/隔离赛道默认仅在其 worker 池调度，仅用户显式传 `--to <worker>` 时允许当次跨赛道破例。
 3. **问答门禁禁止代答**：当 `get_run_status` / `inspect_run` / `watch` 返回 `needs_input` 任务时，宿主 Agent **必须**将 `pending_question`（问题、上下文与候选项）原样转达给用户，**严禁未经用户明确回复擅自调用 `reply_task` 或 `castrun reply` 代答**。
 
@@ -26,7 +26,7 @@ description: >-
 castrun cast show [--me <client>] [--cwd <dir>]
 ```
 
-按返回指引执行 `castrun cast <scene> <workspace_or_dir> [task_or_file] [--to <worker>] [--diff [BASE]] [--resume <run_id>]`。需要多席并发会诊时可加 `--panel`（自动 2 席异构或双视角兜底）、`--panel lenses`（单主力双视角盲跑）或 `--panel worker[:model][#lens],...`（2–4 席显式指定）。拿到结果后严格按输出末尾 `after` 核实代码与行号，标出一致与分歧，不盲信外援。
+按返回指引执行 `castrun cast <scene> <workspace_or_dir> [task_or_file] [--to <worker>] [--diff [BASE]] [--resume <run_id>]`。可加 `--panel`（`auto`/`lenses`/多席）并发会诊；高风险需 L4/L5 实跑证据可用 `interrogate`（用完即焚 worktree 沙箱，复现 diff 落盘 `sandbox.patch`，见 `references/extend.md`）。拿到结果后按 `after` 核实源码，不盲信外援。
 
 ## 按需参考文档
 

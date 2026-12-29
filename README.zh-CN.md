@@ -8,7 +8,7 @@
 
 用统一的 `castrun` 命令行编排 Claude Code、Codex、Cursor、Antigravity、Gemini CLI、CodeBuddy、Qwen、Kimi、OpenCode 及本地自定义插件 —— 内置自动 `git worktree` 隔离、严格只读的跨模型协同（`cast`）、Git Checkpoint 一键回滚、四端联动的实时 **Pixel Office** 像素工作室监控，以及全栈中英双语体验。
 
-[![Release](https://img.shields.io/badge/Release-v1.0.0-111827?logo=github)](https://github.com/netizen7777/castrun/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/Release-v1.5.0-111827?logo=github)](https://github.com/netizen7777/castrun/releases/tag/v1.5.0)
 [![License](https://img.shields.io/badge/License-Apache_2.0-2563eb.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS_%7C_Linux_%7C_Windows-0A7EA4)](pyproject.toml)
@@ -33,16 +33,16 @@
 
 | 痛点 | `castrun` 的解法 |
 | :--- | :--- |
-| **多个 Agent 并发改同一个仓库互相打架** | 单写任务走 `direct` 模式并自动记录任务前 Git Checkpoint；同一仓库并发 ≥2 个写任务时自动升级为独立 `git worktree` 分支，并自动引导依赖与 `.env`。 |
-| **想找第二个模型审代码或出方案，又怕它乱改文件** | `cast` 内置 5 个严格只读场景（`plan` / `check` / `review` / `ask` / `scout`），由 ACP 协议写工具拦截 + `fs_guard` 执行前后快照双重兜底。 |
-| **后台跑任务像黑盒，改坏了难撤回** | 开跑前强制 `preview` 路由确认；提供 Web / IDE 扩展 / MCP App / 顶栏胶囊四端实时监控与 Diff 审阅、全局急停（`pause`）以及 `direct` 模式一键 `rollback`。 |
+| **多个 Agent 并发改同一个仓库互相打架** | 单写任务走 `direct` 模式并带跨进程写入锁与任务前 Git Checkpoint；同一仓库并发 ≥2 个写任务时自动升级为独立 `git worktree` 分支，并支持 CoW 零拷贝依赖引导与 `.env` 过滤同步。 |
+| **想找第二个模型审代码或出方案，又怕它乱改文件** | `cast` 内置 6 个严格只读场景（`plan` / `check` / `review` / `ask` / `scout` / `blast-radius`）、多席并发会诊（`--panel`）与用完即焚的沙箱红军场景（`interrogate`），由 ACP 写拦截、`fs_guard` 快照与严格沙箱隔离多重兜底。 |
+| **后台跑任务像黑盒，改坏了难撤回** | 内置工具链探测（`probe`）、验收预检硬门禁、开跑前强制 `preview`、Worker 交互提问（`needs_input` / `reply`）、四端实时监控与 Diff 审阅、全局急停（`pause`）、一键 `rollback` 及跨 Run 失败聚类诊断（`audit --runs`）。 |
 | **额度耗尽、工具碎片化、厂商锁定** | 亚秒级零启动探测本机可用工具（`discover`）；纯标准库 ACP（JSON-RPC 2.0 over stdio）覆盖 14 个内置适配器；支持额度感知路由、冷却期显式约束与本地 Python 插件扩展。 |
 
 ---
 
 ## 快速上手
 
-官方 `v1.0.0` GitHub Release 产物已预含监控面板 UI、离线 `katex.js` / `mermaid.js` 懒加载包、顶栏胶囊守护进程、IDE 扩展（`.vsix`）及跨平台安装脚本 —— **无需 `git clone`，无需 Node.js 或 pnpm**，仅需 **Python 3.11+** 即可在 macOS、Linux、Windows 上开箱即用。
+官方 `v1.5.0` GitHub Release 产物已预含监控面板 UI、离线 `katex.js` / `mermaid.js` 懒加载包、顶栏胶囊守护进程、IDE 扩展（`.vsix`）及跨平台安装脚本 —— **无需 `git clone`，无需 Node.js 或 pnpm**，仅需 **Python 3.11+** 即可在 macOS、Linux、Windows 上开箱即用。
 
 ### 方式一：让你的 AI 编程工具帮你安装（推荐）
 
@@ -101,23 +101,23 @@ curl -fsSL https://github.com/netizen7777/castrun/releases/latest/download/insta
 
 ```bash
 # macOS / Linux（建议先对照同版本 SHA256SUMS.txt 核验）
-tar -xzf castrun-v1.0.0.tar.gz && cd castrun-v1.0.0 && ./install.sh
+tar -xzf castrun-v1.5.0.tar.gz && cd castrun-v1.5.0 && ./install.sh
 ```
 
 ```powershell
 # Windows PowerShell
-Expand-Archive .\castrun-v1.0.0.zip -DestinationPath .
-cd .\castrun-v1.0.0 && .\install.ps1
+Expand-Archive .\castrun-v1.5.0.zip -DestinationPath .
+cd .\castrun-v1.5.0 && .\install.ps1
 ```
 
 #### 直接安装预含监控前端与双语包的 `.whl`
 
 ```bash
 # 使用 pip 安装全部可选依赖（MCP Server + Web 控制台）；纯零依赖 CLI 可去掉 [all]
-pip install "https://github.com/netizen7777/castrun/releases/download/v1.0.0/castrun-1.0.0-py3-none-any.whl[all]"
+pip install "https://github.com/netizen7777/castrun/releases/download/v1.5.0/castrun-1.5.0-py3-none-any.whl[all]"
 
 # 或使用 uv tool 全局隔离安装
-uv tool install "https://github.com/netizen7777/castrun/releases/download/v1.0.0/castrun-1.0.0-py3-none-any.whl[all]"
+uv tool install "https://github.com/netizen7777/castrun/releases/download/v1.5.0/castrun-1.5.0-py3-none-any.whl[all]"
 ```
 
 </details>
@@ -129,7 +129,7 @@ uv tool install "https://github.com/netizen7777/castrun/releases/download/v1.0.0
 castrun --version                                     # 查看当前版本
 
 castrun self update                                   # 升级到最新 GitHub Release
-castrun self update --version v1.0.0                  # 切换到指定 Release 版本
+castrun self update --version v1.5.0                  # 切换到指定 Release 版本
 castrun self list                                     # 查看已安装的不可变运行时快照
 castrun self rollback [release_id]                    # 原子回滚至上一版或指定快照
 
@@ -157,39 +157,52 @@ castrun self sync-skills --dry-run     # 预览同步到 Antigravity/Cursor/Clau
 castrun self sync-skills               # 安装真源至 ~/.agents/skills/castrun 并自动链接各客户端
 castrun discover                       # 亚秒级零启动探测本机可用 CLI / ACP 工具
 castrun discover --all                 # 查看全部 14 个内置适配器与默认登录方式
+castrun doctor                         # 全栈只读环境诊断（运行环境、CoW、代理、Agent 与多端版本一致性）
 ```
 
-### 2. 先试一次零风险的只读跨模型协同（`cast`）
+### 2. 先试一次零风险的跨模型审校、多席会诊或沙箱红军（`cast`）
 
-严格只读，协议层与文件系统层双重兜底，随时可以直接在任意仓库试用：
+只读场景由协议层与文件系统层双重兜底；高风险改动还可启用 `interrogate`，在用完即焚的独立临时 worktree 沙箱里实跑复现脚本，绝不污染主工作区：
 
 ```bash
 # 让另一个模型审查当前未提交改动（自动采集 diff）
 castrun cast review . --diff
 
+# 拉起多席并发会诊（自动 2 席异构，或单主力双视角盲跑兜底）
+castrun cast review . --diff --panel
+
 # 独立盲出一份技术方案（不受当前上下文锚定）
 castrun cast plan . "设计一套可靠的缓存失效策略"
+
+# 在用完即焚的独立沙箱中实跑边界复现测试（产物落盘 sandbox.patch）
+castrun cast interrogate . "针对当前未提交改动实跑边界拷问与异常路径复现"
 
 # 在同一 Worker 会话里追问（受场景 max_rounds 轮次上限保护）
 castrun cast check . "核查优雅停机时的竞态边界" --resume <run_id>
 ```
 
-### 3. 工程级拆解、预演、派发与回滚
+### 3. 工程级探测、拆解、预演、派发、问答与复盘
 
 ```bash
+# 可选：零依赖探测仓库真实的 Python / Node / Go / Rust 工具链
+castrun probe /path/to/repo
+
 # 阶段 1：只读需求拆解（产物写入仓库外的 ~/.castrun/plans/...，不污染 git status）
 castrun plan /path/to/repo "实现登录页短信验证码倒计时"
 
-# 开跑前预演路由表、隔离模式、模型档位与风险提示
+# 开跑前预演路由表、隔离模式、模型档位与验收预检硬门禁
 castrun preview ~/.castrun/plans/<ws_key>/<date>-<slug>/plan-exec.json --refresh-quota
 
 # 派发执行 DAG（长任务推荐 --detach 后台运行）
 castrun run ~/.castrun/plans/<ws_key>/<date>-<slug>/plan-exec.json --detach
 
-# 实时盯盘、审阅 Diff 与审计报告，或一键回滚 direct 模式改动
+# 实时盯盘、回复阻塞提问（needs_input）、审阅 Diff、零成本原地复验或一键回滚
 castrun watch <run_id>
+castrun reply <run_id> <task_id> --option <id>
 castrun inspect <run_id>
+castrun verify <run_id> <task_id> --cmd "pytest -q" --update-plan
 castrun rollback <run_id>
+castrun audit --runs --days 14         # 跨 Run 失败模式聚类与分层防线诊断
 ```
 
 ### 4. 打开实时监控面板、像素工作室与顶栏胶囊
@@ -223,26 +236,33 @@ flowchart LR
 
 ## 核心能力
 
-### 1. 轻量只读多模型协同（`cast`）
+### 1. 轻量跨模型协同与沙箱红军（`cast`）
 
-内置 5 个只读场景真源位于 [`castrun/scenes/`](castrun/scenes/)，可在 `~/.castrun/scenes/<id>.md` 覆写或新增自定义场景：
+内置 7 个协同场景真源位于 [`castrun/scenes/`](castrun/scenes/)，可在 `~/.castrun/scenes/<id>.md` 覆写或新增自定义场景：
 
-| 场景 | 用途 | 默认采集 Diff |
-| :--- | :--- | :---: |
-| `plan` | 独立盲出方案，避免锚定偏差 | 否 |
-| `check` | 顾问挑刺，对现有方案或文档做反向审视 | 否 |
-| `review` | 审查未提交改动或相对基线改动（`--diff [BASE]`） | 是 |
-| `ask` | 基于代码库的聚焦技术问答 | 否 |
-| `scout` | 只读代码摸底，输出 ≤3 KB 调研摘要 | 否 |
+| 场景 | 权限模式 | 用途 | 默认采集 Diff |
+| :--- | :---: | :--- | :---: |
+| `plan` | `read` | 独立盲出方案，避免锚定偏差 | 否 |
+| `check` | `read` | 顾问挑刺，对现有方案或文档做反向审视 | 否 |
+| `review` | `read` | 审查未提交改动或相对基线改动（`--diff [BASE]`） | 是 |
+| `ask` | `read` | 基于代码库的聚焦技术问答 | 否 |
+| `scout` | `read` | 只读代码摸底，输出 ≤3 KB 调研摘要 | 否 |
+| `blast-radius` | `read` | 评估跨边界爆炸半径与安全核心前提（带 L1–L5 证据层级标注） | 是 |
+| `interrogate` | `sandbox` | 用完即焚的独立 Git worktree 沙箱红军：实跑复现脚本并采集 `sandbox.patch` | 否 |
 
+* **多席并发会诊（`--panel`）**：支持 `--panel`（严守赛道隔离与模型家族边界的三层自动组盘）、`--panel lenses`（单主力双视角盲跑）或显式指定 2–4 席 `worker[:model][#lens]` 与 `cast_panels` 预设，支持单次 diff 采集、`reply.md` 落盘与 `partial` 容错。
+* **用完即焚沙箱红军（`interrogate`）**：自动把主工作区未提交改动镜像至独立临时 worktree 并启用严格沙箱引导（阻断 `.env*` 泄漏、宿主机 `node_modules` 符号链接写穿与未授权 `setup_cmd`），采集脱敏 `sandbox.patch` 后自动强删临时 worktree 与分支，保证主仓零改动。
 * **冷却期不静默换人**：目标或首选成员触发限流冷却时，默认直接报错阻断并给出备选建议，绝不偷偷换成其它模型（需显式 `--to <worker>` 或 `--force`）。
 * **持久化偏好**：通过 `castrun cast set <scene> --prefer cursor,antigravity --effort high` 按场景记住路由偏好。
 
 ### 2. 工程级 DAG 编排与动态隔离
 
 * **多工作区与多仓库原生支持**：解析 `.code-workspace`（支持 JSONC 与相对路径如 `../shared-ui/...`），显式区分 `write_repos`（可写）与 `read_repos`（只读挂载 + 事后防越界审计）。
+* **工具链探测、验收预检硬门禁与零成本复验**：`castrun probe <workspace>` 零依赖探测真实的 Python / Node.js / Go / Rust 环境并注入 `castrun plan`；`preview` / `run` / `resume-run` 遇到缺失命令或无效验收路径时以退出码 `2` 硬拦截；支持 `castrun verify` 原地修正验收命令并零成本复验，无需重跑 Worker。
 * **两段式需求拆解（`castrun plan`）**：阶段 1 只读分析目标仓库，将 `overview.md`、`task-NN-<id>.md` 与 `plan-exec.json` 落盘到仓库外的 `~/.castrun/plans/...`，保持工作区 `git status` 干净，直到你确认预演后再启动阶段 2。
-* **动态隔离升级**：单写默认走 `direct` 并记录 Git Checkpoint；同一仓库并发 ≥2 个写任务时自动升级为独立 `git worktree` 分支，并自动引导依赖与脱敏过滤后的 `.env`。
+* **动态隔离升级与 CoW 零拷贝克隆**：单写默认走 `direct` 并加跨进程写入锁与 Git Checkpoint；同一仓库并发 ≥2 个写任务时自动升级为独立 `git worktree` 分支，支持 CoW 零拷贝依赖克隆（macOS APFS `clonefile` / Linux `reflink`，兼容 monorepo）与脱敏过滤后的 `.env` 同步。
+* **Worker 交互式提问决策闭环（`needs_input` / `castrun-ask`）**：Worker（以及只读 `castrun cast --allow-ask`）遇到关键阻塞时可暂停并弹出结构化提问单而非自行瞎猜，可通过 `castrun reply`、监控面板、顶栏胶囊或 MCP `reply_task` 回复（内置禁止 Agent 代答红线）。
+* **执行加固、严格会话断链与 Token / 归档治理**：内置 Worker 连续失败 2 次熔断与 `castrun-report` Diff 交叉核验、模型能力驱动的 `effort` 自动钳制、`resume --escalate` / `--fresh` 或切换模型时的严格会话断链、前缀缓存友好型 `shared_context` 组装、Run 级 Token 用量归一化汇总，以及 `castrun archive` 历史归档与保留策略。
 * **6 大内置角色预设**（优先级：`任务单显式字段 > role 预设 > track 赛道默认`）：
 
 | 角色 ID | 中文名 | 默认档位 | 只读 | 职责 |
@@ -260,10 +280,10 @@ flowchart LR
 
 同一份 TypeScript 前端代码（[`ui/`](ui/)）驱动四端实时监控体验，并以 `~/.castrun/monitor.json` 作为唯一配置真源实时热同步：
 
-* **独立本机 Web 控制台**：`castrun console --open` —— 严格绑定 `127.0.0.1`，内置 `Host`/`Origin` 校验、写接口 `X-CSRF-Token` 防护、实时 SSE 推送、零 JS 首字节启动动画，以及 `katex.js` / `mermaid.js` 离线按需懒加载带来的百毫秒级首屏体验。
-* **IDE 编辑器页签扩展**：[`ide-extension/`](ide-extension/) —— 在 VS Code / Cursor / Antigravity / CodeBuddy 编辑器内直接打开完整监控页签，支持 URI 精准跳转定位与底部状态栏静默计数。
-* **MCP App 与宿主插件**：[`castrun/mcp_server.py`](castrun/mcp_server.py) 通过 stdio MCP 暴露 `open_monitor`、`list_runs`、`get_run_status`、`inspect_run`；独立的 CodeBuddy 插件位于 [`codebuddy-plugin/`](codebuddy-plugin/)。
-* **顶栏胶囊悬浮监控（Topbar Capsule）**：[`overlay/`](overlay/)（`castrun overlay start|stop|status|authorize-host`）—— 零依赖 Node.js CDP 守护进程，免改 `app.asar` 通过 Shadow DOM 向 Antigravity / Cursor / CodeBuddy / VS Code 顶栏注入常驻状态胶囊与 Hover 简略浮层（含迷你像素小人条与快捷暂停/终止操作），点击直达原生监控面板。
+* **独立本机 Web 控制台**：`castrun console --open` —— 严格绑定 `127.0.0.1`，内置 `Host`/`Origin` 校验、写接口 `X-CSRF-Token` 防护、实时 SSE 推送、`needs_input` 交互决策卡片、历史归档抽屉、三端版本漂移诊断（Runtime / UI / IDE 扩展）、零 JS 首字节启动动画，以及 `katex.js` / `mermaid.js` 离线按需懒加载。
+* **IDE 编辑器页签扩展**：[`ide-extension/`](ide-extension/) —— 在 VS Code / Cursor / Antigravity / CodeBuddy 编辑器内直接打开完整监控页签，支持 URI 精准跳转、按目标工作区定向创建验收会话与底部状态栏静默计数。
+* **MCP App 与宿主插件**：[`castrun/mcp_server.py`](castrun/mcp_server.py) 通过 stdio MCP 暴露 `open_monitor`、`list_runs`、`get_run_status`、`inspect_run` 与 `reply_task`；独立的 CodeBuddy 插件位于 [`codebuddy-plugin/`](codebuddy-plugin/)。
+* **顶栏胶囊悬浮监控（Topbar Capsule）**：[`overlay/`](overlay/)（`castrun overlay start|stop|status|authorize-host`）—— 零依赖 Node.js CDP 守护进程，内置四道防误挂载防线，免改 `app.asar` 通过 Shadow DOM 向 Antigravity / Cursor / CodeBuddy / VS Code 顶栏注入三层渐进式胶囊（微进度条药丸、全 5 态三段式悬停卡片，以及带 368×112 像素工作室微舞台、就地回复与跨宿主失败已读同步的点击浮层）。
 * **全栈中英双语（`zh-CN` / `en`）**：内置统一设置抽屉与 `castrun lang [auto|zh-CN|en]`（支持 `--lang` / `CASTRUN_LANG`），点击顶栏 `中` / `EN` 即可无刷新热切换，覆盖 Python CLI、监控面板、顶栏胶囊、IDE 扩展与跨平台安装脚本。
 
 <p align="center">
@@ -275,7 +295,8 @@ flowchart LR
 * **只读事后核验（`fs_guard`）**：所有只读任务与 `cast` 协作在执行前后自动采集 Git 与文件元数据快照并比对，一旦发现越界改动立刻告警阻断。
 * **ACP 写权限拦截**：只读模式下 `AcpRunner` 拦截 `session/request_permission` 中的写/执行类工具请求（`edit` / `write` / `delete` / `execute` / `shell` / `command`）并返回 `cancelled`。
 * **进程级防递归熔断**：子进程统一注入 `CASTRUN_SUBAGENT=1` 与 `CASTRUN_WORKER=1`，Worker 内部再次调用 `run` / `cast` / `scout` / `plan` / `resume` / `resume-run` 会立即拒绝并返回退出码 `5`。
-* **Git Checkpoint 回滚与全局急停**：`direct` 模式写任务前自动保存检查点，支持 `castrun rollback <run_id> [--task <id>] [--repo <name>]` 一键还原；支持 `castrun pause` / `unpause` 全局暂停所有写任务。
+* **Git Checkpoint、写入锁与全局急停**：`direct` 模式写任务自动获取跨进程仓库写入锁（可通过 `--allow-concurrent` 放行）并保存任务前检查点，支持 `castrun rollback <run_id> [--task <id>] [--repo <name>]` 一键还原；支持 `castrun pause` / `unpause` 全局暂停所有写任务。
+* **跨 Run 失败审计与环境自检**：`castrun audit --runs` 将历史 Run 的高频失败模式脱敏聚类并输出分层防线建议；`castrun doctor [--live]` 一键核验运行环境、CoW 能力、代理配置与多端版本一致性。
 * **Secret Shield 自动脱敏**：在 Web 控制台、MCP Server 与 IDE Bridge 输出链路自动识别并脱敏 API Key、私钥、Bearer Token 与敏感字段。
 * **多主脑 Origin 隔离**：不同宿主客户端的运行记录与计划按 `--origin` 分桶存放，互不干扰。
 
@@ -431,16 +452,18 @@ diff: true
 <summary><strong>完整命令行速查表</strong></summary>
 
 ```bash
-# 初始化、版本、语言与发现
+# 初始化、版本、语言、发现与诊断
 castrun --version
 castrun init [--force] [--origin <client>]
 castrun lang [auto|zh-CN|en] [--json]
 castrun workspaces [--json]
+castrun probe <workspace> [--json]
 castrun discover [--all] [--json]          # 别名：castrun workers
+castrun doctor [workspace] [--live] [--json]
 castrun models [--worker <id>] [--live]
 
 # 生命周期管理 (self)
-castrun self update [--version v1.0.0] [--archive <file>] [--core-only] [--pip-index <url>] [--release-base-url <url>]
+castrun self update [--version v1.5.0] [--archive <file>] [--core-only] [--pip-index <url>] [--release-base-url <url>]
 castrun self list [--json]
 castrun self rollback [release_id]
 castrun self sync-skills [--dry-run] [--clients <csv>] [--home <dir>]
@@ -453,26 +476,29 @@ castrun quota set cursor low               # normal | low | exhausted
 castrun quota clear
 castrun quota login
 
-# 轻量只读协同 (cast)
+# 轻量跨模型协同与沙箱红军 (cast)
 castrun cast show [--me <worker>] [--cwd <dir>]
-castrun cast <plan|check|review|ask|scout> <workspace> [prompt_or_file] [--to <worker>] [--diff [BASE]] [--resume <run_id>]
+castrun cast <plan|check|review|ask|scout|blast-radius|interrogate> <workspace> [prompt_or_file] [--to <worker>] [--panel [lenses|seats]] [--diff [BASE]] [--resume <run_id>] [--allow-ask]
 castrun cast set <scene> --prefer <w1,w2> --effort <low|medium|high>
 castrun cast reset [scene]
 
-# 工程调度与恢复
+# 工程调度、交互问答、复验与归档恢复
 castrun plan <workspace> "<需求描述>" [--dry-run] [--detach]
-castrun preview <plan.json> [--refresh-quota] [--strict]
-castrun run <plan.json> [--detach] [--run-id <id>]
-castrun list [--limit 20]
+castrun preview <plan.json> [--refresh-quota] [--probe] [--strict]
+castrun run <plan.json> [--detach] [--run-id <id>] [--ignore-preflight] [--allow-concurrent] [--trust-repo-hooks]
+castrun list [--limit 20] [--archived]
 castrun watch <run_id>
 castrun status <run_id>
 castrun inspect <run_id> [--task <task_id>]
 castrun handoff <run_id>
-castrun resume <run_id> <task_id> --prompt "..." [--escalate]
+castrun reply <run_id> [task_id] [answer] [--option <id>] [--answer "..."] [--escalate] [--abort] [--detach]
+castrun verify <run_id> <task_id> [--cmd "..."] [--update-plan]
+castrun resume <run_id> <task_id> --prompt "..." [--escalate] [--fresh]
 castrun resume-run <run_id> [--detach]
 castrun merge <run_id>
 castrun cleanup <run_id>
 castrun rollback <run_id> [--task <id>] [--repo <name>]
+castrun archive <scan|run|list|restore|purge> [...]
 
 # 急停控制、本地控制台、顶栏胶囊与审计
 castrun pause [--reason "..."]
@@ -483,6 +509,7 @@ castrun overlay stop
 castrun overlay status [--json]
 castrun overlay authorize-host <antigravity_desktop|antigravity_ide|cursor|codebuddy|vscode>
 castrun audit [conversation_id]
+castrun audit --runs [--days 14] [--limit 50] [--workspace <ws>] [--all-origins]
 ```
 
 </details>

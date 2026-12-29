@@ -4,7 +4,7 @@
 
 ## 1. 覆写或新增场景（`~/.castrun/scenes/<id>.md`）
 
-内置场景位于 `castrun/scenes/`（`plan`、`check`、`review`、`ask`、`scout`）。在 `~/.castrun/scenes/<id>.md` 放置同名或新 `<id>.md` 即可覆写或新增场景。
+内置场景位于 `castrun/scenes/`（只读：`plan`、`check`、`review`、`ask`、`scout`、`blast-radius`；沙箱红军：`interrogate`）。在 `~/.castrun/scenes/<id>.md` 放置同名或新 `<id>.md` 即可覆写或新增场景。
 
 ### 文件格式
 
@@ -31,9 +31,14 @@ after: 拿到审计意见后，主控必须逐条回源码核实复现路径，�
 ```
 
 要点：
-- `access` 在 `cast` 引擎中**必须为 `read`**（非 `read` 会在执行前被拒绝）；
-- `=== 再来一轮 ===` 为可选分隔符：之前为首轮提示词，之后用于 `cast <scene> ... --resume <run_id>` 多轮追问；
-- `diff: true` 会默认采集未提交改动（或配合 `--diff [BASE]`）；
+- `access` 在 `cast` 引擎中仅允许 `read`（严格只读）或 `sandbox`（用完即焚 Git worktree 沙箱红军，如内置 `interrogate`）；其他取值（如 `write`）会在执行前被拒绝（`exit_code=2`）；
+- `access: sandbox` 场景的核心边界：
+  - 目标目录必须为有效 Git 仓库且至少有一次 `HEAD` 提交（绝不降级到原工作区可写执行）；
+  - 自动安全镜像主工作区未提交改动到临时 worktree（跳过 `.env*` 非示例文件、符号链接及超限文件）并打基线提交，隔离用户改动与红军临时复现代码；
+  - 红军临时改动经自动脱敏后仅落盘至 `tasks/<task_id>/sandbox.patch`（同步保存 `reply.md`），退出时无论成功或异常均强制销毁临时 worktree 与临时分支，并校验原始工作区零改动；
+  - 干净工作区下须显式提供拷问任务文本/文件或 `--diff <BASE>`；不支持 `--resume` 续聊与 `--panel` 多席会诊；
+- `=== 再来一轮 ===` 为可选分隔符：之前为首轮提示词，之后用于 `cast <scene> ... --resume <run_id>` 多轮追问（仅 `access: read` 场景支持）；
+- `diff: true` 会默认采集未提交改动（或配合 `--diff [BASE]`）；`access: sandbox` 在 `diff: false` 时会自动探测并附带未提交改动；
 - `after` 会在输出末尾作为「主控核实指引」提醒主控复核。
 
 ## 2. 接入自定义 Agent（`~/.castrun/agents.json`）

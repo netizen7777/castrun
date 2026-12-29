@@ -14,7 +14,9 @@ from .i18n import t
 
 FOLLOWUP_SEPARATOR = "=== 再来一轮 ==="
 BUILTIN_SCENES_DIR = Path(__file__).resolve().parent / "scenes"
-BUILTIN_SCENE_IDS: frozenset[str] = frozenset({"ask", "blast-radius", "check", "plan", "review", "scout"})
+BUILTIN_SCENE_IDS: frozenset[str] = frozenset(
+    {"ask", "blast-radius", "check", "interrogate", "plan", "review", "scout"}
+)
 _LOCALIZABLE_SCENE_FIELDS: frozenset[str] = frozenset({"name", "say", "gist", "when", "after"})
 
 

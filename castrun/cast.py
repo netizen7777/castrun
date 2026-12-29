@@ -1,22 +1,27 @@
-"""Lightweight read-only multi-agent cognitive collaboration engine (`cast`)."""
+"""Lightweight read-only and disposable-sandbox multi-agent collaboration engine (`cast`)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import os
 import re
 import secrets
+import shutil
+import stat
+import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import security
+from . import platform_utils, security
 from .ask_protocol import build_ask_prompt_section, parse_castrun_ask
 from .config import clamp_effort_for_model, is_isolated_track, load_config
-from .diff_collector import CollectedDiff, collect_uncommitted_diff
+from .diff_collector import CollectedDiff, _truncate_with_notice, collect_uncommitted_diff
 from .engine import _collect_external_context_dirs, _watchdog_for
 from .fs_guard import DirSnapshot, capture_snapshot, diff_snapshot
 from .i18n import get_runtime_lang, t
@@ -44,6 +49,7 @@ from .runners.base import ProcessResult, RunContext, execute_process
 from .scenes import SceneSpec, get_scene, load_scenes, localized_scene_field
 from .store import RunStore, utc_now_iso
 from .workspace import resolve_target, resolve_track
+from .worktree import WorktreeManager, collect_diff_and_audit
 
 _EFFORT_TO_PROFILE: dict[str, str] = {
     "low": "fast",
@@ -55,6 +61,11 @@ _EFFORT_TO_PROFILE: dict[str, str] = {
     "max": "strong",
     "xhigh": "strong",
 }
+
+SANDBOX_MIRROR_MAX_FILE_BYTES = 10 * 1024 * 1024
+SANDBOX_PATCH_MAX_BYTES = 256_000
+_SANDBOX_PATCH_REDACT_CAP_BYTES = 2_000_000
+_ALLOWED_CAST_ACCESS: frozenset[str] = frozenset({"read", "sandbox"})
 
 PANEL_MIN_MEMBERS = 2
 PANEL_MAX_MEMBERS = 4
@@ -515,13 +526,19 @@ def format_cast_show(
         except CastError:
             default_member = t("cast.show.member_unavailable")
 
-        diff_label = t("cast.show.diff_on") if spec.diff else t("cast.show.diff_off")
+        is_sandbox_scene = spec.access == "sandbox"
+        if is_sandbox_scene and not spec.diff:
+            diff_label = t("cast.show.sandbox_diff_auto")
+        else:
+            diff_label = t("cast.show.diff_on") if spec.diff else t("cast.show.diff_off")
         meta_str = t(
             "cast.show.scene_meta",
             effort=spec.effort,
             rounds=spec.max_rounds,
             diff=diff_label,
         )
+        if is_sandbox_scene:
+            meta_str = f"{meta_str} / {t('cast.show.sandbox')}"
         if spec.models:
             models_brief = ", ".join(f"{k}:{v}" for k, v in spec.models.items())
             prefer_str = f"{prefer_str} (models: {models_brief})"
@@ -529,7 +546,7 @@ def format_cast_show(
             f"| {no_str} | `{spec.id}` | {scene_name} | {usage} | {default_member} | {prefer_str} | {meta_str} |"
         )
 
-    lines.extend(["", t("cast.show.panel_hint")])
+    lines.extend(["", t("cast.show.panel_hint"), t("cast.show.sandbox_hint")])
     return "\n".join(lines)
 
 
@@ -687,6 +704,498 @@ def _diff_snapshots(snaps: Sequence[DirSnapshot]) -> list[str]:
     return sorted(touched)
 
 
+def _run_sandbox_git(
+    repo_path: Path | str,
+    args: Sequence[str],
+) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-c", "core.quotePath=false", "-C", str(repo_path), *args],
+        capture_output=True,
+        check=False,
+    )
+
+
+def _decode_git_bytes(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace")
+
+
+def _is_secret_env_filename(name: str) -> bool:
+    low = name.lower()
+    return low.startswith(".env") and not low.endswith((".example", ".sample", ".template"))
+
+
+def _prune_empty_parents(start_dir: Path, stop_root: Path) -> None:
+    cur = start_dir
+    while cur != stop_root and cur.is_relative_to(stop_root):
+        try:
+            cur.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def _resolve_sandbox_git_root(primary_dir: Path | str) -> Path:
+    """Validate that *primary_dir* lies in a Git work tree with a valid HEAD commit."""
+    raw_display = str(primary_dir)
+    try:
+        repo_dir = Path(primary_dir).expanduser().resolve()
+    except OSError as exc:
+        raise CastError(
+            t("cast.error.sandbox_requires_git", target=raw_display),
+            exit_code=2,
+        ) from exc
+
+    if not repo_dir.is_dir():
+        raise CastError(
+            t("cast.error.sandbox_requires_git", target=raw_display),
+            exit_code=2,
+        )
+
+    inside = _run_sandbox_git(repo_dir, ["rev-parse", "--is-inside-work-tree"])
+    if inside.returncode != 0 or _decode_git_bytes(inside.stdout).strip().lower() != "true":
+        raise CastError(
+            t("cast.error.sandbox_requires_git", target=raw_display),
+            exit_code=2,
+        )
+
+    top_res = _run_sandbox_git(repo_dir, ["rev-parse", "--show-toplevel"])
+    top_raw = _decode_git_bytes(top_res.stdout).strip()
+    if top_res.returncode != 0 or not top_raw:
+        raise CastError(
+            t("cast.error.sandbox_requires_git", target=raw_display),
+            exit_code=2,
+        )
+
+    head_res = _run_sandbox_git(repo_dir, ["rev-parse", "--verify", "HEAD^{commit}"])
+    if head_res.returncode != 0:
+        raise CastError(
+            t("cast.error.sandbox_requires_git", target=raw_display),
+            exit_code=2,
+        )
+
+    return security.assert_safe_path(Path(top_raw).resolve())
+
+
+def _mirror_working_tree_to_sandbox(
+    src_repo: Path | str,
+    dst_worktree: Path | str,
+    *,
+    max_file_bytes: int = SANDBOX_MIRROR_MAX_FILE_BYTES,
+) -> tuple[list[str], list[str]]:
+    """Safely mirror uncommitted working-tree changes from *src_repo* into *dst_worktree*.
+
+    Skips `.git`, path traversal, symlinks/directory links, non-example `.env*` files,
+    sensitive path escapes, non-regular files, and files exceeding *max_file_bytes*.
+    Returns `(mirrored_files, mirrored_skipped)`.
+    """
+    src_root = security.assert_safe_path(Path(src_repo).expanduser().resolve())
+    dst_root = security.assert_safe_path(Path(dst_worktree).expanduser().resolve())
+
+    status_res = _run_sandbox_git(src_root, ["status", "--porcelain=v1", "-z", "-uall"])
+    if status_res.returncode != 0:
+        err = _decode_git_bytes(status_res.stderr).strip() or "git status failed"
+        raise CastError(t("cast.error.sandbox_init_failed", error=err), exit_code=1)
+
+    tokens = status_res.stdout.split(b"\x00")
+    if tokens and tokens[-1] == b"":
+        tokens = tokens[:-1]
+
+    mirrored: list[str] = []
+    mirrored_seen: set[str] = set()
+    skipped: list[str] = []
+    skipped_seen: set[str] = set()
+
+    def _record_mirrored(rel: str) -> None:
+        if rel and rel not in mirrored_seen:
+            mirrored_seen.add(rel)
+            mirrored.append(rel)
+
+    def _record_skipped(rel: str) -> None:
+        if rel and rel not in skipped_seen:
+            skipped_seen.add(rel)
+            skipped.append(rel)
+
+    # Parse porcelain=v1 -z tokens: `XY SP <path>` (or `XY SP <new_path>\0<orig_path>` for R/C).
+    raw_ops: list[tuple[str, str, str | None]] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        raw_tok = tokens[i]
+        i += 1
+        try:
+            rec = raw_tok.decode("utf-8")
+        except UnicodeDecodeError:
+            _record_skipped(raw_tok[3:].decode("utf-8", errors="replace") or "<non-utf8>")
+            if (
+                len(raw_tok) >= 3
+                and raw_tok[2:3] == b" "
+                and (b"R" in raw_tok[:2] or b"C" in raw_tok[:2])
+                and i < n
+            ):
+                orig_tok = tokens[i]
+                i += 1
+                _record_skipped(orig_tok.decode("utf-8", errors="replace") or "<non-utf8>")
+            continue
+        if len(rec) < 4 or rec[2] != " ":
+            continue
+        xy = rec[:2]
+        path1 = rec[3:]
+        if ("R" in xy or "C" in xy) and i < n:
+            orig_tok = tokens[i]
+            i += 1
+            try:
+                orig_path = orig_tok.decode("utf-8")
+            except UnicodeDecodeError:
+                _record_skipped(orig_tok.decode("utf-8", errors="replace") or "<non-utf8>")
+                orig_path = ""
+            if orig_path and "R" in xy:
+                raw_ops.append(("rename_src", orig_path, path1))
+        raw_ops.append(("sync", path1, None))
+
+    def _validate_rel_pair(raw_rel: str) -> tuple[str, Path, Path] | None:
+        if (
+            not raw_rel
+            or "\x00" in raw_rel
+            or raw_rel.startswith(("/", "\\"))
+        ):
+            _record_skipped(raw_rel or "<empty>")
+            return None
+        norm_rel = raw_rel.rstrip("/")
+        if not norm_rel or Path(norm_rel).is_absolute():
+            _record_skipped(raw_rel)
+            return None
+        rel_parts = Path(norm_rel).parts
+        if not rel_parts or any(part in ("", ".", "..", ".git") for part in rel_parts):
+            _record_skipped(norm_rel)
+            return None
+        if _is_secret_env_filename(rel_parts[-1]):
+            _record_skipped(norm_rel)
+            return None
+
+        cur_src = src_root
+        cur_dst = dst_root
+        last_idx = len(rel_parts) - 1
+        for idx, part in enumerate(rel_parts):
+            cur_src = cur_src / part
+            cur_dst = cur_dst / part
+            try:
+                if cur_src.is_symlink() or platform_utils.is_dir_link(cur_src):
+                    _record_skipped(norm_rel)
+                    return None
+                if idx < last_idx and (
+                    cur_dst.is_symlink() or platform_utils.is_dir_link(cur_dst)
+                ):
+                    _record_skipped(norm_rel)
+                    return None
+            except OSError:
+                _record_skipped(norm_rel)
+                return None
+
+        try:
+            safe_src = security.assert_safe_path(
+                security.ensure_within_dir(src_root, cur_src, label="sandbox_mirror_src")
+            )
+            safe_dst_parent = security.assert_safe_path(
+                security.ensure_within_dir(
+                    dst_root,
+                    cur_dst.parent,
+                    label="sandbox_mirror_dst",
+                    allow_same=True,
+                )
+            )
+            safe_dst = safe_dst_parent / rel_parts[-1]
+        except (security.UnsafePathError, OSError):
+            _record_skipped(norm_rel)
+            return None
+
+        return Path(*rel_parts).as_posix(), safe_src, safe_dst
+
+    for op, raw_rel, rename_dst in raw_ops:
+        validated = _validate_rel_pair(raw_rel)
+        if validated is None:
+            continue
+        norm_rel, safe_src, safe_dst = validated
+
+        if op == "rename_src":
+            case_only_rename = bool(
+                rename_dst
+                and rename_dst != raw_rel
+                and rename_dst.casefold() == raw_rel.casefold()
+            )
+            if not os.path.lexists(safe_src) or case_only_rename:
+                if safe_dst.is_symlink() or safe_dst.is_file():
+                    if not safe_dst.is_symlink():
+                        with contextlib.suppress(OSError):
+                            os.chmod(safe_dst, 0o600)
+                    safe_dst.unlink(missing_ok=True)
+                    _prune_empty_parents(safe_dst.parent, dst_root)
+                    _record_mirrored(norm_rel)
+            continue
+
+        if not os.path.lexists(safe_src):
+            if safe_dst.is_symlink() or safe_dst.is_file():
+                if not safe_dst.is_symlink():
+                    with contextlib.suppress(OSError):
+                        os.chmod(safe_dst, 0o600)
+                safe_dst.unlink(missing_ok=True)
+                _prune_empty_parents(safe_dst.parent, dst_root)
+                _record_mirrored(norm_rel)
+            elif safe_dst.is_dir() and not platform_utils.is_dir_link(safe_dst):
+                shutil.rmtree(safe_dst)
+                _prune_empty_parents(safe_dst.parent, dst_root)
+                _record_mirrored(norm_rel)
+            continue
+
+        try:
+            st = safe_src.stat(follow_symlinks=False)
+        except OSError:
+            _record_skipped(norm_rel)
+            continue
+
+        if not stat.S_ISREG(st.st_mode):
+            _record_skipped(norm_rel)
+            continue
+
+        if st.st_size > max_file_bytes:
+            _record_skipped(norm_rel)
+            continue
+
+        if safe_dst.is_symlink():
+            safe_dst.unlink(missing_ok=True)
+        elif platform_utils.is_dir_link(safe_dst):
+            os.rmdir(safe_dst)
+        elif safe_dst.exists() and safe_dst.is_dir():
+            shutil.rmtree(safe_dst)
+        elif os.path.lexists(safe_dst):
+            with contextlib.suppress(OSError):
+                os.chmod(safe_dst, 0o600)
+            safe_dst.unlink(missing_ok=True)
+
+        anc = safe_dst.parent
+        anc_chain: list[Path] = []
+        while anc != dst_root and anc.is_relative_to(dst_root):
+            anc_chain.append(anc)
+            anc = anc.parent
+        for parent_node in reversed(anc_chain):
+            if parent_node.is_symlink() or parent_node.is_file():
+                if not parent_node.is_symlink():
+                    with contextlib.suppress(OSError):
+                        os.chmod(parent_node, 0o600)
+                parent_node.unlink(missing_ok=True)
+
+        safe_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(safe_src, safe_dst, follow_symlinks=False)
+        _record_mirrored(norm_rel)
+
+    return mirrored, skipped
+
+
+def _commit_sandbox_baseline(worktree_path: Path | str) -> str:
+    """Stage mirrored changes in *worktree_path* and create an isolated baseline commit."""
+    wt = security.assert_safe_path(Path(worktree_path).expanduser().resolve())
+    add_res = _run_sandbox_git(wt, ["add", "-A"])
+    if add_res.returncode != 0:
+        err = _decode_git_bytes(add_res.stderr).strip() or "git add -A failed"
+        raise CastError(t("cast.error.sandbox_init_failed", error=err), exit_code=1)
+
+    commit_res = _run_sandbox_git(
+        wt,
+        [
+            "-c",
+            "user.name=castrun-sandbox",
+            "-c",
+            "user.email=sandbox@castrun.local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-verify",
+            "--allow-empty",
+            "-m",
+            "castrun-sandbox-baseline",
+        ],
+    )
+    if commit_res.returncode != 0:
+        err = (
+            _decode_git_bytes(commit_res.stderr).strip()
+            or _decode_git_bytes(commit_res.stdout).strip()
+            or "git commit baseline failed"
+        )
+        raise CastError(t("cast.error.sandbox_init_failed", error=err), exit_code=1)
+
+    head_res = _run_sandbox_git(wt, ["rev-parse", "HEAD"])
+    base_head = _decode_git_bytes(head_res.stdout).strip()
+    if head_res.returncode != 0 or not base_head:
+        err = _decode_git_bytes(head_res.stderr).strip() or "git rev-parse HEAD failed"
+        raise CastError(t("cast.error.sandbox_init_failed", error=err), exit_code=1)
+    return base_head
+
+
+def _commit_post_bootstrap_tracked_changes(
+    worktree_path: Path | str,
+    current_base_head: str,
+) -> str:
+    """Stage tracked modifications introduced by bootstrap (`git add -u`) and advance baseline."""
+    wt = security.assert_safe_path(Path(worktree_path).expanduser().resolve())
+    add_res = _run_sandbox_git(wt, ["add", "-u"])
+    if add_res.returncode != 0:
+        err = _decode_git_bytes(add_res.stderr).strip() or "git add -u failed"
+        raise CastError(t("cast.error.sandbox_init_failed", error=err), exit_code=1)
+
+    cached_diff = _run_sandbox_git(wt, ["diff", "--cached", "--quiet"])
+    if cached_diff.returncode == 0:
+        return current_base_head
+    if cached_diff.returncode != 1:
+        err = _decode_git_bytes(cached_diff.stderr).strip() or "git diff --cached failed"
+        raise CastError(t("cast.error.sandbox_init_failed", error=err), exit_code=1)
+
+    commit_res = _run_sandbox_git(
+        wt,
+        [
+            "-c",
+            "user.name=castrun-sandbox",
+            "-c",
+            "user.email=sandbox@castrun.local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-verify",
+            "-m",
+            "castrun-sandbox-post-bootstrap",
+        ],
+    )
+    if commit_res.returncode != 0:
+        err = (
+            _decode_git_bytes(commit_res.stderr).strip()
+            or _decode_git_bytes(commit_res.stdout).strip()
+            or "git commit post-bootstrap baseline failed"
+        )
+        raise CastError(t("cast.error.sandbox_init_failed", error=err), exit_code=1)
+
+    head_res = _run_sandbox_git(wt, ["rev-parse", "HEAD"])
+    new_head = _decode_git_bytes(head_res.stdout).strip()
+    if head_res.returncode != 0 or not new_head:
+        err = _decode_git_bytes(head_res.stderr).strip() or "git rev-parse HEAD failed"
+        raise CastError(t("cast.error.sandbox_init_failed", error=err), exit_code=1)
+    return new_head
+
+
+def _hash_worktree_untracked_entry(worktree_root: Path, rel_path: str) -> str | None:
+    cand = worktree_root / rel_path
+    try:
+        st = cand.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target = os.readlink(cand)
+        except OSError:
+            return None
+        digest = hashlib.sha256(b"symlink\x00" + os.fsencode(target)).hexdigest()
+        return f"symlink:{digest}"
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    try:
+        with cand.open("rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        return f"file:{digest}"
+    except OSError:
+        return None
+
+
+def _snapshot_untracked_hashes(worktree_path: Path) -> dict[str, str]:
+    ls_res = _run_sandbox_git(
+        worktree_path,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    if ls_res.returncode != 0:
+        return {}
+    hashes: dict[str, str] = {}
+    for raw_tok in ls_res.stdout.split(b"\x00"):
+        if not raw_tok:
+            continue
+        try:
+            rel = raw_tok.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        digest = _hash_worktree_untracked_entry(worktree_path, rel)
+        if digest is not None:
+            hashes[rel] = digest
+    return hashes
+
+
+def _sanitize_and_truncate_sandbox_patch(
+    raw_patch: str,
+    *,
+    max_bytes: int = SANDBOX_PATCH_MAX_BYTES,
+) -> str:
+    """Redact secrets from sandbox diff and enforce UTF-8-safe byte cap."""
+    if not raw_patch or not raw_patch.strip():
+        return ""
+    pre_cap = max(_SANDBOX_PATCH_REDACT_CAP_BYTES, max_bytes * 4)
+    raw_bytes = raw_patch.encode("utf-8")
+    capped_input = (
+        raw_bytes[:pre_cap].decode("utf-8", errors="ignore")
+        if len(raw_bytes) > pre_cap
+        else raw_patch
+    )
+    redacted = security.redact_secrets(capped_input)
+    notice = f"\n... [truncated sandbox.patch: exceeded {max_bytes} bytes]\n"
+    return _truncate_with_notice(redacted, max_bytes, notice)
+
+
+def format_cast_sandbox_summary(sandbox: Mapping[str, Any]) -> str:
+    """Format a localized human-readable summary block for a sandbox cast run."""
+    if not sandbox or not sandbox.get("enabled"):
+        return ""
+    mirrored_files = list(sandbox.get("mirrored_files") or [])
+    mirrored_skipped = list(sandbox.get("mirrored_skipped") or [])
+    changed_files = list(sandbox.get("sandbox_changed_files") or [])
+    cleanup_errors = [str(e) for e in (sandbox.get("cleanup_errors") or []) if str(e).strip()]
+    diff_error = str(sandbox.get("diff_error") or "").strip()
+
+    skipped_note = ""
+    if mirrored_skipped:
+        skipped_note = t(
+            "cli.cast.sandbox.mirrored_skipped_note",
+            skipped=len(mirrored_skipped),
+            files=", ".join(mirrored_skipped),
+        )
+
+    lines: list[str] = [
+        t("cli.cast.sandbox.header"),
+        t(
+            "cli.cast.sandbox.mirrored",
+            count=len(mirrored_files),
+            skipped_note=skipped_note,
+        ),
+    ]
+    if changed_files:
+        lines.append(
+            t(
+                "cli.cast.sandbox.changed_files",
+                count=len(changed_files),
+                files=", ".join(changed_files),
+            )
+        )
+    else:
+        lines.append(t("cli.cast.sandbox.changed_none"))
+
+    if diff_error:
+        lines.append(t("cli.cast.sandbox.diff_error_warning", error=diff_error))
+
+    if sandbox.get("sandbox_patch_path"):
+        lines.append(t("cli.cast.sandbox.patch_path", path=sandbox["sandbox_patch_path"]))
+    if sandbox.get("reply_path"):
+        lines.append(t("cli.cast.sandbox.reply_path", path=sandbox["reply_path"]))
+
+    if sandbox.get("cleaned_up") and not cleanup_errors:
+        lines.append(t("cli.cast.sandbox.cleaned_up"))
+    else:
+        err_text = "; ".join(cleanup_errors) if cleanup_errors else t("cli.common.none")
+        lines.append(t("cli.cast.sandbox.cleanup_warning", errors=err_text))
+    return "\n".join(lines)
+
+
 def run_cast(
     scene_id: str,
     target: str,
@@ -706,7 +1215,7 @@ def run_cast(
     origin: str | None = None,
     home_override: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Execute a lightweight read-only cognitive collaboration scene."""
+    """Execute a lightweight read-only or disposable-sandbox collaboration scene."""
     del allow_dirty  # Accepted for CLI/API forward-compatibility; fs_guard tracks delta cleanly.
 
     try:
@@ -718,10 +1227,17 @@ def run_cast(
             exit_code=2,
         ) from exc
 
-    # D2: Cast is strictly read-only. Any write/mutating scene must go through plan.json + preview.
-    if scene.access != "read":
+    # D2: Cast allows strictly read-only or disposable worktree sandbox scenes; mutating scenes use plan.json + preview.
+    if scene.access not in _ALLOWED_CAST_ACCESS:
         raise CastError(
             t("cast.error.read_only_scene_required", scene=scene.id, access=repr(scene.access)),
+            exit_code=2,
+        )
+    is_sandbox = scene.access == "sandbox"
+
+    if is_sandbox and resume_ref is not None:
+        raise CastError(
+            t("cast.error.sandbox_no_resume", scene=scene.id),
             exit_code=2,
         )
 
@@ -733,13 +1249,43 @@ def run_cast(
     ws_info = resolve_target(target, config)
     if not ws_info.repos:
         raise CastError(t("cast.error.empty_workspace", target=target), exit_code=2)
+    if is_sandbox and len(ws_info.repos) > 1:
+        raise CastError(
+            t("cast.error.sandbox_single_repo_only", scene=scene.id, count=len(ws_info.repos)),
+            exit_code=2,
+        )
 
     primary_dir = ws_info.repos[0].path
     read_dirs = [r.path for r in ws_info.repos if r.path != primary_dir]
-    probe_task = TaskSpec(id=scene.id, prompt="", workspace=target, read_only=True)
+    sandbox_git_root: Path | None = None
+    if is_sandbox:
+        sandbox_git_root = _resolve_sandbox_git_root(primary_dir)
+
+    probe_task = TaskSpec(id=scene.id, prompt="", workspace=target, read_only=not is_sandbox)
     track_name, track_reason = resolve_track(probe_task, ws_info, list(ws_info.repos), config)
 
-    task_text = _load_task_text(task_text_or_file)
+    explicit_task_text = _load_task_text(task_text_or_file)
+    explicit_diff = diff_ref is not None and diff_ref is not False
+    probed_sandbox_diff: CollectedDiff | None = None
+    if is_sandbox and not explicit_diff and not scene.diff:
+        probed_sandbox_diff = _collect_workspace_diff(
+            [primary_dir],
+            base_ref=None,
+        )
+        has_probed_changes = bool(
+            probed_sandbox_diff.changed_files
+            or probed_sandbox_diff.untracked_files
+            or probed_sandbox_diff.skipped_binary
+        )
+        if not has_probed_changes:
+            if not explicit_task_text:
+                raise CastError(
+                    t("cast.error.sandbox_needs_changes_or_task", scene=scene.id),
+                    exit_code=2,
+                )
+            probed_sandbox_diff = None
+
+    task_text = explicit_task_text
     if not task_text and scene.task_hint:
         task_text = scene.task_hint
 
@@ -847,13 +1393,14 @@ def run_cast(
         ):
             resume_session_id = None
 
-    # Diff collection if scene requires diff or --diff was specified.
-    want_diff = bool(scene.diff) or (diff_ref is not None and diff_ref is not False)
-    collected_diff: CollectedDiff | None = None
+    # Diff collection: explicit --diff / scene.diff=true forces collection; sandbox auto-attaches dirty diff.
+    want_diff = bool(scene.diff) or explicit_diff
+    collected_diff: CollectedDiff | None = probed_sandbox_diff
     if want_diff:
         base_ref = diff_ref.strip() if isinstance(diff_ref, str) and diff_ref.strip() else None
+        diff_repo_dirs = [primary_dir] if is_sandbox else [r.path for r in ws_info.repos]
         collected_diff = _collect_workspace_diff(
-            [r.path for r in ws_info.repos],
+            diff_repo_dirs,
             base_ref=base_ref,
         )
         if (
@@ -868,7 +1415,43 @@ def run_cast(
     else:
         scene_body = scene.first_prompt
 
-    ctx_files = [str(f) for f in (context_files or []) if str(f).strip()]
+    primary_resolved = Path(primary_dir).expanduser().resolve()
+    sandbox_exec_base: Path | None = None
+    if is_sandbox and sandbox_git_root is not None:
+        if (
+            primary_resolved.is_dir()
+            and (
+                primary_resolved == sandbox_git_root
+                or primary_resolved.is_relative_to(sandbox_git_root)
+            )
+        ):
+            sandbox_exec_base = primary_resolved
+        else:
+            sandbox_exec_base = sandbox_git_root
+
+    raw_ctx_files = [str(f) for f in (context_files or []) if str(f).strip()]
+    ctx_files: list[str] = []
+    for raw_cf in raw_ctx_files:
+        if is_sandbox and sandbox_git_root is not None and sandbox_exec_base is not None:
+            cand = Path(raw_cf).expanduser()
+            if cand.is_absolute():
+                resolved_cf = security.assert_safe_path(cand)
+                if resolved_cf == sandbox_exec_base:
+                    ctx_files.append(".")
+                    continue
+                if resolved_cf.is_relative_to(sandbox_exec_base):
+                    ctx_files.append(resolved_cf.relative_to(sandbox_exec_base).as_posix())
+                    continue
+                if (
+                    resolved_cf == sandbox_git_root
+                    or resolved_cf.is_relative_to(sandbox_git_root)
+                ):
+                    ctx_files.append(
+                        Path(os.path.relpath(resolved_cf, sandbox_exec_base)).as_posix()
+                    )
+                    continue
+        ctx_files.append(raw_cf)
+
     full_prompt = _compose_cast_prompt(
         scene_body=scene_body,
         task_text=task_text,
@@ -879,23 +1462,28 @@ def run_cast(
     run_id = make_cast_run_id(scene.id)
     task_id = scene.id
     role_name = scene.id if scene.id in (config.get("roles") or {}) else None
-    effective_allow_ask = bool(allow_ask)
+    effective_allow_ask = bool(allow_ask) and not is_sandbox
     prev_ask_count = int(prev_res.ask_count) if prev_res is not None else 0
     prev_ask_history = list(prev_res.ask_history) if prev_res is not None else []
+    isolation_mode = "worktree" if is_sandbox else "direct"
+    write_repo_names = [ws_info.repos[0].name] if is_sandbox else []
+    read_repo_names = (
+        [r.name for r in ws_info.repos[1:]] if is_sandbox else [r.name for r in ws_info.repos]
+    )
     task_spec = TaskSpec(
         id=task_id,
         prompt=task_text,
         workspace=target,
-        write_repos=[],
-        read_repos=[r.name for r in ws_info.repos],
+        write_repos=write_repo_names,
+        read_repos=read_repo_names,
         worker=selected_worker,
         model=effective_model,
         track=track_name,
         role=role_name,
-        isolation="direct",
+        isolation=isolation_mode,
         context_files=ctx_files,
         timeout_seconds=timeout_seconds,
-        read_only=True,
+        read_only=not is_sandbox,
         allow_fallback=False,
         effort=effective_effort,
         allow_ask=effective_allow_ask,
@@ -917,12 +1505,12 @@ def run_cast(
         worker=selected_worker,
         model=effective_model,
         agy_pool=classify_agy_pool(effective_model) if selected_worker == "antigravity" else None,
-        isolation="direct",
+        isolation=isolation_mode,
         reason=t("cast.route.reason_sep").join(route_reason_parts),
         workspace_path=ws_info.workspace_file or primary_dir,
         primary_repo=primary_dir,
-        write_repos=[],
-        read_repos=[r.name for r in ws_info.repos],
+        write_repos=write_repo_names,
+        read_repos=read_repo_names,
         role=role_name,
     )
 
@@ -950,11 +1538,6 @@ def run_cast(
         },
     )
 
-    add_dirs = list(read_dirs)
-    for ext_dir in _collect_external_context_dirs(ctx_files, [primary_dir, *add_dirs]):
-        if ext_dir not in add_dirs:
-            add_dirs.append(ext_dir)
-
     runner = get_runner(selected_worker, home_override=home_override)
     first_to, idle_to = _watchdog_for(selected_worker, config)
     first_task_line = ""
@@ -964,38 +1547,273 @@ def run_cast(
             first_task_line = " ".join(_cleaned.split())
             break
     cast_title = f"{scene.id}: {first_task_line}" if first_task_line else scene.id
-    ctx = RunContext(
-        task_id=task_id,
-        prompt=full_prompt,
-        primary_dir=primary_dir,
-        add_dirs=add_dirs,
-        model=effective_model,
-        timeout_seconds=max(10, int(timeout_seconds)),
-        read_only=True,
-        enable_mcp=False,
-        effort=effective_effort,
-        first_activity_timeout=first_to,
-        idle_timeout=idle_to,
-        system_prefix="",
-        title=cast_title,
-    )
 
-    snapshots = _capture_snapshots([primary_dir, *read_dirs])
+    guard_dirs = (
+        [str(sandbox_git_root), primary_dir, *read_dirs]
+        if (is_sandbox and sandbox_git_root is not None)
+        else [primary_dir, *read_dirs]
+    )
+    snapshots = _capture_snapshots(guard_dirs)
 
     proc_res: ProcessResult | None = None
     exec_exc: Exception | None = None
-    try:
-        proc_res = asyncio.run(
-            execute_process(
-                runner,
-                ctx,
-                tdir / "events.jsonl",
-                tdir / "stderr.log",
-                resume_session_id=resume_session_id,
+    mirrored_files: list[str] = []
+    mirrored_skipped: list[str] = []
+    sandbox_changed_files: list[str] = []
+    sandbox_patch = ""
+    sandbox_patch_path: Path | None = None
+    reply_path: Path | None = None
+    cleanup_errors: list[str] = []
+    sandbox_cleaned_up = False
+    sandbox_diff_error: str | None = None
+
+    def _build_sandbox_info() -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "cleaned_up": sandbox_cleaned_up,
+            "cleanup_errors": cleanup_errors,
+            "mirrored_files": mirrored_files,
+            "mirrored_skipped": mirrored_skipped,
+            "sandbox_changed_files": sandbox_changed_files,
+            "sandbox_patch_path": str(sandbox_patch_path) if sandbox_patch_path is not None else None,
+            "reply_path": str(reply_path) if reply_path is not None else None,
+            "diff_error": sandbox_diff_error,
+        }
+
+    if is_sandbox:
+        assert sandbox_git_root is not None
+        wt_mgr = WorktreeManager(home_override=home_override, origin=effective_origin)
+        raw_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", ws_info.repos[0].name)
+        repo_slug = re.sub(r"\.{2,}", "-", raw_slug)[:128].strip(".-") or "repo"
+        wt_path: Path | None = None
+        wt_branch: str | None = None
+        sandbox_base_head: str | None = None
+        post_bootstrap_untracked_hashes: dict[str, str] = {}
+        init_exc: BaseException | None = None
+
+        try:
+            try:
+                wt_path = wt_mgr.worktree_path(run_id, task_id, repo_slug)
+                wt_branch = wt_mgr.branch_name(run_id, task_id, repo_slug)
+                wt_path, wt_branch, _ = wt_mgr.create_worktree(
+                    sandbox_git_root,
+                    run_id,
+                    task_id,
+                    repo_slug,
+                )
+                mirrored_files, mirrored_skipped = _mirror_working_tree_to_sandbox(
+                    sandbox_git_root,
+                    wt_path,
+                )
+                sandbox_base_head = _commit_sandbox_baseline(wt_path)
+                extra_env = wt_mgr.bootstrap_worktree(
+                    sandbox_git_root,
+                    wt_path,
+                    strategy="auto",
+                    copy_env_files=False,
+                    trust_repo_hooks=False,
+                    sandbox_strict=True,
+                )
+                sandbox_base_head = _commit_post_bootstrap_tracked_changes(
+                    wt_path,
+                    sandbox_base_head,
+                )
+                post_bootstrap_untracked_hashes = _snapshot_untracked_hashes(wt_path)
+            except CastError as exc:
+                init_exc = exc
+            except Exception as exc:
+                init_exc = CastError(
+                    t("cast.error.sandbox_init_failed", error=exc),
+                    exit_code=1,
+                )
+
+            if init_exc is None:
+                assert wt_path is not None
+                exec_primary_dir = str(wt_path)
+                if primary_resolved != sandbox_git_root and primary_resolved.is_relative_to(
+                    sandbox_git_root
+                ):
+                    sub_cand = wt_path / primary_resolved.relative_to(sandbox_git_root)
+                    if not sub_cand.exists() and primary_resolved.is_dir():
+                        sub_cand.mkdir(parents=True, exist_ok=True)
+                    if sub_cand.is_dir():
+                        exec_primary_dir = str(sub_cand)
+
+                forbidden_roots = [
+                    sandbox_git_root,
+                    primary_resolved,
+                    *(Path(rd).expanduser().resolve() for rd in read_dirs if rd),
+                ]
+                add_dirs: list[str] = []
+                for ext_dir in _collect_external_context_dirs(
+                    ctx_files,
+                    [exec_primary_dir, str(wt_path)],
+                ):
+                    ext_resolved = Path(ext_dir).expanduser().resolve()
+                    if any(
+                        ext_resolved == root or ext_resolved.is_relative_to(root)
+                        for root in forbidden_roots
+                    ):
+                        continue
+                    if ext_dir not in add_dirs:
+                        add_dirs.append(ext_dir)
+
+                ctx = RunContext(
+                    task_id=task_id,
+                    prompt=full_prompt,
+                    primary_dir=exec_primary_dir,
+                    add_dirs=add_dirs,
+                    model=effective_model,
+                    timeout_seconds=max(10, int(timeout_seconds)),
+                    read_only=False,
+                    enable_mcp=False,
+                    extra_env=extra_env,
+                    effort=effective_effort,
+                    first_activity_timeout=first_to,
+                    idle_timeout=idle_to,
+                    system_prefix="",
+                    title=cast_title,
+                )
+
+                try:
+                    proc_res = asyncio.run(
+                        execute_process(
+                            runner,
+                            ctx,
+                            tdir / "events.jsonl",
+                            tdir / "stderr.log",
+                            resume_session_id=None,
+                        )
+                    )
+                except Exception as exc:
+                    exec_exc = exc
+
+                if wt_path.is_dir() and sandbox_base_head:
+                    try:
+                        unchanged_bootstrap_dirty = {
+                            rel
+                            for rel, before_hash in post_bootstrap_untracked_hashes.items()
+                            if _hash_worktree_untracked_entry(wt_path, rel) == before_hash
+                        }
+                        c_files, _oob, raw_patch = collect_diff_and_audit(
+                            work_path=wt_path,
+                            base_head=sandbox_base_head,
+                            owned_paths=[],
+                            initial_dirty=unchanged_bootstrap_dirty,
+                        )
+                        sandbox_changed_files = c_files
+                        sandbox_patch = _sanitize_and_truncate_sandbox_patch(raw_patch)
+                    except Exception as diff_exc:
+                        sandbox_diff_error = str(diff_exc)
+
+                tdir.mkdir(parents=True, exist_ok=True)
+                sandbox_patch_path = tdir / "sandbox.patch"
+                sandbox_patch_path.write_text(sandbox_patch, encoding="utf-8")
+                reply_path = tdir / "reply.md"
+                reply_path.write_text(
+                    (proc_res.response_text if proc_res is not None else "") or "",
+                    encoding="utf-8",
+                )
+        finally:
+            if wt_path is not None and wt_branch is not None:
+                branch_exists = (
+                    _run_sandbox_git(
+                        sandbox_git_root,
+                        ["show-ref", "--verify", "--quiet", f"refs/heads/{wt_branch}"],
+                    ).returncode
+                    == 0
+                )
+                try:
+                    cleanup_errors = wt_mgr.remove_worktree(
+                        sandbox_git_root,
+                        wt_path,
+                        branch_name=wt_branch,
+                        delete_branch=branch_exists,
+                    )
+                except Exception as clean_exc:
+                    cleanup_errors = [str(clean_exc)]
+                _prune_empty_parents(wt_path.parent, store.run_dir(run_id))
+                branch_after = (
+                    _run_sandbox_git(
+                        sandbox_git_root,
+                        ["show-ref", "--verify", "--quiet", f"refs/heads/{wt_branch}"],
+                    ).returncode
+                    != 0
+                )
+                sandbox_cleaned_up = (not wt_path.exists()) and branch_after and not cleanup_errors
+            else:
+                sandbox_cleaned_up = not cleanup_errors
+
+        if init_exc is not None:
+            touched_files = _diff_snapshots(snapshots)
+            read_only_violation = bool(touched_files)
+            sandbox_info = _build_sandbox_info()
+            init_result = TaskResult(
+                task_id=task_id,
+                status="failed",
+                worker=selected_worker,
+                model=effective_model,
+                exit_code=-1,
+                duration_seconds=0.0,
+                error=str(init_exc),
+                touched_files=touched_files,
+                read_only_violation=read_only_violation,
+                ask_history=prev_ask_history,
+                ask_count=prev_ask_count,
+                effort=clamped_effort,
             )
+            manifest.results[task_id] = init_result
+            manifest.status = "failed"
+            store.save_task_summary(run_id, init_result)
+            store.save_task_status(
+                run_id,
+                task_id,
+                {
+                    "status": "failed",
+                    "worker": selected_worker,
+                    "model": effective_model,
+                    "error": str(init_exc),
+                    "touched_files": touched_files,
+                    "read_only_violation": read_only_violation,
+                    "sandbox": sandbox_info,
+                },
+            )
+            store.save_manifest(manifest)
+            raise init_exc
+    else:
+        add_dirs = list(read_dirs)
+        for ext_dir in _collect_external_context_dirs(ctx_files, [primary_dir, *add_dirs]):
+            if ext_dir not in add_dirs:
+                add_dirs.append(ext_dir)
+
+        ctx = RunContext(
+            task_id=task_id,
+            prompt=full_prompt,
+            primary_dir=primary_dir,
+            add_dirs=add_dirs,
+            model=effective_model,
+            timeout_seconds=max(10, int(timeout_seconds)),
+            read_only=True,
+            enable_mcp=False,
+            effort=effective_effort,
+            first_activity_timeout=first_to,
+            idle_timeout=idle_to,
+            system_prefix="",
+            title=cast_title,
         )
-    except Exception as exc:
-        exec_exc = exc
+
+        try:
+            proc_res = asyncio.run(
+                execute_process(
+                    runner,
+                    ctx,
+                    tdir / "events.jsonl",
+                    tdir / "stderr.log",
+                    resume_session_id=resume_session_id,
+                )
+            )
+        except Exception as exc:
+            exec_exc = exc
 
     touched_files = _diff_snapshots(snapshots)
     read_only_violation = bool(touched_files)
@@ -1092,8 +1910,13 @@ def run_cast(
                 "__timestamp": parsed_question.asked_at or utc_now_iso(),
             },
         )
+    sandbox_info: dict[str, Any] | None = None
+    if is_sandbox:
+        sandbox_info = _build_sandbox_info()
+        status_payload["sandbox"] = sandbox_info
+
     store.save_task_status(run_id, task_id, status_payload)
-    store.save_task_diff(run_id, task_id, "")
+    store.save_task_diff(run_id, task_id, sandbox_patch if is_sandbox else "")
     store.save_manifest(manifest)
     if parsed_question is not None:
         with contextlib.suppress(Exception):
@@ -1183,6 +2006,8 @@ def run_cast(
         "after_guidance": localized_after,
         "origin": effective_origin,
     }
+    if sandbox_info is not None:
+        payload_out["sandbox"] = sandbox_info
     if result.pending_question is not None:
         payload_out["pending_question"] = result.pending_question.to_dict()
         payload_out["ask_count"] = result.ask_count
@@ -1793,6 +2618,11 @@ def run_cast_panel(
             exit_code=2,
         ) from exc
 
+    if scene.access == "sandbox":
+        raise CastError(
+            t("cast.error.sandbox_no_panel", scene=scene.id),
+            exit_code=2,
+        )
     if scene.access != "read":
         raise CastError(
             t("cast.error.read_only_scene_required", scene=scene.id, access=repr(scene.access)),

@@ -1,5 +1,67 @@
 # Changelog
 
+## [1.5.0] - 2026-12-30
+
+> **CastRun (`castrun`) v1.5.0 — introduces the disposable sandboxed red-team scene (`cast interrogate`) with hardened worktree isolation, multi-seat concurrent consultation (`cast --panel`), cross-run failure pattern clustering (`audit --runs`), `blast-radius` / `resume --fresh` workflow guardrails, and overlay daemon & capsule mounting reliability fixes.**
+>
+> **CastRun（`castrun`）v1.5.0 —— 新增用完即焚的沙箱红军场景（`cast interrogate`）与全链路隔离加固、多席并发会诊与双视角盲跑（`cast --panel`）、跨 Run 失败模式聚类与分层防线诊断（`audit --runs`）、`blast-radius` / `resume --fresh` 调度护栏，以及顶栏胶囊与守护进程稳定性修复。**
+
+### Highlights / 核心亮点
+
+- **Disposable Sandbox Red-Team Scene (`cast interrogate`) & Hardened Isolation / 用完即焚沙箱红军场景（`cast interrogate`）与全链路隔离加固**
+  Added the `interrogate` sandbox scene, which mirrors uncommitted host changes into an isolated temporary Git worktree, runs real reproduction scripts and boundary tests, captures a sanitized `sandbox.patch` (preserving non-ASCII and spaced paths under `core.quotePath=true` via `-c core.quotePath=false` and NUL-delimited `-z` parsing), and forcefully tears down the temporary worktree and branch while keeping the host workspace untouched. Hardened sandbox boundaries with single-repo `.code-workspace` enforcement, `WorktreeManager.bootstrap_worktree(..., sandbox_strict=True)` (blocking `.env*` leaks, host `node_modules` symlink write-through, and untrusted `setup_cmd`), safe mirroring of tracked symlinks and `0444` read-only files, non-UTF-8 porcelain `-z` desync protection, `..`-safe repo slugs, post-bootstrap baseline isolation, subdirectory `--context` relativization, and explicit `diff_error` / `init_exc` status persistence.
+  新增内置沙箱红军场景 `interrogate`：在独立临时 Git worktree 中镜像主工作区未提交改动并建立独立基线提交，实跑复现脚本与边界测试，采集脱敏后的 `sandbox.patch`（全链路启用 `-c core.quotePath=false` 与 `-z` NUL 分隔解析，兼容中文与含空格路径），任务结束自动强删沙箱且保证主仓零改动。同时补齐 10+ 项隔离与健壮性加固：拦截多仓 `.code-workspace` 逃逸、`bootstrap_worktree(..., sandbox_strict=True)` 阻断 `.env*` 泄漏 / 宿主机 `node_modules` 符号链接写穿 / `setup_cmd` 越权执行、支持已跟踪符号链接与 `0444` 只读文件镜像、防御非 UTF-8 `R`/`C` token 流失步与 `copy_files` 非法 `"."` 路径、隔离 bootstrap 改动基线、子目录 `--context` 相对化以及显式落盘 `diff_error` 与初始化失败状态。
+- **Multi-Seat Concurrent Panel Consultation (`cast --panel`) / 多席并发会诊与双视角盲跑（`cast --panel`）**
+  Added `worker[:model][#lens]` seat syntax, four built-in read-only lenses, a three-tier automatic panel assembly ladder with configurable `cast_panels` presets (strictly honoring track isolation, `allowed_workers`, and model-family boundaries), and the concurrent `run_cast_panel` engine featuring single-pass diff capture, `reply.md` persistence, partial-failure tolerance, pool-scoped cooldowns, and output-length truncation guardrails.
+  新增 `worker[:model][#lens]` 席位语法、4 个内置只读 Lens 与三层自动组盘阶梯（含 `cast_panels` 预设，严守赛道隔离、`allowed_workers` 与模型家族边界）；并发会诊引擎 `run_cast_panel` 支持单次 diff 采集、`reply.md` 落盘、`partial` 容错、按池冷却与输出长度截断护栏，并支持 `--panel lenses` 强制单主力双视角盲跑。
+- **Cross-Run Failure Pattern Clustering (`audit --runs`) / 跨 Run 失败模式聚类与分层防线诊断（`audit --runs`）**
+  Added `castrun audit --runs` (`--days`, `--limit`, `--workspace`, `--mode`, `--all-origins`) to aggregate historical run health, Worker/Model stability rankings, path-sanitized mistake-class clustering, and layered defense recommendations across past runs.
+  新增 `castrun audit --runs`（支持 `--days`、`--limit`、`--workspace`、`--mode`、`--all-origins` 及参数互斥校验），通过路径脱敏签名归一化聚合历史 Run 健康度、Worker/Model 稳定性排行、高频失败模式聚类（Mistake Classes）并输出分层防线建议。
+- **Workflow Guardrails: `blast-radius` Scene, Large-Diff Hints & `resume --fresh` / 调度护栏：`blast-radius` 场景、大 Diff 提示与 `resume --fresh`**
+  Added the read-only `blast-radius` scene with an explicit L1–L5 evidence hierarchy (and aligned `review` evidence sourcing), tightened concise execution rules in `executor.md`, introduced large-diff file/patch-size context-protection hints in `build_handoff`, and added `resume --fresh` for clean retries carrying the previous `diff.patch` reference.
+  新增只读场景 `blast-radius`（含 L1–L5 证据层级并同步升级 `review` 证据来源要求），在默认施工规则中收紧精简纪律，在 `build_handoff` 新增改动规模与补丁体积护栏提示，并为 `resume` 增加 `--fresh` 干净重跑选项（携带上一轮 `diff.patch` 路径）。
+- **Overlay Daemon Lifecycle & Capsule Mounting Reliability / 顶栏胶囊挂载与守护进程稳定性修复**
+  Added an event-loop keep-alive timer in `overlay/daemon.mjs` to prevent silent exits during transient zero-CDP windows, filtered POSIX zombie processes in `pid_alive` / `defaultIsPidAlive`, and introduced multi-thread-safe detached trampoline spawning (`spawn_detached_process`) to prevent orphaned zombie daemons. Fixed empty rounded frames after delayed capsule mounts, split-pane false detachment when expanding right sidebars, and `revealHostPanel` false clicks during sidebar slide-in transitions.
+  为 `overlay/daemon.mjs` 增加保活定时器杜绝零 CDP 连接时静默退出，在 `pid_alive` 与守护进程判活中过滤 POSIX 僵尸进程并新增托孤派生 `spawn_detached_process` 避免长寿父进程遗留僵尸进程；同步修复胶囊延迟挂载空框、左右分屏展开右侧栏误摘除以及侧栏滑入期 `revealHostPanel` 误点问题。
+
+### Quick Install / 快速安装
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://github.com/netizen7777/castrun/releases/download/v1.5.0/install.sh | bash
+```
+
+**Windows (PowerShell 5.1+ / 7+):**
+
+```powershell
+irm https://github.com/netizen7777/castrun/releases/download/v1.5.0/install.ps1 | iex
+```
+
+**Direct Python Wheel / 直接安装 `.whl`（已内含预构建监控 UI）：**
+
+```bash
+pip install "https://github.com/netizen7777/castrun/releases/download/v1.5.0/castrun-1.5.0-py3-none-any.whl[all]"
+```
+
+### Release Assets / 发布产物说明
+
+| Artifact / 产物 | Purpose / 用途 |
+| :--- | :--- |
+| `install.sh` | One-line installer for macOS & Linux / macOS 与 Linux 一键安装脚本 |
+| `install.ps1` | One-line installer for Windows PowerShell / Windows 一键安装脚本 |
+| `castrun-v1.5.0.tar.gz` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for macOS & Linux / 完整离线包（Unix） |
+| `castrun-v1.5.0.zip` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for Windows / 完整离线包（Windows） |
+| `castrun-1.5.0-py3-none-any.whl` | Prebuilt Python wheel with bundled Monitor UI & locales / 含监控 UI 与双语包的 Python Wheel 包 |
+| `castrun-ide-1.5.0.vsix` | IDE extension for VS Code, Cursor, Antigravity & CodeBuddy / 编辑器扩展安装包 |
+| `SHA256SUMS.txt` | SHA-256 checksums for all release artifacts / 全部发行产物 SHA-256 校验清单 |
+
+### Requirements / 运行环境
+
+- **Python**: `3.11+` (core CLI has zero third-party dependencies; `mcp` / `admin` extras are optional)
+- **Platforms**: macOS, Linux, Windows (verified by automated smoke tests on Ubuntu, macOS, and Windows)
+- **Docs / 文档**: [README (English)](https://github.com/netizen7777/castrun/blob/v1.5.0/README.md) · [简体中文文档](https://github.com/netizen7777/castrun/blob/v1.5.0/README.zh-CN.md)
+
 ## [1.4.0] - 2026-12-29
 
 > **CastRun (`castrun`) v1.4.0 — introduces minimalist multi-surface version visibility & drift diagnostics, upgrades the Top-bar Capsule Tier 1 hover card to a full 5-state summary, and hardens overlay injection with a four-layer anti-misinjection guard that eliminates `fixed_fallback`.**

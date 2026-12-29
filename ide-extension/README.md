@@ -27,4 +27,4 @@ pnpm --dir ide-extension install && pnpm --dir ide-extension run build
 bash ide-extension/scripts/install.sh --package-only
 ```
 
-产物为 `ide-extension/castrun-ide-1.0.0.vsix`。需要安装时去掉 `--package-only`，或加上 `--target antigravity|cursor|code`（默认 `antigravity`）。
+产物为 `ide-extension/castrun-ide-1.5.0.vsix`（随版本号同步）。需要安装时去掉 `--package-only`，或加上 `--target antigravity|cursor|code|codebuddy|all`（默认 `antigravity`）。

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,8 +16,8 @@ from castrun.config import DEFAULT_CONFIG, init_origin_config, save_config
 from castrun.engine import DispatcherEngine, _resolve_npm_registry_env
 from castrun.models import PlanSpec, TaskSpec
 from castrun.runners.base import ProcessResult
-from castrun.security import UnsafePathError
-from castrun.worktree import WorktreeManager
+from castrun.security import UnsafePathError, trust_repo_hooks
+from castrun.worktree import WorktreeManager, collect_diff_and_audit
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -862,6 +863,131 @@ class TestWorktreeAndEngine(unittest.TestCase):
                 [p.relative_to(dst).as_posix() for p in cloned],
                 ["node_modules", "packages/safe/node_modules"],
             )
+
+    def test_collect_diff_and_audit_cjk_files_with_quotepath_true(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "cjk-repo"
+            _init_git_repo(repo)
+            subprocess.run(["git", "config", "core.quotePath", "true"], cwd=str(repo), check=True)
+            tracked_cjk = repo / "中文模块.py"
+            tracked_cjk.write_text("VALUE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "中文模块.py"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add cjk file"], cwd=str(repo), check=True)
+            base_head = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            ).stdout.strip()
+
+            tracked_cjk.write_text("VALUE = 2\n", encoding="utf-8")
+            untracked_cjk = repo / "新增 报告.txt"
+            untracked_cjk.write_text("未跟踪中文正文\n", encoding="utf-8")
+
+            changed, oob, diff_text = collect_diff_and_audit(
+                repo,
+                base_head=base_head,
+                owned_paths=["中文模块.py"],
+                initial_dirty={".env.local"},
+            )
+            self.assertEqual(changed, ["中文模块.py", "新增 报告.txt"])
+            self.assertEqual(oob, ["新增 报告.txt"])
+            self.assertIn("VALUE = 2", diff_text)
+            self.assertIn("=== Untracked file: 新增 报告.txt ===", diff_text)
+            self.assertIn("未跟踪中文正文", diff_text)
+
+    def test_bootstrap_worktree_sandbox_strict_blocks_env_symlink_and_setup_cmd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            src = root / "src-strict"
+            dst = root / "dst-strict"
+            src.mkdir()
+            dst.mkdir()
+
+            marker = root / "strict_setup.marker"
+            (src / "package.json").write_text('{"name":"sample-app"}\n', encoding="utf-8")
+            (dst / "package.json").write_text('{"name":"sample-app"}\n', encoding="utf-8")
+            (src / "node_modules" / "pkg").mkdir(parents=True)
+            (src / "node_modules" / "pkg" / "index.js").write_text("HOST = 1;\n", encoding="utf-8")
+            (src / ".env").write_text("SECRET=top-secret\n", encoding="utf-8")
+            (src / ".env.local").write_text("LOCAL_SECRET=1\n", encoding="utf-8")
+            (src / "allowed.txt").write_text("ALLOWED_BODY\n", encoding="utf-8")
+            setup_cmd = f'"{sys.executable}" -c "from pathlib import Path; Path({str(marker)!r}).write_text(\'ran\')"'
+            (src / ".castrun.json").write_text(
+                json.dumps(
+                    {
+                        "bootstrap_strategy": "symlink",
+                        "copy_files": [".env", "allowed.txt"],
+                        "setup_cmd": setup_cmd,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            trust_repo_hooks(src, home_override=home)
+
+            mgr = WorktreeManager(home_override=home)
+            with patch.object(platform_utils, "create_dir_link") as mock_link:
+                mgr.bootstrap_worktree(
+                    src,
+                    dst,
+                    strategy="symlink",
+                    copy_env_files=True,
+                    trust_repo_hooks=False,
+                    sandbox_strict=True,
+                )
+
+            mock_link.assert_not_called()
+            self.assertFalse((dst / ".env").exists())
+            self.assertFalse((dst / ".env.local").exists())
+            self.assertEqual((dst / "allowed.txt").read_text(encoding="utf-8"), "ALLOWED_BODY\n")
+            self.assertFalse((dst / "node_modules").exists())
+            self.assertFalse(marker.exists())
+
+            # CoW fallback under sandbox_strict=True must also never fall back to symlink
+            dst_cow = root / "dst-strict-cow"
+            dst_cow.mkdir()
+            (dst_cow / "package.json").write_text('{"name":"sample-app"}\n', encoding="utf-8")
+            (src / ".castrun.json").write_text(json.dumps({"bootstrap_strategy": "auto"}), encoding="utf-8")
+            with (
+                patch.object(
+                    platform_utils,
+                    "probe_cow_support",
+                    return_value=platform_utils.CowProbeResult(False, "none", False, "cross_volume"),
+                ),
+                patch.object(platform_utils, "create_dir_link") as mock_link_cow,
+            ):
+                mgr.bootstrap_worktree(src, dst_cow, strategy="auto", sandbox_strict=True)
+            mock_link_cow.assert_not_called()
+            self.assertFalse((dst_cow / "node_modules").exists())
+
+            # CoW clone failure under sandbox_strict=True must also never fall back to symlink
+            dst_cow_fail = root / "dst-strict-cow-fail"
+            dst_cow_fail.mkdir()
+            (dst_cow_fail / "package.json").write_text('{"name":"sample-app"}\n', encoding="utf-8")
+            with (
+                patch.object(
+                    platform_utils,
+                    "probe_cow_support",
+                    return_value=platform_utils.CowProbeResult(True, "reflink", True, None),
+                ),
+                patch.object(platform_utils, "cow_clone_dir", return_value=(False, "cow_failed")),
+                patch.object(platform_utils, "create_dir_link") as mock_link_cow_fail,
+            ):
+                mgr.bootstrap_worktree(src, dst_cow_fail, strategy="cow", sandbox_strict=True)
+            mock_link_cow_fail.assert_not_called()
+            self.assertFalse((dst_cow_fail / "node_modules").exists())
+
+            # Malformed copy_files entry "." must raise UnsafePathError (not IndexError)
+            dst_dot = root / "dst-dot"
+            dst_dot.mkdir()
+            (src / ".castrun.json").write_text(json.dumps({"copy_files": ["."]}), encoding="utf-8")
+            with self.assertRaises(UnsafePathError):
+                mgr.bootstrap_worktree(src, dst_dot, copy_env_files=False)
+            with self.assertRaises(UnsafePathError):
+                mgr.bootstrap_worktree(src, dst_dot, copy_env_files=False, sandbox_strict=True)
 
 
 if __name__ == "__main__":

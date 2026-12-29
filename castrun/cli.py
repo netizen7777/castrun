@@ -30,6 +30,7 @@ from .cast import (
     CastError,
     PANEL_INLINE_MEMBER_CHAR_LIMIT,
     PANEL_INLINE_TOTAL_CHAR_LIMIT,
+    format_cast_sandbox_summary,
     format_cast_show,
     run_cast,
     run_cast_panel,
@@ -1195,6 +1196,9 @@ def _cmd_cast(args: argparse.Namespace) -> int:
             origin=payload.get("origin") or origin,
         ):
             print(line)
+    sandbox_summary = format_cast_sandbox_summary(payload.get("sandbox") or {})
+    if sandbox_summary:
+        print(sandbox_summary)
     if payload.get("read_only_violation"):
         print(t("cli.cast.read_only_violation", files=payload.get("touched_files")))
     if payload.get("after_guidance"):

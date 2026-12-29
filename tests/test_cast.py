@@ -947,7 +947,9 @@ class TestCastEngineAndCli(unittest.TestCase):
 
             self.assertEqual(
                 BUILTIN_SCENE_IDS,
-                frozenset({"ask", "blast-radius", "check", "plan", "review", "scout"}),
+                frozenset(
+                    {"ask", "blast-radius", "check", "interrogate", "plan", "review", "scout"}
+                ),
             )
 
             # 1. Built-in scene metadata localization (en vs zh-CN) + prompt single-source invariant
@@ -984,6 +986,48 @@ class TestCastEngineAndCli(unittest.TestCase):
             self.assertEqual(localized_scene_field(blast_scene, "name", lang="en"), "Blast Radius")
             self.assertIn("cross-boundary", localized_scene_field(blast_scene, "gist", lang="en"))
             self.assertIn("L4/L5", localized_scene_field(blast_scene, "after", lang="en"))
+
+            interrogate_scene = get_scene("interrogate", home_override=home)
+            self.assertEqual(interrogate_scene.no, 7)
+            self.assertEqual(interrogate_scene.access, "sandbox")
+            self.assertEqual(interrogate_scene.effort, "high")
+            self.assertEqual(interrogate_scene.max_rounds, 1)
+            self.assertFalse(interrogate_scene.diff)
+            self.assertIsNone(interrogate_scene.followup_prompt)
+            self.assertEqual(
+                interrogate_scene.prefer,
+                ["cursor", "claude", "codex", "antigravity"],
+            )
+            for marker in (
+                "L1 推测",
+                "L2 源码行",
+                "L3 路径推演",
+                "L4 实跑测试或脚本",
+                "L5 运行态复现",
+                "拷问目标与攻击假设",
+                "已实跑击穿的缺陷（L4–L5）",
+                "实跑通过的防线",
+                "未能实跑的静态风险线索（L1–L3）",
+                "建议沉淀的回归测试用例",
+                "无放行权力",
+            ):
+                self.assertIn(marker, interrogate_scene.first_prompt)
+            self.assertEqual(
+                localized_scene_field(interrogate_scene, "name", lang="zh-CN"),
+                "沙箱红军",
+            )
+            self.assertEqual(
+                localized_scene_field(interrogate_scene, "name", lang="en"),
+                "Sandbox Red-Team",
+            )
+            self.assertIn(
+                "isolated sandbox",
+                localized_scene_field(interrogate_scene, "gist", lang="en"),
+            )
+            self.assertIn(
+                "sandbox.patch",
+                localized_scene_field(interrogate_scene, "after", lang="en"),
+            )
 
             # User override preserves customized fields verbatim while localizing untouched built-in fields
             user_scenes = home / "scenes"
@@ -1043,9 +1087,13 @@ class TestCastEngineAndCli(unittest.TestCase):
             self.assertIn("Codebase Scout", show_en)
             self.assertIn("blast-radius", show_en)
             self.assertIn("Blast Radius", show_en)
+            self.assertIn("interrogate", show_en)
+            self.assertIn("Sandbox Red-Team", show_en)
+            self.assertIn("sandbox", show_en)
             self.assertIn("cooling", show_en)
             self.assertNotIn("审改动", show_en)
             self.assertNotIn("爆炸半径", show_en)
+            self.assertNotIn("沙箱红军", show_en)
 
             self.assertIn("### Cast 协同配置", show_zh)
             self.assertIn("#### 可用场景", show_zh)
@@ -1053,6 +1101,9 @@ class TestCastEngineAndCli(unittest.TestCase):
             self.assertIn("代码摸底", show_zh)
             self.assertIn("blast-radius", show_zh)
             self.assertIn("爆炸半径", show_zh)
+            self.assertIn("interrogate", show_zh)
+            self.assertIn("沙箱红军", show_zh)
+            self.assertIn("沙箱", show_zh)
             self.assertIn("冷却中", show_zh)
 
             # 2. Bilingual error messages & self-fallback notice in resolve_cast_worker

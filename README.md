@@ -8,7 +8,7 @@
 
 Orchestrate Claude Code, Codex, Cursor, Antigravity, Gemini CLI, CodeBuddy, Qwen, Kimi, OpenCode, and custom local plugins from one `castrun` CLI — featuring automatic `git worktree` isolation, strictly read-only cross-model review (`cast`), Git checkpoint rollback, a live **Pixel Office** monitor across 4 surfaces, and full English / Simplified Chinese localization.
 
-[![Release](https://img.shields.io/badge/Release-v1.0.0-111827?logo=github)](https://github.com/netizen7777/castrun/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/Release-v1.5.0-111827?logo=github)](https://github.com/netizen7777/castrun/releases/tag/v1.5.0)
 [![License](https://img.shields.io/badge/License-Apache_2.0-2563eb.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS_%7C_Linux_%7C_Windows-0A7EA4)](pyproject.toml)
@@ -33,16 +33,16 @@ Most developers already keep several AI coding CLIs installed — each with diff
 
 | Pain Point | How `castrun` Solves It |
 | :--- | :--- |
-| **Agents overwrite each other in the same repo** | Single-writer tasks run in `direct` mode with pre-task Git checkpoints; ≥2 concurrent writers targeting the same repo automatically upgrade to isolated `git worktree` branches with dependency & `.env` bootstrapping. |
-| **No safe way to get a second opinion** | `cast` runs 5 strictly read-only cross-model scenes (`plan`, `check`, `review`, `ask`, `scout`), enforced by both ACP write-tool interception and `fs_guard` pre/post filesystem audits. |
-| **Blind background execution & risky edits** | Mandatory `preview` routing table before execution, live timelines & diffs across Web / IDE / MCP / Topbar Capsule, global emergency stop (`pause`), and one-command direct-mode `rollback`. |
+| **Agents overwrite each other in the same repo** | Single-writer tasks run in `direct` mode with cross-process write locks and pre-task Git checkpoints; ≥2 concurrent writers targeting the same repo automatically upgrade to isolated `git worktree` branches with CoW zero-copy dependency & `.env` bootstrapping. |
+| **No safe way to get a second opinion** | `cast` ships 6 strictly read-only scenes (`plan`, `check`, `review`, `ask`, `scout`, `blast-radius`), multi-seat concurrent panels (`--panel`), and a disposable sandboxed red-team scene (`interrogate`), backed by ACP write interception, `fs_guard` audits, and hardened worktree isolation. |
+| **Blind background execution & risky edits** | Toolchain probing (`probe`), hard verify preflight, mandatory `preview`, interactive worker Q&A (`needs_input` / `reply`), live timelines & diffs across Web / IDE / MCP / Topbar Capsule, global emergency stop (`pause`), one-command `rollback`, and cross-run failure clustering (`audit --runs`). |
 | **Quota exhaustion & vendor lock-in** | Zero-launch local agent discovery (`discover`), pure-stdlib ACP (JSON-RPC 2.0 over stdio) covering 14 built-in adapters, quota-aware routing with explicit cooldown discipline, and local Python runner plugins. |
 
 ---
 
 ## Quick Start
 
-Official `v1.0.0` GitHub Release artifacts ship with the prebuilt Monitor UI, offline `katex.js` / `mermaid.js` bundles, Topbar Capsule daemon, IDE extension (`.vsix`), and cross-platform installers — **no `git clone`, Node.js, or pnpm required**. Only **Python 3.11+** is needed on macOS, Linux, and Windows.
+Official `v1.5.0` GitHub Release artifacts ship with the prebuilt Monitor UI, offline `katex.js` / `mermaid.js` bundles, Topbar Capsule daemon, IDE extension (`.vsix`), and cross-platform installers — **no `git clone`, Node.js, or pnpm required**. Only **Python 3.11+** is needed on macOS, Linux, and Windows.
 
 ### Option 1: Ask Your AI Coding Agent to Install It (Recommended)
 
@@ -101,23 +101,23 @@ curl -fsSL https://github.com/netizen7777/castrun/releases/latest/download/insta
 
 ```bash
 # macOS / Linux (verify against SHA256SUMS.txt from the same release)
-tar -xzf castrun-v1.0.0.tar.gz && cd castrun-v1.0.0 && ./install.sh
+tar -xzf castrun-v1.5.0.tar.gz && cd castrun-v1.5.0 && ./install.sh
 ```
 
 ```powershell
 # Windows PowerShell
-Expand-Archive .\castrun-v1.0.0.zip -DestinationPath .
-cd .\castrun-v1.0.0 && .\install.ps1
+Expand-Archive .\castrun-v1.5.0.zip -DestinationPath .
+cd .\castrun-v1.5.0 && .\install.ps1
 ```
 
 #### Direct `.whl` Install (Prebuilt Monitor UI & Locales Included)
 
 ```bash
 # With pip and all optional extras (MCP Server + Web Console); drop [all] for zero-dependency CLI only
-pip install "https://github.com/netizen7777/castrun/releases/download/v1.0.0/castrun-1.0.0-py3-none-any.whl[all]"
+pip install "https://github.com/netizen7777/castrun/releases/download/v1.5.0/castrun-1.5.0-py3-none-any.whl[all]"
 
 # Or isolate globally via uv tool
-uv tool install "https://github.com/netizen7777/castrun/releases/download/v1.0.0/castrun-1.0.0-py3-none-any.whl[all]"
+uv tool install "https://github.com/netizen7777/castrun/releases/download/v1.5.0/castrun-1.5.0-py3-none-any.whl[all]"
 ```
 
 </details>
@@ -129,7 +129,7 @@ uv tool install "https://github.com/netizen7777/castrun/releases/download/v1.0.0
 castrun --version                                     # Print current version
 
 castrun self update                                   # Update to latest GitHub Release
-castrun self update --version v1.0.0                  # Pin or switch to a specific release
+castrun self update --version v1.5.0                  # Pin or switch to a specific release
 castrun self list                                     # List immutable runtime snapshots
 castrun self rollback [release_id]                    # Atomic rollback to previous or specific snapshot
 
@@ -157,39 +157,52 @@ castrun self sync-skills --dry-run     # Preview skill links for Antigravity/Cur
 castrun self sync-skills               # Install canonical skill into ~/.agents/skills/castrun and link clients
 castrun discover                       # Sub-second zero-launch scan of installed CLI/ACP agents
 castrun discover --all                 # Show all 14 built-in adapters and login hints
+castrun doctor                         # Read-only health check (runtime, CoW, proxy, agents, version alignment)
 ```
 
-### 2. Run a Zero-Risk Read-Only Review (`cast`)
+### 2. Run a Zero-Risk Cross-Model Review, Panel or Sandbox Red-Team (`cast`)
 
-Safe to try immediately on any repository — read-only at both the protocol and filesystem levels:
+Safe to try immediately on any repository — read-only scenes are guarded at both the protocol and filesystem levels, while `interrogate` runs inside a disposable worktree sandbox that never touches your host tree:
 
 ```bash
 # Review uncommitted git changes with another installed agent
 castrun cast review . --diff
 
+# Run a multi-seat concurrent panel review (auto 2-seat heterogeneity or dual-lens fallback)
+castrun cast review . --diff --panel
+
 # Ask for an independent design proposal (blind to your current thread)
 castrun cast plan . "Design a resilient cache invalidation strategy"
+
+# Run live reproduction tests inside a disposable worktree sandbox (captures sandbox.patch)
+castrun cast interrogate . "Try to break edge cases in the uncommitted diff"
 
 # Follow up in the same worker session (bounded by scene max_rounds)
 castrun cast check . "Verify race conditions during graceful shutdown" --resume <run_id>
 ```
 
-### 3. Plan, Preview, Run & Roll Back Engineering Tasks
+### 3. Plan, Preview, Run, Reply & Audit Engineering Tasks
 
 ```bash
+# Optional: probe real Python/Node/Go/Rust toolchains before planning
+castrun probe /path/to/repo
+
 # Stage 1: Read-only breakdown (writes artifacts outside your repo to ~/.castrun/plans/...)
 castrun plan /path/to/repo "Add SMS countdown timer to login flow"
 
-# Preview routing table, isolation mode, model tiers, and warnings before any write
+# Preview routing table, isolation mode, model tiers, and hard verify preflight before any write
 castrun preview ~/.castrun/plans/<ws_key>/<date>-<slug>/plan-exec.json --refresh-quota
 
 # Execute DAG (use --detach for long-running background runs)
 castrun run ~/.castrun/plans/<ws_key>/<date>-<slug>/plan-exec.json --detach
 
-# Watch progress, inspect diffs/audits, or roll back direct-mode edits
+# Watch progress, answer worker questions if paused (needs_input), inspect diffs, or re-verify zero-cost
 castrun watch <run_id>
+castrun reply <run_id> <task_id> --option <id>
 castrun inspect <run_id>
+castrun verify <run_id> <task_id> --cmd "pytest -q" --update-plan
 castrun rollback <run_id>
+castrun audit --runs --days 14         # Cluster cross-run failure patterns & layered defenses
 ```
 
 ### 4. Open the Live Monitor, Pixel Office & Topbar Capsule
@@ -223,26 +236,33 @@ flowchart LR
 
 ## Core Capabilities
 
-### 1. Lightweight Read-Only Collaboration (`cast`)
+### 1. Lightweight Cross-Model Collaboration (`cast`)
 
 Built-in scenes live in [`castrun/scenes/`](castrun/scenes/) and can be overridden or extended in `~/.castrun/scenes/<id>.md`:
 
-| Scene | Purpose | Default Diff |
-| :--- | :--- | :---: |
-| `plan` | Independent blind design proposal | No |
-| `check` | Adversarial critique of an existing proposal or file | No |
-| `review` | Code review of uncommitted or base-ref changes (`--diff [BASE]`) | Yes |
-| `ask` | Focused technical Q&A grounded in the target repository | No |
-| `scout` | Read-only codebase reconnaissance (concise ≤3 KB brief) | No |
+| Scene | Access | Purpose | Default Diff |
+| :--- | :---: | :--- | :---: |
+| `plan` | `read` | Independent blind design proposal | No |
+| `check` | `read` | Adversarial critique of an existing proposal or file | No |
+| `review` | `read` | Code review of uncommitted or base-ref changes (`--diff [BASE]`) | Yes |
+| `ask` | `read` | Focused technical Q&A grounded in the target repository | No |
+| `scout` | `read` | Read-only codebase reconnaissance (concise ≤3 KB brief) | No |
+| `blast-radius` | `read` | Cross-boundary impact & core safety-premise audit with L1–L5 evidence tiers | Yes |
+| `interrogate` | `sandbox` | Disposable Git worktree red-team testing that runs live repro scripts and captures `sandbox.patch` | No |
 
+* **Multi-seat concurrent panels (`--panel`)**: Consult 2–4 agents in parallel via `--panel` (3-tier auto-assembly respecting track isolation and model-family boundaries), `--panel lenses` (dual-lens blind consultation on a single primary worker), or explicit `worker[:model][#lens]` seats and `cast_panels` presets — with single-pass diff capture, `reply.md` persistence, and partial-failure tolerance.
+* **Disposable red-team sandbox (`interrogate`)**: Mirrors uncommitted host edits into a temporary Git worktree with strict sandbox bootstrapping (blocking `.env*` leaks, host `node_modules` symlink write-through, and untrusted `setup_cmd`), saves sanitized `sandbox.patch`, and forcefully removes the temporary worktree and branch after execution so the host repository stays untouched.
 * **Explicit cooldown discipline**: If a preferred or requested agent is cooling down after a rate limit, `cast` fails fast with suggested alternatives instead of silently swapping models (override explicitly via `--to <worker>` or `--force`).
 * **Persistent routing preferences**: Save per-scene preferences with `castrun cast set <scene> --prefer cursor,antigravity --effort high`.
 
 ### 2. Engineering DAG Orchestration & Dynamic Isolation
 
 * **Multi-repo `.code-workspace` support**: Parses JSONC workspace files (including relative paths such as `../shared-ui/...`), separating `write_repos` from read-only `read_repos` with post-run audit checks.
+* **Toolchain probing, hard preflight & zero-cost re-verification**: `castrun probe <workspace>` inspects real Python, Node.js, Go, and Rust toolchains with zero dependencies and injects facts into `castrun plan`; `preview` / `run` / `resume-run` halt with exit code `2` on missing binaries or broken `verify_cmd` targets, and `castrun verify` re-runs verification locally without re-running the Worker.
 * **Two-stage planning (`castrun plan`)**: Stage 1 runs read-only analysis and writes `overview.md`, `task-NN-<id>.md`, and `plan-exec.json` outside your repo (`~/.castrun/plans/...`), keeping `git status` untouched until you preview and run Stage 2.
-* **Automatic worktree upgrades**: Single-writer tasks run in `direct` mode with recorded Git checkpoints; ≥2 concurrent tasks targeting the same repo automatically upgrade to isolated `git worktree` branches with dependency and filtered `.env` bootstrapping.
+* **Automatic worktree upgrades & CoW cloning**: Single-writer tasks run in `direct` mode with cross-process write locks and recorded Git checkpoints; ≥2 concurrent tasks targeting the same repo automatically upgrade to isolated `git worktree` branches using Copy-on-Write dependency cloning (macOS APFS `clonefile` / Linux `reflink`, monorepo-aware) and filtered `.env` bootstrapping.
+* **Interactive worker Q&A (`needs_input` / `castrun-ask`)**: Workers (and `castrun cast --allow-ask`) pause on genuine blockers with structured question cards instead of guessing; reply via `castrun reply`, Monitor UI, Topbar Capsule, or MCP `reply_task` (with a strict no-impersonation guardrail).
+* **Execution hardening, session isolation & token tracking**: Includes worker 2-consecutive-failure circuit breaking with `castrun-report` diff cross-checking, model-aware `effort` clamping, strict session isolation on `resume --escalate` / `--fresh` or worker/model switches, prefix-cache-friendly `shared_context` prompt assembly, run-level token usage reporting, and `castrun archive` retention management.
 * **6 built-in role presets** (`task field > role preset > track default`):
 
 | Role ID | Default Profile | Read-Only | Purpose |
@@ -260,10 +280,10 @@ Built-in scenes live in [`castrun/scenes/`](castrun/scenes/) and can be overridd
 
 One shared TypeScript UI ([`ui/`](ui/)) powers four synchronized monitoring surfaces, backed by a single config source (`~/.castrun/monitor.json`):
 
-* **Standalone Local Web Console**: `castrun console --open` — strict loopback (`127.0.0.1`) Starlette/Uvicorn server with `Host`/`Origin` validation, `X-CSRF-Token` write protection, real-time SSE updates, zero-JS first-byte boot splash, and lazy-loaded offline `katex.js` / `mermaid.js` bundles for millisecond-class startup.
-* **IDE Editor Tab Extension**: [`ide-extension/`](ide-extension/) — embeds the full monitor directly in an editor tab across VS Code, Cursor, Antigravity, and CodeBuddy, complete with URI deep-linking and an unobtrusive status-bar indicator.
-* **MCP App & Host Plugins**: [`castrun/mcp_server.py`](castrun/mcp_server.py) exposes `open_monitor`, `list_runs`, `get_run_status`, and `inspect_run` over stdio MCP; dedicated CodeBuddy package lives in [`codebuddy-plugin/`](codebuddy-plugin/).
-* **Topbar Capsule Overlay**: [`overlay/`](overlay/) (`castrun overlay start|stop|status|authorize-host`) — zero-dependency Node.js CDP daemon that injects a Shadow DOM status capsule and hover summary card (with mini Pixel Office agents & quick pause/kill controls) into Antigravity, Cursor, CodeBuddy, and VS Code titlebars without modifying `app.asar`, jumping straight to the native monitor pane on click.
+* **Standalone Local Web Console**: `castrun console --open` — strict loopback (`127.0.0.1`) Starlette/Uvicorn server with `Host`/`Origin` validation, `X-CSRF-Token` write protection, real-time SSE updates, interactive `needs_input` decision cards, run Archive drawer, 3-component version drift diagnostics (Runtime / UI / IDE Extension), zero-JS first-byte boot splash, and lazy-loaded offline `katex.js` / `mermaid.js` bundles.
+* **IDE Editor Tab Extension**: [`ide-extension/`](ide-extension/) — embeds the full monitor directly in an editor tab across VS Code, Cursor, Antigravity, and CodeBuddy, complete with URI deep-linking, workspace-targeted handoff routing, and an unobtrusive status-bar indicator.
+* **MCP App & Host Plugins**: [`castrun/mcp_server.py`](castrun/mcp_server.py) exposes `open_monitor`, `list_runs`, `get_run_status`, `inspect_run`, and `reply_task` over stdio MCP; dedicated CodeBuddy package lives in [`codebuddy-plugin/`](codebuddy-plugin/).
+* **Topbar Capsule Overlay**: [`overlay/`](overlay/) (`castrun overlay start|stop|status|authorize-host`) — zero-dependency Node.js CDP daemon with a four-layer anti-misinjection guard that injects a three-tier progressive Shadow DOM capsule (compact progress pill, 5-state hover summary card, and click-stable popover with a 368×112 Pixel Studio mini-office, inline `needs_input` reply, and cross-host failure acknowledgement sync) into Antigravity, Cursor, CodeBuddy, and VS Code titlebars without modifying `app.asar`.
 * **Full-Stack Bilingual i18n (`en` / `zh-CN`)**: Unified Settings drawer and `castrun lang [auto|zh-CN|en]` (`--lang`, `CASTRUN_LANG`) with instant zero-reload topbar switching (`EN` / `中`) across the Python CLI, Monitor UI, Topbar Capsule, IDE Extension, and cross-platform installers.
 
 <p align="center">
@@ -275,7 +295,8 @@ One shared TypeScript UI ([`ui/`](ui/)) powers four synchronized monitoring surf
 * **Read-only filesystem audit (`fs_guard`)**: Captures pre/post Git and file metadata snapshots on every read-only and `cast` run, flagging any unexpected modification.
 * **ACP permission interception**: In read-only mode, `AcpRunner` intercepts `session/request_permission` write/execute tool calls (`edit`, `write`, `delete`, `execute`, `shell`, `command`) and returns `cancelled`.
 * **Process-level recursion breaker**: Child workers receive `CASTRUN_SUBAGENT=1` and `CASTRUN_WORKER=1`; nested invocations of `run`/`cast`/`scout`/`plan`/`resume`/`resume-run` fail immediately with exit code `5`.
-* **Git checkpoints & emergency stop**: Direct-mode writes record pre-task checkpoints (`castrun rollback <run_id> [--task <id>] [--repo <name>]`), and `castrun pause` / `unpause` toggles a global write kill switch.
+* **Git checkpoints, write locks & emergency stop**: Direct-mode writes acquire cross-process workspace write locks (`--allow-concurrent` to override) and record pre-task checkpoints (`castrun rollback <run_id> [--task <id>] [--repo <name>]`), while `castrun pause` / `unpause` toggles a global write kill switch.
+* **Cross-run failure audit & environment diagnostics**: `castrun audit --runs` clusters recurring failure signatures across past runs into layered defense recommendations, and `castrun doctor [--live]` audits prerequisites, CoW support, proxy settings, and multi-component version alignment.
 * **Secret Shield**: Automatically redacts API keys, private keys, bearer tokens, and sensitive fields across the Web Console, MCP Server, and IDE bridge.
 * **Origin isolation**: Runs and plans are bucketed per host client (`--origin antigravity|cursor|codebuddy|...`) so multiple orchestrators never mix histories.
 
@@ -431,16 +452,18 @@ Focus on auth bypasses, injection sinks, secret leaks, and missing bounds checks
 <summary><strong>Full CLI Command Cheatsheet</strong></summary>
 
 ```bash
-# Setup, version, language & discovery
+# Setup, version, language, discovery & diagnostics
 castrun --version
 castrun init [--force] [--origin <client>]
 castrun lang [auto|zh-CN|en] [--json]
 castrun workspaces [--json]
+castrun probe <workspace> [--json]
 castrun discover [--all] [--json]          # alias: castrun workers
+castrun doctor [workspace] [--live] [--json]
 castrun models [--worker <id>] [--live]
 
 # Lifecycle management (self)
-castrun self update [--version v1.0.0] [--archive <file>] [--core-only] [--pip-index <url>] [--release-base-url <url>]
+castrun self update [--version v1.5.0] [--archive <file>] [--core-only] [--pip-index <url>] [--release-base-url <url>]
 castrun self list [--json]
 castrun self rollback [release_id]
 castrun self sync-skills [--dry-run] [--clients <csv>] [--home <dir>]
@@ -453,26 +476,29 @@ castrun quota set cursor low               # normal | low | exhausted
 castrun quota clear
 castrun quota login
 
-# Lightweight read-only collaboration (cast)
+# Lightweight cross-model collaboration (cast)
 castrun cast show [--me <worker>] [--cwd <dir>]
-castrun cast <plan|check|review|ask|scout> <workspace> [prompt_or_file] [--to <worker>] [--diff [BASE]] [--resume <run_id>]
+castrun cast <plan|check|review|ask|scout|blast-radius|interrogate> <workspace> [prompt_or_file] [--to <worker>] [--panel [lenses|seats]] [--diff [BASE]] [--resume <run_id>] [--allow-ask]
 castrun cast set <scene> --prefer <w1,w2> --effort <low|medium|high>
 castrun cast reset [scene]
 
-# Engineering DAG execution & recovery
+# Engineering DAG execution, Q&A, verification & recovery
 castrun plan <workspace> "<requirement>" [--dry-run] [--detach]
-castrun preview <plan.json> [--refresh-quota] [--strict]
-castrun run <plan.json> [--detach] [--run-id <id>]
-castrun list [--limit 20]
+castrun preview <plan.json> [--refresh-quota] [--probe] [--strict]
+castrun run <plan.json> [--detach] [--run-id <id>] [--ignore-preflight] [--allow-concurrent] [--trust-repo-hooks]
+castrun list [--limit 20] [--archived]
 castrun watch <run_id>
 castrun status <run_id>
 castrun inspect <run_id> [--task <task_id>]
 castrun handoff <run_id>
-castrun resume <run_id> <task_id> --prompt "..." [--escalate]
+castrun reply <run_id> [task_id] [answer] [--option <id>] [--answer "..."] [--escalate] [--abort] [--detach]
+castrun verify <run_id> <task_id> [--cmd "..."] [--update-plan]
+castrun resume <run_id> <task_id> --prompt "..." [--escalate] [--fresh]
 castrun resume-run <run_id> [--detach]
 castrun merge <run_id>
 castrun cleanup <run_id>
 castrun rollback <run_id> [--task <id>] [--repo <name>]
+castrun archive <scan|run|list|restore|purge> [...]
 
 # Emergency controls, local console, topbar overlay & audit
 castrun pause [--reason "..."]
@@ -483,6 +509,7 @@ castrun overlay stop
 castrun overlay status [--json]
 castrun overlay authorize-host <antigravity_desktop|antigravity_ide|cursor|codebuddy|vscode>
 castrun audit [conversation_id]
+castrun audit --runs [--days 14] [--limit 50] [--workspace <ws>] [--all-origins]
 ```
 
 </details>

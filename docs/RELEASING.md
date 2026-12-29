@@ -21,7 +21,7 @@
 - 确认当前在 `main` 分支且无未提交杂项。
 - 若近期存在连续的调试/试错提交（且尚未被他人拉取），先用 `git rebase -i` 或 `git reset --soft <base>` 压缩成少量语义完整的提交。
 
-### Step 2：同步 5 处版本号
+### Step 2：同步 6 处版本号
 使用统一脚本同步 Python（PEP 440）与 JS/Plugin（SemVer）版本号：
 
 ```bash
@@ -29,12 +29,13 @@ python scripts/bump-version.py --set X.Y.Z
 python scripts/bump-version.py --check vX.Y.Z
 ```
 
-受管文件（共 5 处）：
+受管文件（共 6 处）：
 1. `pyproject.toml`（PEP 440）
 2. `castrun/__init__.py`（PEP 440）
 3. `ui/package.json`（SemVer）
 4. `ide-extension/package.json`（SemVer）
 5. `codebuddy-plugin/.codebuddy-plugin/plugin.json`（SemVer）
+6. `overlay/package.json`（SemVer）
 
 ### Step 3：在 `CHANGELOG.md` 编写中英双语发布说明
 在 `CHANGELOG.md` 顶部（`# Changelog` 之后）新增 `## [X.Y.Z] - YYYY-MM-DD` 章节，按以下标准结构编写（标题须与 Tag 精确匹配；`scripts/extract-release-notes.py` 会抽取该 `##` 标题之下直到下一个 `##` 之间的全部正文）：
@@ -98,7 +99,7 @@ pip install "https://github.com/netizen7777/castrun/releases/download/vX.Y.Z/cas
 ### Step 4：本地预检门禁（全部绿灯后再推送）
 
 ```bash
-# 1. 版本号 5 处一致性校验
+# 1. 版本号 6 处一致性校验
 python scripts/bump-version.py --check vX.Y.Z
 
 # 2. 校验 Changelog 提取（含模拟 Windows cp1252 控制台输出）

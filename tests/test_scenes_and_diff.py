@@ -41,13 +41,14 @@ class TestSceneParserAndLoader(unittest.TestCase):
             scenes = load_scenes(home_override=home_dir)
             self.assertEqual(
                 list(scenes.keys()),
-                ["plan", "check", "review", "ask", "scout", "blast-radius"],
+                ["plan", "check", "review", "ask", "scout", "blast-radius", "interrogate"],
             )
 
             for sid, spec in scenes.items():
                 self.assertIsInstance(spec, SceneSpec)
                 self.assertEqual(spec.id, sid)
-                self.assertEqual(spec.access, "read")
+                expected_access = "sandbox" if sid == "interrogate" else "read"
+                self.assertEqual(spec.access, expected_access)
                 self.assertFalse(spec.is_user_override)
                 self.assertTrue(Path(spec.source_path).is_file())
                 self.assertTrue(spec.name)

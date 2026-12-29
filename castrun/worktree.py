@@ -36,6 +36,11 @@ _FALLBACK_WORKSPACE_GLOBS: tuple[str, ...] = (
 _PRUNE_SCAN_DIRS: frozenset[str] = frozenset({"node_modules", ".git", ".venv"})
 
 
+def _is_secret_env_filename(name: str) -> bool:
+    low = name.lower()
+    return low.startswith(".env") and not low.endswith((".example", ".sample", ".template"))
+
+
 def _resolve_safe_rel_pair(
     src: Path,
     dst: Path,
@@ -321,7 +326,7 @@ def _run_pnpm_offline_install(dst: Path) -> None:
 
 def _git(repo_path: Path | str, args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-C", str(repo_path), *args],
+        ["git", "-c", "core.quotePath=false", "-C", str(repo_path), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -342,6 +347,30 @@ def _parse_porcelain_paths(porcelain_output: str) -> set[str]:
             paths.add(new_p.strip().strip('"'))
         else:
             paths.add(entry.strip().strip('"'))
+    return paths
+
+
+def _parse_porcelain_z_paths(porcelain_z_output: str) -> set[str]:
+    paths: set[str] = set()
+    tokens = porcelain_z_output.split("\x00")
+    if tokens and tokens[-1] == "":
+        tokens = tokens[:-1]
+    i = 0
+    n = len(tokens)
+    while i < n:
+        rec = tokens[i]
+        i += 1
+        if len(rec) < 4 or rec[2] != " ":
+            continue
+        xy = rec[:2]
+        path1 = rec[3:]
+        if path1:
+            paths.add(path1)
+        if ("R" in xy or "C" in xy) and i < n:
+            orig_path = tokens[i]
+            i += 1
+            if orig_path:
+                paths.add(orig_path)
     return paths
 
 
@@ -380,8 +409,8 @@ def capture_git_baseline(repo_path: Path | str) -> dict[str, Any]:
 
     head_res = _git(p, ["rev-parse", "HEAD"])
     head = head_res.stdout.strip() if head_res.returncode == 0 else None
-    status_res = _git(p, ["status", "--porcelain=v1", "-uall"])
-    dirty = _parse_porcelain_paths(status_res.stdout) if status_res.returncode == 0 else set()
+    status_res = _git(p, ["status", "--porcelain=v1", "-z", "-uall"])
+    dirty = _parse_porcelain_z_paths(status_res.stdout) if status_res.returncode == 0 else set()
     return {"is_git": True, "head": head, "dirty_files": dirty}
 
 
@@ -403,15 +432,15 @@ def collect_diff_and_audit(
     cur_head_res = _git(p, ["rev-parse", "HEAD"])
     cur_head = cur_head_res.stdout.strip() if cur_head_res.returncode == 0 else None
     if base_head and cur_head and base_head != cur_head:
-        diff_names = _git(p, ["diff", "--name-only", base_head, cur_head])
+        diff_names = _git(p, ["diff", "--name-only", "-z", base_head, cur_head])
         if diff_names.returncode == 0:
-            for line in diff_names.stdout.splitlines():
-                if line.strip():
-                    changed.add(line.strip())
+            for entry in diff_names.stdout.split("\x00"):
+                if entry:
+                    changed.add(entry)
 
-    status_res = _git(p, ["status", "--porcelain=v1", "-uall"])
+    status_res = _git(p, ["status", "--porcelain=v1", "-z", "-uall"])
     if status_res.returncode == 0:
-        cur_dirty = _parse_porcelain_paths(status_res.stdout)
+        cur_dirty = _parse_porcelain_z_paths(status_res.stdout)
         changed.update(cur_dirty - pre_dirty)
 
     sorted_changed = sorted(changed)
@@ -429,13 +458,13 @@ def collect_diff_and_audit(
         if diff_res.returncode == 0 and diff_res.stdout:
             patch_parts.append(diff_res.stdout)
 
-    untracked_res = _git(p, ["ls-files", "--others", "--exclude-standard"])
+    untracked_res = _git(p, ["ls-files", "--others", "--exclude-standard", "-z"])
     if untracked_res.returncode == 0:
         repo_resolved = p.resolve()
         untracked_new = [
-            f.strip()
-            for f in untracked_res.stdout.splitlines()
-            if f.strip() and f.strip() not in pre_dirty
+            f
+            for f in untracked_res.stdout.split("\x00")
+            if f and f not in pre_dirty
         ]
         for uf in untracked_new:
             uf_path = p / uf
@@ -475,9 +504,9 @@ def audit_read_repos(
         after = capture_git_baseline(repo_path)
         bad_files: set[str] = set()
         if before.get("head") and after.get("head") and before["head"] != after["head"]:
-            diff_res = _git(repo_path, ["diff", "--name-only", before["head"], after["head"]])
+            diff_res = _git(repo_path, ["diff", "--name-only", "-z", before["head"], after["head"]])
             if diff_res.returncode == 0:
-                bad_files.update(line.strip() for line in diff_res.stdout.splitlines() if line.strip())
+                bad_files.update(entry for entry in diff_res.stdout.split("\x00") if entry)
         new_dirty = set(after.get("dirty_files", set())) - set(before.get("dirty_files", set()))
         bad_files.update(new_dirty)
         if bad_files:
@@ -544,6 +573,7 @@ class WorktreeManager:
         owned_paths: list[str] | None = None,
         copy_env_files: bool = True,
         trust_repo_hooks: bool = False,
+        sandbox_strict: bool = False,
     ) -> dict[str, str]:
         """Prepare ignored env files, dependencies, and optional setup hooks inside worktree.
 
@@ -555,9 +585,9 @@ class WorktreeManager:
         effective_strategy = str(override.get("bootstrap_strategy") or strategy or "auto")
         extra_env: dict[str, str] = {}
 
-        if copy_env_files:
+        if copy_env_files and not sandbox_strict:
             for item in src.iterdir():
-                if not item.name.startswith(".env") or item.name.endswith((".example", ".sample", ".template")):
+                if not _is_secret_env_filename(item.name):
                     continue
                 if item.is_symlink():
                     # Always check sensitive anchors first, then block any symlink escaping src
@@ -572,10 +602,34 @@ class WorktreeManager:
                     copy_sanitized_env_file(item, target)
 
         for raw_rel in override.get("copy_files", []):
+            rel_str = str(raw_rel or "").strip()
+            if (
+                not rel_str
+                or "\x00" in rel_str
+                or rel_str.startswith(("/", "\\"))
+                or Path(rel_str).is_absolute()
+                or ".." in Path(rel_str).parts
+            ):
+                raise UnsafePathError(f"Unsafe copy_files entry in .castrun.json: {raw_rel!r}")
+            rel_parts = Path(rel_str).parts
+            if not rel_parts:
+                raise UnsafePathError(f"Unsafe copy_files entry in .castrun.json: {raw_rel!r}")
+            if (not copy_env_files or sandbox_strict) and _is_secret_env_filename(rel_parts[-1]):
+                continue
+            if sandbox_strict:
+                cur_src_chk = src
+                has_src_symlink = False
+                for part in rel_parts:
+                    cur_src_chk = cur_src_chk / part
+                    if cur_src_chk.is_symlink() or platform_utils.is_dir_link(cur_src_chk):
+                        has_src_symlink = True
+                        break
+                if has_src_symlink:
+                    continue
             src_f, dst_f = _resolve_safe_rel_pair(src, dst, raw_rel, field_name="copy_files")
-            if src_f.is_file() and not dst_f.exists():
+            if not src_f.is_symlink() and src_f.is_file() and not os.path.lexists(dst_f):
                 dst_f.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_f, dst_f)
+                shutil.copy2(src_f, dst_f, follow_symlinks=False)
 
         safe_cow_dirs: list[tuple[tuple[str, ...], Path, Path]] = []
         raw_cow_dirs = override.get("cow_dirs") or []
@@ -609,10 +663,11 @@ class WorktreeManager:
                 if is_pnpm:
                     _run_pnpm_offline_install(dst)
             elif effective_strategy == "symlink":
-                for rel_nm in _discover_node_modules_rel_paths(src, dst):
-                    dst_nm = dst / rel_nm
-                    if not os.path.lexists(dst_nm):
-                        platform_utils.create_dir_link(src / rel_nm, dst_nm)
+                if not sandbox_strict:
+                    for rel_nm in _discover_node_modules_rel_paths(src, dst):
+                        dst_nm = dst / rel_nm
+                        if not os.path.lexists(dst_nm):
+                            platform_utils.create_dir_link(src / rel_nm, dst_nm)
             elif effective_strategy in ("auto", "cow"):
                 nm_rel_paths = _discover_node_modules_rel_paths(src, dst)
                 if cow_probe is not None and cow_probe.supported:
@@ -622,14 +677,14 @@ class WorktreeManager:
                         if os.path.lexists(dst_nm):
                             continue
                         ok, _err = platform_utils.cow_clone_dir(src_nm, dst_nm)
-                        if not ok and not touches_pkg_json:
+                        if not ok and not touches_pkg_json and not sandbox_strict:
                             platform_utils.create_dir_link(src_nm, dst_nm)
                     if touches_pkg_json and is_pnpm:
                         _run_pnpm_offline_install(dst)
                 else:
                     if is_pnpm and touches_pkg_json:
                         _run_pnpm_offline_install(dst)
-                    else:
+                    elif not sandbox_strict:
                         for rel_nm in nm_rel_paths:
                             dst_nm = dst / rel_nm
                             if not os.path.lexists(dst_nm):
@@ -656,7 +711,7 @@ class WorktreeManager:
                     )
 
         setup_cmd = override.get("setup_cmd")
-        if setup_cmd:
+        if setup_cmd and (not sandbox_strict or trust_repo_hooks):
             hooks_trusted = is_repo_hooks_trusted(
                 src,
                 home_override=self.home_override,
