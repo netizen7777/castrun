@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import json
 import os
 import shutil
 import signal
@@ -24,6 +26,17 @@ _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _DETACHED_PROCESS = 0x00000008
 _CREATE_NO_WINDOW = 0x08000000
 
+_POSIX_DETACHED_PID_PREFIX = "CASTRUN_DETACHED_PID="
+_POSIX_DETACHED_LAUNCHER = (
+    "import json, subprocess, sys; "
+    "cmd = json.loads(sys.argv[1]); "
+    "proc = subprocess.Popen("
+    "cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+    "stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True"
+    "); "
+    f"sys.stdout.write(f'{_POSIX_DETACHED_PID_PREFIX}{{proc.pid}}\\n')"
+)
+
 
 def is_windows() -> bool:
     """Return True when running on Windows."""
@@ -41,12 +54,119 @@ def subprocess_group_kwargs(*, detached: bool = False) -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+def _parse_proc_stat_state(raw_stat: str) -> str:
+    """Extract the single-character process state from Linux `/proc/<pid>/stat`."""
+    rparen = raw_stat.rfind(")")
+    if rparen < 0:
+        return ""
+    rest = raw_stat[rparen + 1 :].lstrip()
+    return rest[:1].upper() if rest else ""
+
+
+def _is_posix_zombie_pid(pid: int) -> bool:
+    """Return True if *pid* is definitively a POSIX zombie/dead process (`Z` / `X`)."""
+    if pid <= 0 or pid == os.getpid() or is_windows():
+        return False
+
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return _parse_proc_stat_state(raw) in ("Z", "X")
+
+    try:
+        res = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if res.returncode != 0:
+        return False
+    state = (res.stdout or "").strip().upper()
+    return state.startswith("Z")
+
+
+def spawn_detached_process(
+    cmd: Sequence[str],
+    *,
+    cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int | None, str | None]:
+    """Spawn a detached background process without leaving an unreaped zombie under long-lived parents.
+
+    On POSIX, spawns a short-lived trampoline child (immediately reaped via `subprocess.run`)
+    which starts the real process in its own session and exits so PID 1 / system subreaper
+    adopts it. This avoids both unreaped zombies and unsafe direct `os.fork()` in multi-threaded
+    Python processes. On Windows, spawns directly with detached creation flags.
+    """
+    argv = [str(part) for part in cmd]
+    if not argv:
+        return None, "command must not be empty"
+
+    if is_windows():
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                cwd=str(cwd) if cwd is not None else None,
+                env=dict(env) if env is not None else None,
+                **subprocess_group_kwargs(detached=True),
+            )
+            return int(proc.pid), None
+        except OSError as exc:
+            return None, str(exc)
+
+    try:
+        res = subprocess.run(
+            [sys.executable, "-c", _POSIX_DETACHED_LAUNCHER, json.dumps(argv)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(cwd) if cwd is not None else None,
+            env=dict(env) if env is not None else None,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc)
+
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip() or (
+            f"detached launcher exited with code {res.returncode}"
+        )
+        return None, detail
+
+    for raw_line in reversed((res.stdout or "").splitlines()):
+        line = raw_line.strip()
+        if line.startswith(_POSIX_DETACHED_PID_PREFIX):
+            raw_pid = line[len(_POSIX_DETACHED_PID_PREFIX) :].strip()
+            try:
+                pid = int(raw_pid)
+            except ValueError:
+                return None, f"detached launcher returned invalid PID: {raw_pid!r}"
+            if pid <= 0:
+                return None, f"detached launcher returned invalid PID: {pid}"
+            return pid, None
+    return None, "detached launcher did not report a child PID"
+
+
 def pid_alive(
     pid: int,
     *,
     kill_fn: Callable[[int, int], None] | None = None,
 ) -> bool:
-    """Return True if a process with the given PID is currently alive."""
+    """Return True if a process with the given PID is currently alive (excluding POSIX zombies)."""
     if pid <= 0:
         return False
 
@@ -72,6 +192,8 @@ def pid_alive(
     except PermissionError:
         return True
     except OSError:
+        return False
+    if (kill_fn is None or kill_fn is os.kill) and _is_posix_zombie_pid(pid):
         return False
     return True
 

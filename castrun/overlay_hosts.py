@@ -772,17 +772,7 @@ def _spawn_overlay_daemon(
     if standalone:
         cmd.append("--standalone")
 
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            **platform_utils.subprocess_group_kwargs(detached=True),
-        )
-        return int(proc.pid), None
-    except OSError as exc:
-        return None, str(exc)
+    return platform_utils.spawn_detached_process(cmd)
 
 
 def register_overlay_owner(

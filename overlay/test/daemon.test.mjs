@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { fileURLToPath } from 'node:url';
 
 import {
   CdpClient,
@@ -24,7 +26,10 @@ import {
   AdminLoopbackProxy,
   OverlayDaemon,
   atomicWriteJson,
+  defaultIsPidAlive,
+  isPosixZombiePid,
   parseCliArgs,
+  parseProcStatState,
   pruneDeadOwners,
 } from '../daemon.mjs';
 import {
@@ -2881,5 +2886,128 @@ test('OverlayDaemon persists acknowledgeFailure per origin and broadcasts immedi
   } finally {
     fs.rmSync(homeDir, { recursive: true, force: true });
     fs.rmSync(hostFilesDir, { recursive: true, force: true });
+  }
+});
+
+test('defaultIsPidAlive and isPosixZombiePid reject POSIX zombie states on Linux and macOS', () => {
+  assert.equal(parseProcStatState('1234 (node) Z 1 1 1'), 'Z');
+  assert.equal(parseProcStatState('1234 (node (worker 1)) X 1 1 1'), 'X');
+  assert.equal(parseProcStatState('1234 (node) S 1 1 1'), 'S');
+  assert.equal(parseProcStatState('bad'), '');
+
+  assert.equal(
+    isPosixZombiePid(99999, {
+      platform: 'linux',
+      readFileSync: () => '99999 (node (overlay)) Z 1 99999 99999',
+    }),
+    true,
+  );
+  assert.equal(
+    isPosixZombiePid(99999, {
+      platform: 'linux',
+      readFileSync: () => '99999 (node) S 1 99999 99999',
+    }),
+    false,
+  );
+  assert.equal(
+    isPosixZombiePid(99999, {
+      platform: 'darwin',
+      execFileSync: () => 'Z+\n',
+    }),
+    true,
+  );
+  assert.equal(
+    isPosixZombiePid(99999, {
+      platform: 'darwin',
+      execFileSync: () => 'Ss\n',
+    }),
+    false,
+  );
+  assert.equal(isPosixZombiePid(99999, { platform: 'win32' }), false);
+  assert.equal(isPosixZombiePid(process.pid), false);
+
+  assert.equal(defaultIsPidAlive(process.pid), true);
+  assert.equal(
+    defaultIsPidAlive(99999, {
+      killFn: () => {},
+      isZombiePid: () => true,
+    }),
+    false,
+  );
+  assert.equal(
+    defaultIsPidAlive(99999, {
+      killFn: () => {},
+      isZombiePid: () => false,
+    }),
+    true,
+  );
+});
+
+test('CLI daemon entry stays alive with zero CDP targets and shuts down cleanly on SIGTERM', async () => {
+  const homeDir = makeTempDir('castrun-daemon-keepalive-');
+  const fakeUserHome = makeTempDir('castrun-user-home-');
+  const daemonScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../daemon.mjs');
+  const statusPath = path.join(homeDir, 'overlay-status.json');
+  const lockPath = path.join(homeDir, 'overlay-daemon.lock');
+
+  const child = spawn(
+    process.execPath,
+    [daemonScript, '--home', homeDir, '--port', '29998', '--standalone'],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        HOME: fakeUserHome,
+        USERPROFILE: fakeUserHome,
+        APPDATA: fakeUserHome,
+        LOCALAPPDATA: fakeUserHome,
+        XDG_CONFIG_HOME: fakeUserHome,
+      },
+    },
+  );
+
+  let stderrBuf = '';
+  child.stderr.on('data', (chunk) => {
+    stderrBuf += String(chunk);
+  });
+
+  try {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) {
+        assert.fail(`daemon exited prematurely with code ${child.exitCode}: ${stderrBuf}`);
+      }
+      if (fs.existsSync(statusPath)) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.equal(fs.existsSync(statusPath), true, 'overlay-status.json should be written');
+
+    // Keep waiting after initial scan with 0 targets — unref'd timers would have exited immediately here.
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(child.exitCode, null, `daemon must stay alive with 0 targets: ${stderrBuf}`);
+    assert.equal(defaultIsPidAlive(child.pid), true);
+
+    const exitPromise = new Promise((resolve) => {
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    child.kill('SIGTERM');
+    const exitRes = await Promise.race([
+      exitPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout waiting for SIGTERM exit')), 4000)),
+    ]);
+    assert.equal(exitRes.code, 0);
+    assert.equal(fs.existsSync(lockPath), false, 'SIGTERM shutdown should clean lock file');
+  } finally {
+    if (child.exitCode === null) {
+      try {
+        child.kill('SIGKILL');
+      } catch (_err) {
+        // ignore
+      }
+    }
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(fakeUserHome, { recursive: true, force: true });
   }
 });

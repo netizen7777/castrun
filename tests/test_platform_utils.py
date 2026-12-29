@@ -685,3 +685,116 @@ def test_cow_real_apfs_clone_isolation_on_macos(tmp_path: Path) -> None:
     # Mutating clone must not mutate original
     (dst_nm / "demo-pkg" / "index.js").write_text("module.exports = 2;\n", encoding="utf-8")
     assert (src_nm / "index.js").read_text(encoding="utf-8") == "module.exports = 1;\n"
+
+
+def test_posix_zombie_pid_detection_linux_and_macos() -> None:
+    assert platform_utils._parse_proc_stat_state("1234 (node) Z 1 1 1") == "Z"
+    assert platform_utils._parse_proc_stat_state("1234 (node (worker 1)) X 1 1 1") == "X"
+    assert platform_utils._parse_proc_stat_state("1234 (python3) S 1 1 1") == "S"
+    assert platform_utils._parse_proc_stat_state("malformed") == ""
+
+    # Simulated Linux /proc/<pid>/stat
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch.object(sys, "platform", "linux"),
+        patch.object(Path, "read_text", return_value="9999 (node (overlay)) Z 1 9999 9999"),
+    ):
+        assert platform_utils._is_posix_zombie_pid(9999) is True
+
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch.object(sys, "platform", "linux"),
+        patch.object(Path, "read_text", return_value="9999 (node) S 1 9999 9999"),
+    ):
+        assert platform_utils._is_posix_zombie_pid(9999) is False
+
+    # Simulated macOS `ps -o stat= -p <pid>`
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch.object(sys, "platform", "darwin"),
+        patch(
+            "castrun.platform_utils.subprocess.run",
+            return_value=subprocess.CompletedProcess(["ps"], 0, "Z+\n", ""),
+        ),
+    ):
+        assert platform_utils._is_posix_zombie_pid(9999) is True
+
+    with (
+        patch.object(platform_utils, "is_windows", return_value=False),
+        patch.object(sys, "platform", "darwin"),
+        patch(
+            "castrun.platform_utils.subprocess.run",
+            return_value=subprocess.CompletedProcess(["ps"], 0, "Ss\n", ""),
+        ),
+    ):
+        assert platform_utils._is_posix_zombie_pid(9999) is False
+
+    # Current process and Windows are never reported as POSIX zombies
+    assert platform_utils._is_posix_zombie_pid(os.getpid()) is False
+    with patch.object(platform_utils, "is_windows", return_value=True):
+        assert platform_utils._is_posix_zombie_pid(9999) is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX zombie process semantics only")
+def test_pid_alive_rejects_real_posix_zombie() -> None:
+    import time as _time
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        # Wait until the exited unreaped child transitions into zombie state
+        deadline = _time.monotonic() + 5.0
+        while _time.monotonic() < deadline:
+            if platform_utils._is_posix_zombie_pid(proc.pid):
+                break
+            _time.sleep(0.02)
+        assert platform_utils._is_posix_zombie_pid(proc.pid), "Expected unreaped exited child to be zombie"
+        # os.kill(pid, 0) still succeeds on a POSIX zombie, but pid_alive() must return False
+        os.kill(proc.pid, 0)
+        assert platform_utils.pid_alive(proc.pid) is False
+    finally:
+        proc.wait(timeout=5)
+
+
+def test_spawn_detached_process_windows_and_validation() -> None:
+    pid, err = platform_utils.spawn_detached_process([])
+    assert pid is None
+    assert err
+
+    fake_proc = SimpleNamespace(pid=43210)
+    with (
+        patch.object(platform_utils, "is_windows", return_value=True),
+        patch("castrun.platform_utils.subprocess.Popen", return_value=fake_proc) as mock_popen,
+    ):
+        pid, err = platform_utils.spawn_detached_process(["node", "daemon.mjs"])
+    assert pid == 43210
+    assert err is None
+    mock_popen.assert_called_once()
+    assert "creationflags" in mock_popen.call_args.kwargs
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX detached reparenting test only")
+def test_spawn_detached_process_avoids_zombie_under_long_lived_parent() -> None:
+    import time as _time
+
+    pid, err = platform_utils.spawn_detached_process(
+        [sys.executable, "-c", "import time; time.sleep(0.05)"]
+    )
+    assert err is None
+    assert isinstance(pid, int) and pid > 0
+
+    # Must not be a direct child of the current process (trampoline was reaped & grandchild reparented)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)
+
+    # Once the short-lived grandchild exits, it must be reaped cleanly without turning into a zombie
+    deadline = _time.monotonic() + 5.0
+    while _time.monotonic() < deadline and platform_utils.pid_alive(pid):
+        _time.sleep(0.03)
+    assert platform_utils.pid_alive(pid) is False
+    assert platform_utils._is_posix_zombie_pid(pid) is False
+

@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 
 import {
   CdpClient,
@@ -78,16 +78,73 @@ function utcNowIso(nowMs = Date.now()) {
   return new Date(nowMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-export function defaultIsPidAlive(pid) {
+export function parseProcStatState(rawStat) {
+  if (typeof rawStat !== 'string' || !rawStat) {
+    return '';
+  }
+  const rparen = rawStat.lastIndexOf(')');
+  if (rparen < 0) {
+    return '';
+  }
+  const rest = rawStat.slice(rparen + 1).trimStart();
+  return rest ? rest[0].toUpperCase() : '';
+}
+
+export function isPosixZombiePid(pid, options = {}) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+    return false;
+  }
+  const platform = options.platform || process.platform;
+  if (platform === 'win32') {
+    return false;
+  }
+  const readFileSyncFn =
+    typeof options.readFileSync === 'function' ? options.readFileSync : fs.readFileSync;
+  const execFileSyncFn =
+    typeof options.execFileSync === 'function' ? options.execFileSync : execFileSync;
+
+  if (platform === 'linux') {
+    try {
+      const raw = String(readFileSyncFn(`/proc/${pid}/stat`, 'utf8'));
+      const state = parseProcStatState(raw);
+      return state === 'Z' || state === 'X';
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  try {
+    const out = String(
+      execFileSyncFn('ps', ['-o', 'stat=', '-p', String(pid)], {
+        encoding: 'utf8',
+        timeout: 1500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }) || '',
+    )
+      .trim()
+      .toUpperCase();
+    return out.startsWith('Z');
+  } catch (_err) {
+    return false;
+  }
+}
+
+export function defaultIsPidAlive(pid, options = {}) {
   if (!Number.isInteger(pid) || pid <= 0) {
     return false;
   }
+  const killFn = typeof options.killFn === 'function' ? options.killFn : process.kill;
   try {
-    process.kill(pid, 0);
-    return true;
+    killFn(pid, 0);
   } catch (err) {
     return Boolean(err && err.code === 'EPERM');
   }
+  if (options.killFn && options.killFn !== process.kill && typeof options.isZombiePid !== 'function') {
+    return true;
+  }
+  const checkZombie =
+    typeof options.isZombiePid === 'function' ? options.isZombiePid : isPosixZombiePid;
+  return !checkZombie(pid);
 }
 
 /**
@@ -615,6 +672,7 @@ export class OverlayDaemon {
 
     this._onExit =
       typeof options.onExit === 'function' ? options.onExit : null;
+    this._keepAlive = Boolean(options.keepAlive);
 
     /** @type {Map<string, { key: string, hostId: string, origin: string, targetId: string, wsUrl: string, port: number, client: CdpClient }>} */
     this.sessions = new Map();
@@ -701,8 +759,10 @@ export class OverlayDaemon {
       void this.pollAndPushState().catch(() => {});
     }, this.pollIntervalMs);
 
-    for (const t of [leaseTimer, scanTimer, pollTimer]) {
-      if (typeof t.unref === 'function') t.unref();
+    if (!this._keepAlive) {
+      for (const t of [leaseTimer, scanTimer, pollTimer]) {
+        if (typeof t.unref === 'function') t.unref();
+      }
     }
     this._timers.push(leaseTimer, scanTimer, pollTimer);
 
@@ -1876,6 +1936,7 @@ if (isDirectEntry()) {
     adminPort: cli.port,
     standalone: cli.standalone,
     graceMs: cli.graceMs,
+    keepAlive: true,
     onExit: (code) => {
       process.exit(code);
     },
