@@ -81,6 +81,9 @@ from .usage import has_token_usage, summarize_run_usage
 from .workspace import resolve_target
 
 TERMINAL_RUN_STATUSES = ("completed", "completed_with_errors", "failed")
+HANDOFF_LARGE_DIFF_FILES = 8
+HANDOFF_LARGE_DIFF_BYTES = 16_384
+HANDOFF_LARGE_DIFF_LINES = 300
 _ORIG_ENGINE_RUN_PLAN = DispatcherEngine.run_plan
 
 
@@ -425,6 +428,35 @@ def _format_pending_question_lines(
     return lines
 
 
+def _summarize_run_diff_footprint(store: RunStore, manifest: Any) -> tuple[int, int, int]:
+    """Return (total_changed_files, total_diff_bytes, total_diff_lines) for a run manifest."""
+    total_files = 0
+    total_bytes = 0
+    total_lines = 0
+    seen_paths: set[str] = set()
+    for tid, res in manifest.results.items():
+        total_files += sum(len(v) for v in (res.changed_files or {}).values())
+        raw_path = getattr(res, "diff_path", None)
+        if raw_path:
+            diff_file = Path(str(raw_path).strip())
+        else:
+            diff_file = store.task_dir(manifest.run_id, tid) / "diff.patch"
+        path_str = str(diff_file)
+        if not path_str or path_str in seen_paths:
+            continue
+        seen_paths.add(path_str)
+        try:
+            if not diff_file.is_file():
+                continue
+            raw = diff_file.read_bytes()
+        except OSError:
+            continue
+        total_bytes += len(raw)
+        if raw:
+            total_lines += raw.count(b"\n") + (0 if raw.endswith(b"\n") else 1)
+    return total_files, total_bytes, total_lines
+
+
 def build_handoff(
     run_id: str,
     home_override: Path | str | None = None,
@@ -481,6 +513,20 @@ def build_handoff(
         if ctx_files:
             lines.append(
                 t("cli.handoff.step_context_files", step=3, files=list_sep.join(f"`{f}`" for f in ctx_files))
+            )
+        total_files, total_bytes, total_lines = _summarize_run_diff_footprint(store, manifest)
+        if (
+            total_files >= HANDOFF_LARGE_DIFF_FILES
+            or total_bytes >= HANDOFF_LARGE_DIFF_BYTES
+            or total_lines >= HANDOFF_LARGE_DIFF_LINES
+        ):
+            lines.append(
+                t(
+                    "cli.handoff.large_diff_hint",
+                    files=total_files,
+                    lines=total_lines,
+                    kb=f"{total_bytes / 1024:.1f}",
+                )
             )
     else:
         lines.extend(
@@ -2408,6 +2454,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
         escalate=args.escalate,
         worker=args.worker,
         model=args.model,
+        fresh=bool(getattr(args, "fresh", False)),
     )
     print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
     return 0 if res.status == "completed" else 1
@@ -4054,6 +4101,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("task_id")
     p_res.add_argument("--prompt", required=True)
     p_res.add_argument("--escalate", action="store_true")
+    p_res.add_argument("--fresh", action="store_true", help=t("cli.argparse.resume.fresh"))
     p_res.add_argument("--worker")
     p_res.add_argument("--model")
     p_res.add_argument(

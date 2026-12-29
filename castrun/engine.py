@@ -2581,6 +2581,7 @@ class DispatcherEngine:
         worker: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        fresh: bool = False,
         *,
         manifest: RunManifest | None = None,
         manifest_lock: asyncio.Lock | None = None,
@@ -2785,7 +2786,8 @@ class DispatcherEngine:
         prev_eff_norm = (prev_res.effort or "").strip().lower() or None
         target_eff_norm = (target_effort or "").strip().lower() or None
         must_reset_session = (
-            bool(escalate)
+            bool(fresh)
+            or bool(escalate)
             or (target_worker != prev_res.worker)
             or (target_model != prev_res.model)
             or (target_eff_norm != prev_eff_norm)
@@ -2804,10 +2806,18 @@ class DispatcherEngine:
             if prev_res.error or prev_res.verify_output:
                 prior_notes_parts.append(str(prev_res.error or prev_res.verify_output))
             prior_notes = "\n".join(prior_notes_parts) or "无"
+            raw_diff_path = getattr(prev_res, "diff_path", None)
+            if raw_diff_path:
+                prev_diff_path: str | None = str(raw_diff_path).strip() or None
+            else:
+                candidate_diff = self.store.task_dir(run_id, task_id) / "diff.patch"
+                prev_diff_path = str(candidate_diff) if candidate_diff.is_file() else None
+            diff_line = f"上一轮 Diff 文件：{prev_diff_path}\n" if prev_diff_path else ""
             effective_prompt = (
                 f"{header}\n"
                 f"上一轮由 {prev_res.worker} ({prev_res.model}{prev_effort_str}) 执行，状态：{prev_res.status}。\n"
                 f"已有改动文件：{prev_res.changed_files}\n"
+                f"{diff_line}"
                 f"上一轮摘要/报错/验证输出：{prior_notes}\n\n"
                 f"原始任务要求：\n{task.prompt}\n\n"
                 f"本轮修复要求：\n{prompt}"
@@ -3161,6 +3171,7 @@ class DispatcherEngine:
         worker: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        fresh: bool = False,
     ) -> TaskResult:
         """Synchronous wrapper around resume_task_async."""
         return asyncio.run(
@@ -3172,6 +3183,7 @@ class DispatcherEngine:
                 worker=worker,
                 model=model,
                 effort=effort,
+                fresh=fresh,
             )
         )
 

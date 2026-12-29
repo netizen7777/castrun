@@ -81,6 +81,7 @@
      castrun resume-run <run_id>
      ```
    - **返工**：`castrun resume <run_id> <task_id> --prompt "具体修改意见..."`（前 3 轮原地续聊）。
+   - **干净重跑（`--fresh`）**：当旧会话陷入错误推理、上下文被污染或同会话连续返工无进展时，加 `--fresh` 丢弃旧会话 ID，并自动携带上一轮改动文件、Diff 路径与原始任务要求开启干净新会话：`castrun resume <run_id> <task_id> --prompt "具体修改意见..." --fresh`。
    - **升档**：多次失败或疑难问题用 `castrun resume <run_id> <task_id> --prompt "..." --escalate` 切入 `hard` 强力池。
    - **收尾**：`worktree` 任务经用户确认后执行 `castrun merge <run_id>`，全量验证后再 `castrun cleanup <run_id>`。
    - **复盘**：`castrun audit [conversation_id]` 查看 token 与缓存命中率。

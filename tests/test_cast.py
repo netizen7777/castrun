@@ -939,7 +939,10 @@ class TestCastEngineAndCli(unittest.TestCase):
             _init_git_repo(repo)
             save_config(DEFAULT_CONFIG, home_override=home)
 
-            self.assertEqual(BUILTIN_SCENE_IDS, frozenset({"ask", "check", "plan", "review", "scout"}))
+            self.assertEqual(
+                BUILTIN_SCENE_IDS,
+                frozenset({"ask", "blast-radius", "check", "plan", "review", "scout"}),
+            )
 
             # 1. Built-in scene metadata localization (en vs zh-CN) + prompt single-source invariant
             review_scene = get_scene("review", home_override=home)
@@ -948,6 +951,33 @@ class TestCastEngineAndCli(unittest.TestCase):
             self.assertIn("uncommitted diffs", localized_scene_field(review_scene, "gist", lang="en"))
             self.assertIn("Treat findings as leads", localized_scene_field(review_scene, "after", lang="en"))
             self.assertIn("只读代码审查员", localized_scene_field(review_scene, "first_prompt", lang="en"))
+            self.assertIn("静态源码推理", review_scene.first_prompt)
+            self.assertIn("已运行证实", review_scene.first_prompt)
+
+            blast_scene = get_scene("blast-radius", home_override=home)
+            self.assertEqual(blast_scene.no, 6)
+            self.assertEqual(blast_scene.access, "read")
+            self.assertEqual(blast_scene.effort, "high")
+            self.assertEqual(blast_scene.max_rounds, 2)
+            self.assertTrue(blast_scene.diff)
+            self.assertIsNotNone(blast_scene.followup_prompt)
+            for marker in (
+                "L1 推测",
+                "L2 源码行",
+                "L3 路径推演",
+                "L4 实跑测试或脚本",
+                "L5 运行态复现",
+                "改动实质",
+                "安全核心前提与证据层级",
+                "已确认风险（含 path:line 与影响面）",
+                "已排查安全项",
+                "合入前最低成本验证建议",
+            ):
+                self.assertIn(marker, blast_scene.first_prompt)
+            self.assertEqual(localized_scene_field(blast_scene, "name", lang="zh-CN"), "爆炸半径")
+            self.assertEqual(localized_scene_field(blast_scene, "name", lang="en"), "Blast Radius")
+            self.assertIn("cross-boundary", localized_scene_field(blast_scene, "gist", lang="en"))
+            self.assertIn("L4/L5", localized_scene_field(blast_scene, "after", lang="en"))
 
             # User override preserves customized fields verbatim while localizing untouched built-in fields
             user_scenes = home / "scenes"
@@ -1005,13 +1035,18 @@ class TestCastEngineAndCli(unittest.TestCase):
             self.assertIn("#### Available Scenes", show_en)
             self.assertIn("Review Diff", show_en)
             self.assertIn("Codebase Scout", show_en)
+            self.assertIn("blast-radius", show_en)
+            self.assertIn("Blast Radius", show_en)
             self.assertIn("cooling", show_en)
             self.assertNotIn("审改动", show_en)
+            self.assertNotIn("爆炸半径", show_en)
 
             self.assertIn("### Cast 协同配置", show_zh)
             self.assertIn("#### 可用场景", show_zh)
             self.assertIn("审改动", show_zh)
             self.assertIn("代码摸底", show_zh)
+            self.assertIn("blast-radius", show_zh)
+            self.assertIn("爆炸半径", show_zh)
             self.assertIn("冷却中", show_zh)
 
             # 2. Bilingual error messages & self-fallback notice in resolve_cast_worker

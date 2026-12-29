@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import io
+import os
 import subprocess
 import tempfile
 import unittest
@@ -13,11 +14,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from castrun.cast import run_cast
-from castrun.cli import _cmd_inspect
+from castrun.cli import _cmd_inspect, main as cli_main
 from castrun.config import DEFAULT_CONFIG, save_config
 from castrun.engine import DispatcherEngine
 from castrun.i18n import use_lang
-from castrun.models import PlanSpec, TaskSpec
+from castrun.models import PlanSpec, TaskResult, TaskSpec
 from castrun.runners.base import ProcessResult
 
 
@@ -605,6 +606,113 @@ class TestOrchestratorHardening(unittest.TestCase):
                 self.assertIn("done", out)
                 self.assertIn("all set", out)
                 self.assertIn("phantom.py", out)
+
+    def test_resume_fresh_same_config_resets_session_and_includes_diff_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            engine, _home, repo = self._setup_engine(Path(tmp))
+            plan = PlanSpec(
+                run_name="fresh-resume-same-cfg",
+                tasks=[
+                    TaskSpec(
+                        id="t1",
+                        workspace=str(repo),
+                        worker="antigravity",
+                        model="gemini-4-carbon",
+                        effort="medium",
+                        allow_fallback=False,
+                        prompt="FRESH_ORIGINAL_REQUIREMENT_101",
+                    )
+                ],
+            )
+            calls: list[tuple[object, str | None]] = []
+
+            async def _fake_exec(runner, ctx, events_path, stderr_path, resume_session_id=None):
+                events_path.parent.mkdir(parents=True, exist_ok=True)
+                events_path.write_text("", encoding="utf-8")
+                stderr_path.write_text("", encoding="utf-8")
+                calls.append((ctx, resume_session_id))
+                if len(calls) == 1:
+                    (repo / "app.py").write_text("VALUE = 7\n", encoding="utf-8")
+                    return _proc_result(
+                        response_text="first attempt",
+                        session_id="sess-polluted-1",
+                    )
+                return _proc_result(response_text="clean rework", session_id="sess-clean-2")
+
+            with (
+                patch("castrun.quota.fetch_agy_usage", return_value=([], "offline")),
+                patch("castrun.engine.execute_process", side_effect=_fake_exec),
+            ):
+                engine.run_plan(plan, run_id="run-fresh-1")
+                initial_diff_path = engine.store.task_dir("run-fresh-1", "t1") / "diff.patch"
+                resumed = engine.resume_task(
+                    "run-fresh-1",
+                    "t1",
+                    "Re-verify logic from scratch",
+                    fresh=True,
+                )
+
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(initial_diff_path.is_file())
+            resume_ctx, resume_sid = calls[1]
+            self.assertIsNone(resume_sid)
+            self.assertEqual(resume_ctx.model, "gemini-4-carbon")
+            self.assertEqual(resume_ctx.effort, "medium")
+            self.assertTrue(resume_ctx.prompt.startswith("[Fresh Session Follow-up for Task t1]"))
+            self.assertIn("FRESH_ORIGINAL_REQUIREMENT_101", resume_ctx.prompt)
+            self.assertIn("Re-verify logic from scratch", resume_ctx.prompt)
+            self.assertIn(str(initial_diff_path), resume_ctx.prompt)
+            self.assertIn("app.py", resume_ctx.prompt)
+            self.assertEqual(resumed.session_id, "sess-clean-2")
+
+    def test_cli_resume_fresh_flag_forwarded_to_engine(self) -> None:
+        fake_res = TaskResult(
+            task_id="t1",
+            status="completed",
+            worker="antigravity",
+            model="gemini-4-carbon",
+            session_id="sess-cli-fresh",
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"CASTRUN_SUBAGENT": "0", "CASTRUN_WORKER": "0"},
+                clear=False,
+            ),
+            patch.object(DispatcherEngine, "resume_task", return_value=fake_res) as mock_resume,
+        ):
+            buf_fresh = io.StringIO()
+            with redirect_stdout(buf_fresh):
+                rc_fresh = cli_main(
+                    [
+                        "resume",
+                        "run-cli-1",
+                        "t1",
+                        "--prompt",
+                        "retry cleanly",
+                        "--fresh",
+                        "--origin",
+                        "antigravity",
+                    ]
+                )
+            self.assertEqual(rc_fresh, 0)
+            self.assertTrue(mock_resume.call_args.kwargs["fresh"])
+
+            buf_plain = io.StringIO()
+            with redirect_stdout(buf_plain):
+                rc_plain = cli_main(
+                    [
+                        "resume",
+                        "run-cli-1",
+                        "t1",
+                        "--prompt",
+                        "continue normally",
+                        "--origin",
+                        "antigravity",
+                    ]
+                )
+            self.assertEqual(rc_plain, 0)
+            self.assertFalse(mock_resume.call_args.kwargs["fresh"])
 
 
 if __name__ == "__main__":

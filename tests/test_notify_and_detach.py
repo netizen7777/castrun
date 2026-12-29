@@ -18,7 +18,13 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from castrun.audit import audit_conversation
-from castrun.cli import build_handoff, main as cli_main
+from castrun.cli import (
+    HANDOFF_LARGE_DIFF_BYTES,
+    HANDOFF_LARGE_DIFF_FILES,
+    HANDOFF_LARGE_DIFF_LINES,
+    build_handoff,
+    main as cli_main,
+)
 from castrun.config import DEFAULT_CONFIG, save_config
 from castrun.engine import DispatcherEngine
 from castrun.i18n import use_lang
@@ -1775,6 +1781,116 @@ class TestAntigravityHubDiscoveryAndRouting(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_build_handoff_large_diff_context_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / ".castrun"
+            store = RunStore(home_override=home, origin="antigravity")
+            plan = PlanSpec(
+                run_name="diff-guard-demo",
+                tasks=[TaskSpec(id="t1", prompt="x", workspace=str(root))],
+            )
+            routes = [
+                RouteDecision(
+                    task_id="t1",
+                    track="default",
+                    worker="cursor",
+                    model="model-high",
+                    agy_pool=None,
+                    isolation="direct",
+                    reason="test",
+                    workspace_path=str(root),
+                    primary_repo=str(root),
+                )
+            ]
+            manifest = store.init_run("r-diff-guard", plan, routes, status="completed")
+
+            # 1) Small diff + missing diff.patch gracefully degrades to 0 and does not trigger hint
+            manifest.results["t1"] = TaskResult(
+                task_id="t1",
+                status="completed",
+                worker="cursor",
+                model="model-high",
+                duration_seconds=3.0,
+                changed_files={"repo": ["a.py", "b.py"]},
+                verify_exit_code=0,
+            )
+            store.save_manifest(manifest)
+            with use_lang("zh-CN"):
+                small_zh = build_handoff("r-diff-guard", home_override=home, origin="antigravity")
+            with use_lang("en"):
+                small_en = build_handoff("r-diff-guard", home_override=home, origin="antigravity")
+            self.assertNotIn("上下文保护提示", small_zh)
+            self.assertNotIn("Context-protection note", small_en)
+
+            # 2) Trigger by changed file count threshold (>= HANDOFF_LARGE_DIFF_FILES)
+            manifest.results["t1"] = TaskResult(
+                task_id="t1",
+                status="completed",
+                worker="cursor",
+                model="model-high",
+                duration_seconds=5.0,
+                changed_files={"repo": [f"f{i}.py" for i in range(HANDOFF_LARGE_DIFF_FILES)]},
+                verify_exit_code=0,
+            )
+            store.save_manifest(manifest)
+            with use_lang("zh-CN"):
+                by_files_zh = build_handoff("r-diff-guard", home_override=home, origin="antigravity")
+            with use_lang("en"):
+                by_files_en = build_handoff("r-diff-guard", home_override=home, origin="antigravity")
+            self.assertIn("上下文保护提示", by_files_zh)
+            self.assertIn("castrun cast review", by_files_zh)
+            self.assertIn("Context-protection note", by_files_en)
+            self.assertIn("castrun cast review", by_files_en)
+
+            # 3) Trigger by diff.patch line count threshold (>= HANDOFF_LARGE_DIFF_LINES)
+            store.save_task_diff(
+                "r-diff-guard",
+                "t1",
+                "".join(f"+line {i}\n" for i in range(HANDOFF_LARGE_DIFF_LINES)),
+            )
+            manifest.results["t1"] = TaskResult(
+                task_id="t1",
+                status="completed",
+                worker="cursor",
+                model="model-high",
+                duration_seconds=6.0,
+                changed_files={"repo": ["single.py"]},
+                verify_exit_code=0,
+            )
+            store.save_manifest(manifest)
+            with use_lang("zh-CN"):
+                by_lines_zh = build_handoff("r-diff-guard", home_override=home, origin="antigravity")
+            with use_lang("en"):
+                by_lines_en = build_handoff("r-diff-guard", home_override=home, origin="antigravity")
+            self.assertIn("上下文保护提示", by_lines_zh)
+            self.assertIn(f"约 {HANDOFF_LARGE_DIFF_LINES} 行", by_lines_zh)
+            self.assertIn("Context-protection note", by_lines_en)
+            self.assertIn(f"~{HANDOFF_LARGE_DIFF_LINES} line(s)", by_lines_en)
+
+            # 4) Trigger by diff.patch byte size threshold (>= HANDOFF_LARGE_DIFF_BYTES)
+            store.save_task_diff(
+                "r-diff-guard",
+                "t1",
+                "+" + ("x" * HANDOFF_LARGE_DIFF_BYTES) + "\n",
+            )
+            manifest.results["t1"] = TaskResult(
+                task_id="t1",
+                status="completed",
+                worker="cursor",
+                model="model-high",
+                duration_seconds=7.0,
+                changed_files={"repo": ["minified.js"]},
+                verify_exit_code=0,
+            )
+            store.save_manifest(manifest)
+            with use_lang("zh-CN"):
+                by_bytes_zh = build_handoff("r-diff-guard", home_override=home, origin="antigravity")
+            with use_lang("en"):
+                by_bytes_en = build_handoff("r-diff-guard", home_override=home, origin="antigravity")
+            self.assertIn("上下文保护提示", by_bytes_zh)
+            self.assertIn("Context-protection note", by_bytes_en)
 
 
 if __name__ == "__main__":

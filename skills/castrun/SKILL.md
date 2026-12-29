@@ -12,7 +12,7 @@ description: >-
 
 - **重型工程 `run`**：多文件/跨模块实现、修复或重构。
 - **浏览器/E2E QA 验收**：已完成任务补测，或 `direct` 串行链末尾按需挂载。
-- **轻量只读 `cast`**：盲出方案（`plan`）、挑刺（`check`）、审改动（`review`）、提问（`ask`）、摸底（`scout`）。
+- **轻量只读 `cast`**：盲出方案（`plan`）、挑刺（`check`）、审改动（`review`）、提问（`ask`）、摸底（`scout`）、爆炸半径（`blast-radius`）。
 
 ## 三条不可违背红线
 

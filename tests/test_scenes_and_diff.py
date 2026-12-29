@@ -39,7 +39,10 @@ class TestSceneParserAndLoader(unittest.TestCase):
     def test_builtin_five_scenes_fields_and_prompts(self) -> None:
         with tempfile.TemporaryDirectory() as home_dir:
             scenes = load_scenes(home_override=home_dir)
-            self.assertEqual(list(scenes.keys()), ["plan", "check", "review", "ask", "scout"])
+            self.assertEqual(
+                list(scenes.keys()),
+                ["plan", "check", "review", "ask", "scout", "blast-radius"],
+            )
 
             for sid, spec in scenes.items():
                 self.assertIsInstance(spec, SceneSpec)
