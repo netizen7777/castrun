@@ -19,7 +19,13 @@ from pathlib import Path
 from typing import Any
 
 from . import platform_utils
-from .audit import audit_conversation, current_context_tokens, format_audit
+from .audit import (
+    audit_conversation,
+    audit_runs,
+    current_context_tokens,
+    format_audit,
+    format_runs_audit,
+)
 from .cast import (
     CastError,
     PANEL_INLINE_MEMBER_CHAR_LIMIT,
@@ -702,6 +708,62 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
 
 def _cmd_audit(args: argparse.Namespace) -> int:
     origin = _cmd_origin(args)
+    is_runs = bool(getattr(args, "runs", False))
+    days = getattr(args, "days", None)
+    limit = getattr(args, "limit", None)
+    workspace = getattr(args, "workspace", None)
+    mode = getattr(args, "mode", None)
+    all_origins = bool(getattr(args, "all_origins", False))
+
+    if is_runs and args.conversation_id:
+        print(t("cli.audit.runs_conflict_conv"), file=sys.stderr)
+        return 2
+
+    if not is_runs:
+        runs_only_flags: list[str] = []
+        if days is not None:
+            runs_only_flags.append("--days")
+        if limit is not None:
+            runs_only_flags.append("--limit")
+        if workspace is not None:
+            runs_only_flags.append("--workspace")
+        if mode is not None:
+            runs_only_flags.append("--mode")
+        if all_origins:
+            runs_only_flags.append("--all-origins")
+        if runs_only_flags:
+            print(
+                t("cli.audit.runs_flag_requires_runs", flags=", ".join(runs_only_flags)),
+                file=sys.stderr,
+            )
+            return 2
+    else:
+        if days is not None and days <= 0:
+            print(
+                t("cli.audit.invalid_positive_int", flag="--days", value=days),
+                file=sys.stderr,
+            )
+            return 2
+        if limit is not None and limit <= 0:
+            print(
+                t("cli.audit.invalid_positive_int", flag="--limit", value=limit),
+                file=sys.stderr,
+            )
+            return 2
+        report = audit_runs(
+            origin=origin,
+            all_origins=all_origins,
+            days=days,
+            limit=limit,
+            workspace=workspace,
+            mode=mode or "all",
+        )
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(format_runs_audit(report))
+        return 0
+
     conv = args.conversation_id
     if not conv:
         from .audit import latest_conversation_id
@@ -4193,6 +4255,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_aud.add_argument("conversation_id", nargs="?", help=t("cli.argparse.audit.conversation_id"))
     p_aud.add_argument("--threshold", type=int, default=100_000, help=t("cli.argparse.audit.threshold"))
+    p_aud.add_argument("--runs", action="store_true", help=t("cli.argparse.audit.runs"))
+    p_aud.add_argument("--days", type=int, default=None, help=t("cli.argparse.audit.days"))
+    p_aud.add_argument("--limit", type=int, default=None, help=t("cli.argparse.audit.limit"))
+    p_aud.add_argument("--workspace", default=None, help=t("cli.argparse.audit.workspace"))
+    p_aud.add_argument(
+        "--mode",
+        choices=["all", "run", "cast"],
+        default=None,
+        help=t("cli.argparse.audit.mode"),
+    )
+    p_aud.add_argument("--all-origins", action="store_true", help=t("cli.argparse.audit.all_origins"))
     p_aud.add_argument("--json", action="store_true")
     _add_origin_arg(p_aud)
     _add_lang_arg(p_aud, suppress_default=True)
