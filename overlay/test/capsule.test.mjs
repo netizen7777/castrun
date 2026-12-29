@@ -3627,12 +3627,356 @@ test('delayed main titlebar rendering transitions smoothly from unmounted_wait t
     assert.equal(host.parentNode, toolbar);
     assert.equal(win.__castrunOverlayState?.mounted, true);
     assert.equal(win.__castrunOverlayState?.strategy, 'titlebar_container');
+    assert.equal(host.style.display, 'inline-flex', 'reconcile mount must run renderAll()');
+    const triggerBtn = host.shadowRoot.children.find((n) => n.tagName === 'BUTTON');
+    assert.ok(triggerBtn, 'trigger button must exist in shadow root');
+    assert.ok(
+      triggerBtn.children.length > 0,
+      'delayed reconcile mount must populate trigger button content instead of leaving an empty pill'
+    );
 
     win[UNMOUNT_HOOK_NAME]?.();
   } finally {
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;
   }
+});
+
+test('delayed reconcile mount in idle icon mode renders logo SVG and is-icon class without needing a new update push', () => {
+  const { MockNode, doc, win } = createMiniDom();
+  doc.createElementNS = (_ns, tag) => new MockNode(tag);
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const timers = createFakeTimerHarness();
+  globalThis.setTimeout = timers.setTimer;
+  globalThis.clearTimeout = timers.clearTimer;
+
+  const script = buildInjectScript({
+    origin: 'antigravity',
+    hostId: 'antigravity_desktop',
+    snapshot: { origin: 'antigravity', active_count: 0, runs: [] },
+    config: { capsule: { enabled: true, idle_mode: 'icon' }, appearance: { language: 'zh-CN' } },
+  });
+
+  try {
+    new Function('window', 'document', script)(win, doc);
+    assert.equal(win.__castrunOverlayState?.mounted, false);
+
+    // usage-monitor peer renders lazily in top main titlebar
+    const bar = new MockNode('div');
+    bar.className = 'agy-layout-vars flex items-center justify-end shrink-0';
+    bar.getBoundingClientRect = () => ({ left: 820, right: 1268, top: 6, bottom: 32, width: 448, height: 26 });
+    const usagePeer = new MockNode('div');
+    usagePeer.id = 'ag-usage-monitor-capsule';
+    usagePeer.getBoundingClientRect = () => ({ left: 1120, right: 1220, top: 6, bottom: 32, width: 100, height: 26 });
+    bar.appendChild(usagePeer);
+    doc.body.appendChild(bar);
+    doc._registerSelector('#ag-usage-monitor-capsule', usagePeer);
+
+    timers.advanceBy(500);
+    const host = doc.getElementById(ROOT_ELEMENT_ID);
+    assert.ok(host, 'host should mount next to usage-monitor peer on reconcile');
+    assert.equal(host.style.display, 'inline-flex');
+    const triggerBtn = host.shadowRoot.children.find((n) => n.tagName === 'BUTTON');
+    assert.ok(triggerBtn, 'trigger button must exist');
+    assert.ok(
+      String(triggerBtn.className || '').includes('is-icon'),
+      'idle icon mode must apply is-icon class after delayed reconcile mount'
+    );
+    assert.ok(
+      triggerBtn.children.length > 0,
+      'idle icon mode must render logo SVG inside trigger button after delayed reconcile mount'
+    );
+
+    win[UNMOUNT_HOOK_NAME]?.();
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test('revealHostPanel ignores Overview overlay, recognizes data-side-panel-open, and does not toggle-close an expanded slow Base UI plugins menu', async () => {
+  const script = buildInjectScript({
+    origin: 'antigravity',
+    hostId: 'antigravity_desktop',
+    snapshot: { origin: 'antigravity', active_count: 0, language: 'zh-CN' },
+    config: { enabled: true, idle_mode: 'icon', position: 'auto', appearance: { language: 'zh-CN' } },
+  });
+
+  const { MockNode, doc, win } = createMiniDom();
+  let toggled = false;
+  let pluginsMenuOpen = false;
+  let pluginsClickCount = 0;
+  let menuItemReady = false;
+  let castRunClicked = false;
+
+  // Overview floating overlay (must NOT be misidentified as the right aux sidebar!)
+  const overviewOverlay = new MockNode('div');
+  overviewOverlay.setAttribute('data-testid', 'overview-panel-host-sibling');
+  overviewOverlay.setAttribute('aria-label', '概览');
+  overviewOverlay.getBoundingClientRect = () => ({ left: 1468, top: 52, width: 320, height: 250, right: 1788, bottom: 302 });
+
+  const toggleBtn = new MockNode('button');
+  toggleBtn.setAttribute('data-testid', 'toggle-aux-sidebar');
+  toggleBtn.getBoundingClientRect = () => ({ left: 1764, top: 6, width: 28, height: 28, right: 1792, bottom: 34 });
+
+  const sidePanelOpenEl = new MockNode('div');
+  sidePanelOpenEl.setAttribute('data-side-panel-open', 'false');
+  sidePanelOpenEl.getBoundingClientRect = () => ({ left: 1050, top: 0, width: 750, height: 1067, right: 1800, bottom: 1067 });
+
+  const pluginsBtn = new MockNode('button');
+  pluginsBtn.setAttribute('data-testid', 'new-tab-card-extensions');
+  pluginsBtn.setAttribute('aria-haspopup', 'menu');
+  pluginsBtn.setAttribute('aria-expanded', 'false');
+  pluginsBtn.textContent = '插件';
+  pluginsBtn.getBoundingClientRect = () => ({ left: 1137, top: 288, width: 576, height: 32, right: 1713, bottom: 320 });
+
+  // Simulate Base UI toggle behavior where clicking again closes the popup,
+  // and the CastRun MCP app menu item loads lazily (~350ms after opening).
+  const togglePluginsPopup = () => {
+    pluginsClickCount += 1;
+    pluginsMenuOpen = !pluginsMenuOpen;
+    pluginsBtn.setAttribute('aria-expanded', pluginsMenuOpen ? 'true' : 'false');
+    if (pluginsMenuOpen) {
+      pluginsBtn.setAttribute('data-popup-open', '');
+      setTimeout(() => {
+        if (pluginsMenuOpen) menuItemReady = true;
+      }, 350);
+    } else {
+      pluginsBtn.removeAttribute('data-popup-open');
+      menuItemReady = false;
+    }
+  };
+  pluginsBtn.click = togglePluginsPopup;
+  pluginsBtn.dispatchEvent = (ev) => {
+    if (ev && (ev.type === 'pointerdown' || (ev.type === 'keydown' && ev.key === 'Enter'))) {
+      togglePluginsPopup();
+    }
+  };
+
+  const castRunItem = new MockNode('div');
+  castRunItem.setAttribute('role', 'menuitem');
+  castRunItem.setAttribute('data-testid', 'plugins-submenu-mcp-app-item');
+  castRunItem.textContent = 'CastRun';
+  castRunItem.getBoundingClientRect = () => ({ left: 1143, top: 417, width: 188, height: 32, right: 1331, bottom: 449 });
+  castRunItem.click = () => { castRunClicked = true; };
+
+  sidePanelOpenEl.querySelector = (sel) => (toggled && sel.includes('new-tab-card-extensions') ? pluginsBtn : null);
+  sidePanelOpenEl.querySelectorAll = () => (toggled ? [pluginsBtn] : []);
+
+  toggleBtn.click = () => {
+    toggled = true;
+    sidePanelOpenEl.setAttribute('data-side-panel-open', 'true');
+  };
+
+  const origQuerySelector = doc.querySelector.bind(doc);
+  doc.querySelector = (sel) => {
+    if (sel === '[data-side-panel-open], [data-aux-pane-open]') return sidePanelOpenEl;
+    if (sel === '[data-side-panel-open="true"], [data-aux-pane-open="true"]') return toggled ? sidePanelOpenEl : null;
+    if (sel === '[data-side-panel-open="true"]') return toggled ? sidePanelOpenEl : null;
+    if (sel === '[data-testid="toggle-aux-sidebar"]') return toggleBtn;
+    if (sel.includes('概览')) return overviewOverlay;
+    return origQuerySelector(sel);
+  };
+  doc.querySelectorAll = (sel) => {
+    if (pluginsMenuOpen && menuItemReady && sel === '[data-testid="plugins-submenu-mcp-app-item"]') {
+      return [castRunItem];
+    }
+    return [];
+  };
+
+  const runner = new Function('window', 'document', script);
+  runner(win, doc);
+
+  const res = await win[REVEAL_HOOK_NAME]({ origin: 'antigravity' });
+  assert.deepEqual(res, { ok: true, mode: 'aux_plugins_menu' });
+  assert.equal(toggled, true, 'must toggle right aux sidebar even when Overview overlay is visible');
+  assert.equal(pluginsClickCount, 1, 'must NOT click expanded Base UI plugins button a second time');
+  assert.equal(castRunClicked, true, 'must click CastRun menu item once it finishes loading');
+  win[UNMOUNT_HOOK_NAME]();
+});
+
+test('resolveAnchorPlacement keeps main titlebar mounted when left and right sidebars narrow it below 50% vw while still rejecting right aux pane bars', () => {
+  const { MockNode, doc, win } = createMiniDom();
+  win.innerWidth = 1800;
+  win.innerHeight = 1067;
+
+  const sidebarSplit = new MockNode('div');
+  sidebarSplit.setAttribute('data-testid', 'sidebar-split');
+  const leftNav = new MockNode('div');
+  const leftSash = new MockNode('div');
+  leftSash.setAttribute('data-split-sash', 'true');
+  leftSash.getBoundingClientRect = () => ({ left: 269, right: 270, top: 0, bottom: 1067, width: 1, height: 1067 });
+
+  const split = new MockNode('div');
+  split.setAttribute('data-testid', 'aux-pane-split');
+
+  // Main conversation column narrowed to 779px (43.3% of 1800px) when 270px left + 750px right sidebars are open
+  const mainCol = new MockNode('div');
+  const mainTitlebar = new MockNode('div');
+  mainTitlebar.className = 'flex w-full min-w-0 items-center justify-between @container/titlebar';
+  mainTitlebar.getBoundingClientRect = () => ({ left: 270, right: 1049, top: 0, bottom: 40, width: 779, height: 40 });
+  const mainToolbar = new MockNode('div');
+  mainToolbar.setAttribute('data-testid', 'pane-titlebar-toolbar');
+  mainToolbar.getBoundingClientRect = () => ({ left: 707, right: 1049, top: 6, bottom: 34, width: 342, height: 28 });
+  const usagePeer = new MockNode('div');
+  usagePeer.id = 'ag-usage-monitor-capsule';
+  usagePeer.getBoundingClientRect = () => ({ left: 707, right: 844, top: 6, bottom: 34, width: 137, height: 28 });
+  mainToolbar.appendChild(usagePeer);
+  mainTitlebar.appendChild(mainToolbar);
+  mainCol.appendChild(mainTitlebar);
+
+  const sash = new MockNode('div');
+  sash.setAttribute('data-split-sash', 'true');
+  sash.getBoundingClientRect = () => ({ left: 1049, right: 1050, top: 0, bottom: 1067, width: 1, height: 1067 });
+
+  // Right aux sidebar (750px wide) containing a decoy titlebar
+  const rightPane = new MockNode('div');
+  rightPane.setAttribute('data-side-panel-open', 'true');
+  const rightTitlebar = new MockNode('div');
+  rightTitlebar.className = 'flex @container/titlebar';
+  rightTitlebar.getBoundingClientRect = () => ({ left: 1050, right: 1800, top: 0, bottom: 40, width: 750, height: 40 });
+  rightPane.appendChild(rightTitlebar);
+
+  split.appendChild(mainCol);
+  split.appendChild(sash);
+  split.appendChild(rightPane);
+  sidebarSplit.appendChild(leftNav);
+  sidebarSplit.appendChild(leftSash);
+  sidebarSplit.appendChild(split);
+  doc.body.appendChild(sidebarSplit);
+
+  doc.querySelectorAll = (sel) => {
+    if (sel === '#ag-usage-monitor-capsule') return [usagePeer];
+    if (sel === '[data-testid="aux-pane-split"] > [data-split-sash="true"]') return [sash];
+    if (sel === '[data-split-sash="true"]') return [leftSash, sash];
+    if (sel === '[data-testid="aux-pane-split"]') return [split];
+    if (sel === '[class*="@container/titlebar"]') return [rightTitlebar, mainTitlebar];
+    return [];
+  };
+  doc.querySelector = (sel) => doc.querySelectorAll(sel)[0] || null;
+
+  const placement = resolveAnchorPlacement(doc, 'auto', {
+    hostId: 'antigravity_desktop',
+    win,
+  });
+  assert.equal(placement.strategy, 'relative_to_usage');
+  assert.equal(placement.container, mainToolbar);
+  assert.equal(placement.anchor, usagePeer);
+
+  // Without usagePeer, must still pick mainTitlebar and ignore rightTitlebar
+  doc.querySelectorAll = (sel) => {
+    if (sel === '[data-testid="aux-pane-split"] > [data-split-sash="true"]') return [sash];
+    if (sel === '[data-split-sash="true"]') return [leftSash, sash];
+    if (sel === '[data-testid="aux-pane-split"]') return [split];
+    if (sel === '[class*="@container/titlebar"]') return [rightTitlebar, mainTitlebar];
+    return [];
+  };
+  const barPlacement = resolveAnchorPlacement(doc, 'auto', {
+    hostId: 'antigravity_desktop',
+    win,
+  });
+  assert.equal(barPlacement.strategy, 'titlebar_container');
+  assert.notEqual(barPlacement.container, rightTitlebar);
+});
+
+test('revealHostPanel waits for sliding side panel width and never clicks breadcrumb or close buttons containing Castrun', async () => {
+  const script = buildInjectScript({
+    origin: 'antigravity',
+    hostId: 'antigravity_desktop',
+    snapshot: { origin: 'antigravity', active_count: 0, language: 'zh-CN' },
+    config: { enabled: true, idle_mode: 'icon', position: 'auto', appearance: { language: 'zh-CN' } },
+  });
+
+  const { MockNode, doc, win } = createMiniDom();
+  let toggled = false;
+  let panelWidth = 0;
+  let breadcrumbClicked = false;
+  let closeCastRunClicked = false;
+  let pluginsOpened = false;
+  let castRunMenuClicked = false;
+
+  const breadcrumb = new MockNode('span');
+  breadcrumb.setAttribute('data-testid', 'breadcrumb-segment');
+  breadcrumb.setAttribute('role', 'button');
+  breadcrumb.setAttribute('aria-label', '对话：Antigravity Desktop Castrun 胶囊不见了');
+  breadcrumb.textContent = 'Antigravity Desktop Castrun 胶囊不见了';
+  breadcrumb.getBoundingClientRect = () => ({ left: 473, top: 6, width: 265, height: 28, right: 738, bottom: 34 });
+  breadcrumb.click = () => { breadcrumbClicked = true; };
+
+  const closeCastRunBtn = new MockNode('button');
+  closeCastRunBtn.setAttribute('aria-label', '关闭“CastRun”');
+  closeCastRunBtn.getBoundingClientRect = () => ({ left: 1120, top: 10, width: 19, height: 19, right: 1139, bottom: 29 });
+  closeCastRunBtn.click = () => { closeCastRunClicked = true; };
+
+  const toggleBtn = new MockNode('button');
+  toggleBtn.setAttribute('data-testid', 'toggle-aux-sidebar');
+  toggleBtn.getBoundingClientRect = () => ({ left: 1764, top: 6, width: 28, height: 28, right: 1792, bottom: 34 });
+
+  const sidePanelEl = new MockNode('div');
+  sidePanelEl.setAttribute('data-side-panel-open', 'false');
+  sidePanelEl.getBoundingClientRect = () => ({ left: 1050, top: 0, width: panelWidth, height: 1067, right: 1050 + panelWidth, bottom: 1067 });
+
+  const sideStrip = new MockNode('div');
+  sideStrip.setAttribute('data-side-panel-strip', 'true');
+  sideStrip.querySelectorAll = () => [closeCastRunBtn];
+
+  const pluginsBtn = new MockNode('button');
+  pluginsBtn.setAttribute('data-testid', 'new-tab-card-extensions');
+  pluginsBtn.setAttribute('aria-haspopup', 'menu');
+  pluginsBtn.setAttribute('aria-expanded', 'false');
+  pluginsBtn.textContent = '插件';
+  pluginsBtn.getBoundingClientRect = () => ({ left: 1139, top: 288, width: 576, height: 32, right: 1715, bottom: 320 });
+  pluginsBtn.click = () => {
+    pluginsOpened = true;
+    pluginsBtn.setAttribute('aria-expanded', 'true');
+    pluginsBtn.setAttribute('data-popup-open', '');
+  };
+
+  const castRunMenuItem = new MockNode('div');
+  castRunMenuItem.setAttribute('role', 'menuitem');
+  castRunMenuItem.setAttribute('data-testid', 'plugins-submenu-mcp-app-item');
+  castRunMenuItem.textContent = 'CastRun';
+  castRunMenuItem.getBoundingClientRect = () => ({ left: 1143, top: 417, width: 188, height: 32, right: 1331, bottom: 449 });
+  castRunMenuItem.click = () => { castRunMenuClicked = true; };
+
+  sidePanelEl.querySelector = (sel) => {
+    if (sel === '[data-side-panel-strip="true"]') return sideStrip;
+    if (sel.includes('new-tab-card-extensions')) return panelWidth >= 120 ? pluginsBtn : null;
+    return null;
+  };
+  sidePanelEl.querySelectorAll = () => [breadcrumb, closeCastRunBtn, pluginsBtn];
+
+  toggleBtn.click = () => {
+    toggled = true;
+    sidePanelEl.setAttribute('data-side-panel-open', 'true');
+    // Simulate 500ms slide-in starting at width=0 for the first 100ms
+    setTimeout(() => {
+      panelWidth = 750;
+    }, 100);
+  };
+
+  const origQuerySelector = doc.querySelector.bind(doc);
+  doc.querySelector = (sel) => {
+    if (sel === '[data-side-panel-open], [data-aux-pane-open]') return sidePanelEl;
+    if (sel === '[data-side-panel-open="true"], [data-aux-pane-open="true"]') return toggled ? sidePanelEl : null;
+    if (sel === '[data-testid="toggle-aux-sidebar"]') return toggleBtn;
+    return origQuerySelector(sel);
+  };
+  doc.querySelectorAll = (sel) => {
+    if (pluginsOpened && sel === '[data-testid="plugins-submenu-mcp-app-item"]') return [castRunMenuItem];
+    return [];
+  };
+
+  const runner = new Function('window', 'document', script);
+  runner(win, doc);
+
+  const res = await win[REVEAL_HOOK_NAME]({ origin: 'antigravity' });
+  assert.deepEqual(res, { ok: true, mode: 'aux_plugins_menu' });
+  assert.equal(breadcrumbClicked, false, 'must never click conversation breadcrumb containing Castrun');
+  assert.equal(closeCastRunClicked, false, 'must never click close button for CastRun tab');
+  assert.equal(castRunMenuClicked, true, 'must open CastRun from plugins menu after side panel slides in');
+  win[UNMOUNT_HOOK_NAME]();
 });
 
 test('nested iframe and non-HTML document guards reject mounting with zero DOM residue', () => {

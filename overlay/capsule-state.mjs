@@ -1963,6 +1963,10 @@ export function resolveAnchorPlacement(doc, position = 'auto', options = {}) {
     '[data-testid="aux-pane"]',
     '[data-testid="side-panel"]',
     '[data-testid="right-sidebar"]',
+    '[data-side-panel-open]',
+    '[data-aux-pane-open]',
+    '[data-side-panel-strip]',
+    '[data-side-panel-body]',
     '.part.auxiliarybar',
     '.part.sidebar',
     '.part.panel',
@@ -2142,6 +2146,10 @@ export function resolveAnchorPlacement(doc, position = 'auto', options = {}) {
       return true;
     }
     if (
+      hasAttr(node, 'data-side-panel-open') ||
+      hasAttr(node, 'data-aux-pane-open') ||
+      hasAttr(node, 'data-side-panel-strip') ||
+      hasAttr(node, 'data-side-panel-body') ||
       hasAttr(node, 'data-radix-popper-content-wrapper') ||
       hasAttr(node, 'data-base-ui-portal')
     ) {
@@ -2243,7 +2251,11 @@ export function resolveAnchorPlacement(doc, position = 'auto', options = {}) {
   };
 
   const sashEntries = [];
-  for (const sashSel of ['[data-testid="side-panel-sash"]', '[data-testid="aux-pane-sash"]']) {
+  for (const sashSel of [
+    '[data-testid="aux-pane-split"] > [data-split-sash="true"]',
+    '[data-testid="side-panel-sash"]',
+    '[data-testid="aux-pane-sash"]',
+  ]) {
     for (const sashNode of queryAllRaw(sashSel)) {
       if (!sashNode || hasAttr(sashNode, 'hidden')) continue;
       const sRect = getRect(sashNode);
@@ -2356,13 +2368,21 @@ export function resolveAnchorPlacement(doc, position = 'auto', options = {}) {
     if (!passesTopbarGeometry(barNode)) return false;
     if (vw > 0) {
       const barRect = getRect(barNode);
-      if (
-        barRect &&
-        typeof barRect.width === 'number' &&
-        Number.isFinite(barRect.width) &&
-        barRect.width < vw * 0.5
-      ) {
-        return false;
+      if (barRect && typeof barRect.width === 'number' && Number.isFinite(barRect.width)) {
+        if (barRect.width < 240) {
+          return false;
+        }
+        // When both left navigation sidebar and right aux sidebar are open in Antigravity Desktop
+        // (e.g. 270px left + 750px right in an 1800px window), the main conversation titlebar can
+        // legitimately narrow below 50% of viewport width (~43%) while remaining on the left/center.
+        // Still reject narrow right-hand auxiliary/preview bars positioned in the right half.
+        if (barRect.width < vw * 0.5) {
+          const barLeft =
+            typeof barRect.left === 'number' && Number.isFinite(barRect.left) ? barRect.left : 0;
+          if (barLeft >= vw * 0.45) {
+            return false;
+          }
+        }
       }
     }
     return true;

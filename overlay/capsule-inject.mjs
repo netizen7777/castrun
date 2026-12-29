@@ -1633,6 +1633,7 @@ export function buildInjectScript(initialOptions = {}) {
   let copiedTimer = null;
   let reconcileTimer = null;
   let unmounted = false;
+  let hasRendered = false;
   let revealInFlight = false;
   let lastWorkspaceHintSig = '';
   let routeSyncTimer = null;
@@ -2135,8 +2136,16 @@ export function buildInjectScript(initialOptions = {}) {
 
   function reconcilePlacement() {
     if (unmounted) return;
+    const wasConnected = Boolean(
+      host.parentNode && (host.isConnected === undefined || host.isConnected)
+    );
     const moved = mountHostElement(currentVm.position);
-    if (moved) {
+    const nowConnected = Boolean(
+      host.parentNode && (host.isConnected === undefined || host.isConnected)
+    );
+    if (nowConnected && (!hasRendered || !wasConnected)) {
+      renderAll();
+    } else if (moved && nowConnected) {
       detectHostTheme();
       const st = interactionCtrl.getState();
       if (st.tier2Open) {
@@ -3918,6 +3927,7 @@ export function buildInjectScript(initialOptions = {}) {
     if (contextMenuOpen) {
       renderContextMenu(lastMenuPos.x, lastMenuPos.y);
     }
+    hasRendered = true;
   }
 
   // Event listeners
@@ -4065,18 +4075,39 @@ export function buildInjectScript(initialOptions = {}) {
     if (!el || isOwnOverlayEl(el)) return false;
     if (typeof el.closest === 'function') {
       try {
-        if (el.closest('[data-testid="conversation-view"]')) return false;
+        if (
+          el.closest(
+            '[data-testid="conversation-view"], [data-testid="breadcrumb-segment"], [data-testid="conversation-list-sidebar"], [data-testid="project-header"], [data-testid="background-task-row"], [data-testid="tool-group-collapsible"]'
+          )
+        ) {
+          return false;
+        }
       } catch (_err) {
         // ignore
       }
     }
+    const testId =
+      typeof el.getAttribute === 'function' ? String(el.getAttribute('data-testid') || '').trim() : '';
+    if (
+      testId === 'breadcrumb-segment' ||
+      testId === 'project-header' ||
+      testId === 'background-task-row' ||
+      testId === 'tool-group-collapsible' ||
+      testId === 'plugin-sidebar-more-button'
+    ) {
+      return false;
+    }
     const href = typeof el.getAttribute === 'function' ? String(el.getAttribute('href') || '').trim().toLowerCase() : '';
-    if (href && (href.includes('castrun_monitor') || /castrun/i.test(href))) {
+    if (href && (href.includes('castrun_monitor') || /\\/castrun(?:[/?#]|$)/i.test(href))) {
       return true;
     }
     const text = String(el.textContent || '').trim();
     const aria = typeof el.getAttribute === 'function' ? String(el.getAttribute('aria-label') || '').trim() : '';
     const title = typeof el.getAttribute === 'function' ? String(el.getAttribute('title') || '').trim() : '';
+    const excludeActionRe = /(?:\\u5173\\u95ed|\\u66f4\\u591a\\u9009\\u9879|\\u5bf9\\u8bdd\\uff1a|\\u9879\\u76ee\\uff1a|\\bclose\\b|\\bmore options\\b)/i;
+    if (excludeActionRe.test(aria) || excludeActionRe.test(title)) {
+      return false;
+    }
     const norm = (s) => s.toLowerCase().replace(/\\s+/g, ' ').trim();
     const candidates = [text, aria, title].filter((s) => s && s.length <= 48);
     return candidates.some((c) => {
@@ -4085,13 +4116,36 @@ export function buildInjectScript(initialOptions = {}) {
         n === 'castrun' ||
         n === 'castrun monitor' ||
         n === 'open castrun' ||
-        /\\bcastrun\\b/i.test(n)
+        n === 'castrun \\u76d1\\u63a7'
       );
     });
   }
 
   function findAuxPaneContainer() {
     if (typeof document.querySelector !== 'function') return null;
+
+    // Antigravity 2.43+ uses explicit [data-side-panel-open] / [data-aux-pane-open] on the right aux pane.
+    // When this marker exists in the DOM, trust it exclusively and wait until width >= 120 during the
+    // 500ms slide-in transition instead of falling back into main conversation / overview nodes.
+    let explicitSidePanel = null;
+    try {
+      explicitSidePanel = document.querySelector('[data-side-panel-open], [data-aux-pane-open]');
+    } catch (_err) {
+      explicitSidePanel = null;
+    }
+    if (explicitSidePanel) {
+      let openPanel = null;
+      try {
+        openPanel = document.querySelector('[data-side-panel-open="true"], [data-aux-pane-open="true"]');
+      } catch (_err) {
+        openPanel = null;
+      }
+      if (!openPanel || !isElVisible(openPanel)) return null;
+      const r = typeof openPanel.getBoundingClientRect === 'function' ? openPanel.getBoundingClientRect() : null;
+      if (r && r.width < 120) return null;
+      return openPanel;
+    }
+
     const directSelectors = [
       '[data-testid="aux-pane"]',
       '[data-testid="aux-sidebar"]',
@@ -4121,7 +4175,7 @@ export function buildInjectScript(initialOptions = {}) {
           let auxMarker = null;
           try {
             auxMarker = ch.querySelector(
-              '[data-testid="side-panel-new-tab-button"], [data-testid="new-tab-card-extensions"]'
+              '[data-side-panel-open="true"], [data-aux-pane-open="true"], [data-testid="side-panel-new-tab-button"], [data-testid="new-tab-card-extensions"]'
             );
           } catch (_err) {
             auxMarker = null;
@@ -4131,7 +4185,9 @@ export function buildInjectScript(initialOptions = {}) {
       }
       let splitSash = null;
       try {
-        splitSash = split.querySelector('[data-testid="side-panel-sash"], [data-testid="aux-pane-sash"]');
+        splitSash = split.querySelector(
+          ':scope > [data-split-sash="true"], [data-testid="side-panel-sash"], [data-testid="aux-pane-sash"]'
+        );
       } catch (_err) {
         splitSash = null;
       }
@@ -4150,7 +4206,9 @@ export function buildInjectScript(initialOptions = {}) {
 
     let sash = null;
     try {
-      sash = document.querySelector('[data-testid="aux-pane-sash"], [data-testid="side-panel-sash"]');
+      sash = document.querySelector(
+        '[data-testid="aux-pane-split"] > [data-split-sash="true"], [data-testid="aux-pane-sash"], [data-testid="side-panel-sash"]'
+      );
     } catch (_err) {
       sash = null;
     }
@@ -4179,10 +4237,25 @@ export function buildInjectScript(initialOptions = {}) {
     let floatingMarker = null;
     try {
       floatingMarker = document.querySelector(
-        '[data-testid="side-panel-new-tab-button"], [data-testid="new-tab-card-extensions"], [aria-label="Overview"], [aria-label="\\u6982\\u89c8"]'
+        '[data-testid="side-panel-new-tab-button"], [data-testid="new-tab-card-extensions"], [data-side-panel-strip="true"], [aria-label="Overview"], [aria-label="\\u6982\\u89c8"]'
       );
     } catch (_err) {
       floatingMarker = null;
+    }
+    if (floatingMarker) {
+      const markerTestId =
+        typeof floatingMarker.getAttribute === 'function'
+          ? String(floatingMarker.getAttribute('data-testid') || '')
+          : '';
+      if (
+        markerTestId.startsWith('overview-panel-host') ||
+        (typeof floatingMarker.closest === 'function' &&
+          floatingMarker.closest(
+            '[data-side-panel-open="false"], [data-aux-pane-open="false"], [data-testid^="overview-panel-host"]'
+          ))
+      ) {
+        floatingMarker = null;
+      }
     }
     if (floatingMarker && isElVisible(floatingMarker)) {
       const mr = typeof floatingMarker.getBoundingClientRect === 'function'
@@ -4277,10 +4350,19 @@ export function buildInjectScript(initialOptions = {}) {
 
   function findCastRunTabInAuxPane(auxPane) {
     if (!auxPane || typeof auxPane.querySelectorAll !== 'function') return null;
+    let tabScope = auxPane;
+    if (typeof auxPane.querySelector === 'function') {
+      try {
+        const strip = auxPane.querySelector('[data-side-panel-strip="true"]');
+        if (strip) tabScope = strip;
+      } catch (_err) {
+        // ignore
+      }
+    }
     const paneRect = typeof auxPane.getBoundingClientRect === 'function'
       ? auxPane.getBoundingClientRect()
       : null;
-    const nodes = auxPane.querySelectorAll('[role="tab"], button, [role="button"]');
+    const nodes = tabScope.querySelectorAll('[role="tab"], button, [role="button"]');
     for (const el of nodes) {
       if (!isElVisible(el) || !matchesCastRunEntry(el)) continue;
       if (paneRect && typeof el.getBoundingClientRect === 'function') {
@@ -4453,11 +4535,28 @@ export function buildInjectScript(initialOptions = {}) {
 
   function clickMenuItemRobustly(menuItem) {
     if (!menuItem) return false;
-    dispatchPointerClickSequence(menuItem);
     if (typeof menuItem.click === 'function') {
       menuItem.click();
     }
+    if (menuItem.isConnected !== false && isElVisible(menuItem)) {
+      dispatchPointerClickSequence(menuItem);
+    }
     return true;
+  }
+
+  function isPopupTriggerExpanded(btn) {
+    if (!btn) return false;
+    const expanded =
+      typeof btn.getAttribute === 'function'
+        ? String(btn.getAttribute('aria-expanded') || '').toLowerCase()
+        : '';
+    const state =
+      typeof btn.getAttribute === 'function'
+        ? String(btn.getAttribute('data-state') || '').toLowerCase()
+        : '';
+    const hasPopupOpen =
+      typeof btn.hasAttribute === 'function' && btn.hasAttribute('data-popup-open');
+    return expanded === 'true' || state === 'open' || hasPopupOpen;
   }
 
   async function waitForCastRunMenuItem(attempts) {
@@ -4476,33 +4575,38 @@ export function buildInjectScript(initialOptions = {}) {
     if (!pluginsBtn) return false;
 
     // 1) Try standard click first (fast path & avoids toggling twice when click opens the menu)
-    if (typeof pluginsBtn.click === 'function') {
+    if (!isPopupTriggerExpanded(pluginsBtn) && typeof pluginsBtn.click === 'function') {
       pluginsBtn.click();
     }
-    let menuItem = await waitForCastRunMenuItem(5);
+    let menuItem = await waitForCastRunMenuItem(isPopupTriggerExpanded(pluginsBtn) ? 14 : 6);
     if (menuItem) {
       return clickMenuItemRobustly(menuItem);
     }
 
-    // 2) Radix / Base UI DropdownMenu.Trigger often listens to pointerdown/mousedown rather than click
-    dispatchPointerClickSequence(pluginsBtn);
-    menuItem = await waitForCastRunMenuItem(6);
-    if (menuItem) {
-      return clickMenuItemRobustly(menuItem);
-    }
-
-    // 3) Keyboard fallback for accessible menu triggers
-    try {
-      if (typeof pluginsBtn.focus === 'function') pluginsBtn.focus();
-      if (typeof pluginsBtn.dispatchEvent === 'function' && typeof KeyboardEvent === 'function') {
-        pluginsBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    // 2) Only try pointerdown/mousedown if the trigger is NOT already expanded
+    //    (otherwise clicking again toggles an open Base UI popup closed!)
+    if (!isPopupTriggerExpanded(pluginsBtn)) {
+      dispatchPointerClickSequence(pluginsBtn);
+      menuItem = await waitForCastRunMenuItem(isPopupTriggerExpanded(pluginsBtn) ? 14 : 6);
+      if (menuItem) {
+        return clickMenuItemRobustly(menuItem);
       }
-    } catch (_err) {
-      // ignore
     }
-    menuItem = await waitForCastRunMenuItem(5);
-    if (menuItem) {
-      return clickMenuItemRobustly(menuItem);
+
+    // 3) Keyboard fallback only if still not expanded
+    if (!isPopupTriggerExpanded(pluginsBtn)) {
+      try {
+        if (typeof pluginsBtn.focus === 'function') pluginsBtn.focus();
+        if (typeof pluginsBtn.dispatchEvent === 'function' && typeof KeyboardEvent === 'function') {
+          pluginsBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        }
+      } catch (_err) {
+        // ignore
+      }
+      menuItem = await waitForCastRunMenuItem(8);
+      if (menuItem) {
+        return clickMenuItemRobustly(menuItem);
+      }
     }
 
     if (typeof document.dispatchEvent === 'function' && typeof KeyboardEvent === 'function') {
@@ -4559,13 +4663,13 @@ export function buildInjectScript(initialOptions = {}) {
         if (toggleBtn && isElVisible(toggleBtn) && typeof toggleBtn.click === 'function') {
           hasAuxToggle = true;
           toggleBtn.click();
-          for (let i = 0; i < 12; i += 1) {
+          for (let i = 0; i < 16; i += 1) {
             await sleepMs(50);
             auxPane = findAuxPaneContainer();
             if (auxPane) break;
           }
           if (auxPane) {
-            for (let i = 0; i < 8; i += 1) {
+            for (let i = 0; i < 12; i += 1) {
               const tabAfterToggle = findCastRunTabInAuxPane(auxPane);
               if (tabAfterToggle) {
                 if (typeof tabAfterToggle.click === 'function') tabAfterToggle.click();
@@ -4587,7 +4691,7 @@ export function buildInjectScript(initialOptions = {}) {
         const addBtn = findAuxAddTabButton(auxPane);
         if (addBtn && typeof addBtn.click === 'function') {
           addBtn.click();
-          for (let i = 0; i < 12; i += 1) {
+          for (let i = 0; i < 16; i += 1) {
             await sleepMs(50);
             const menuItem = findCastRunMenuItem();
             if (menuItem && typeof menuItem.click === 'function') {
@@ -4714,7 +4818,7 @@ export function buildInjectScript(initialOptions = {}) {
     });
     const hostConnected = Boolean(host.parentNode && (host.isConnected === undefined || host.isConnected));
     const portalConnected = Boolean(portalHost.parentNode && (portalHost.isConnected === undefined || portalHost.isConnected));
-    if (nextSig === lastPayloadSignature && hostConnected && portalConnected) {
+    if (nextSig === lastPayloadSignature && hostConnected && portalConnected && hasRendered) {
       if (mountHostElement(currentVm.position)) {
         detectHostTheme();
         const st = interactionCtrl.getState();
