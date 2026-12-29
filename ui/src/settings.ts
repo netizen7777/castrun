@@ -1,3 +1,4 @@
+import {computeVersionStatus, type VersionSnapshot} from './bridge.ts';
 import {esc} from './helpers.ts';
 import {t} from './i18n/index.ts';
 import {
@@ -86,6 +87,7 @@ const VALID_TAB_IDS = new Set<string>(SETTINGS_TABS.map((tab) => tab.id));
 export interface CreateSettingsDrawerOptions {
   initialConfig?: MonitorConfig;
   initialDiagnostics?: OverlayDiagnostics | null;
+  initialVersions?: VersionSnapshot;
   debounceMs?: number;
   onPatch: (
     patch: MonitorConfigPatch,
@@ -96,6 +98,7 @@ export interface CreateSettingsDrawerOptions {
     host: OverlayHostId,
   ) => Promise<OverlayAuthorizeResult | void> | OverlayAuthorizeResult | void;
   onRefreshDiagnostics?: () => Promise<OverlayDiagnostics | null | void> | OverlayDiagnostics | null | void;
+  onCopyVersions?: (text: string) => Promise<{ok: boolean; message?: string} | void> | void;
   onOptimisticChange?: (nextConfig: MonitorConfig) => void;
   onClose?: () => void;
   onError?: (message: string, err?: unknown) => void;
@@ -111,6 +114,7 @@ export interface SettingsDrawerController {
   getActiveTab(): SettingsTabId;
   setConfig(cfg: MonitorConfig): void;
   setDiagnostics(diag: OverlayDiagnostics | null): void;
+  setVersions(versions: VersionSnapshot): void;
   destroy(): void;
 }
 
@@ -341,6 +345,15 @@ function renderTextareaRow(opts: {
     </label>`;
 }
 
+function normalizeVersionSnapshot(snapshot?: VersionSnapshot | null): VersionSnapshot {
+  return {
+    runtimeVersion: typeof snapshot?.runtimeVersion === 'string' ? snapshot.runtimeVersion.trim() : '',
+    uiVersion: typeof snapshot?.uiVersion === 'string' ? snapshot.uiVersion.trim() : '',
+    extensionVersion: typeof snapshot?.extensionVersion === 'string' ? snapshot.extensionVersion.trim() : '',
+    surface: typeof snapshot?.surface === 'string' ? snapshot.surface.trim() : '',
+  };
+}
+
 export function createSettingsDrawer(options: CreateSettingsDrawerOptions): SettingsDrawerController {
   const doc = options.doc ?? document;
   const debounceMs = Math.max(0, options.debounceMs ?? 200);
@@ -350,10 +363,13 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
   );
   let currentConfig: MonitorConfig = normalizeMonitorConfig(committedConfig);
   let diagnostics: OverlayDiagnostics | null = options.initialDiagnostics ?? null;
+  let versionSnapshot: VersionSnapshot = normalizeVersionSnapshot(options.initialVersions);
   let activeTab: SettingsTabId = 'capsule';
   let opened = false;
   let pendingPatch: MonitorConfigPatch | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let versionCopyTimer: ReturnType<typeof setTimeout> | null = null;
+  let versionCopied = false;
   let saveSeq = 0;
 
   let saveStatusTone: SaveStatusTone = 'idle';
@@ -386,6 +402,7 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
       </header>
       <div class="settings-body">
         <nav class="settings-nav" role="tablist" aria-label="${esc(t('settings.drawer.nav_aria'))}"></nav>
+        <div class="settings-version-footer" data-version-footer hidden></div>
         <div class="settings-content">
           <div class="settings-feedback" hidden></div>
           <div class="settings-panel-host"></div>
@@ -398,6 +415,7 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
   const closeBtnEl = backdrop.querySelector('.settings-close-btn') as HTMLElement;
   const saveStatusEl = backdrop.querySelector('.settings-save-status') as HTMLElement;
   const navEl = backdrop.querySelector('.settings-nav') as HTMLElement;
+  const versionFooterEl = backdrop.querySelector('[data-version-footer]') as HTMLElement;
   const feedbackEl = backdrop.querySelector('.settings-feedback') as HTMLElement;
   const panelHostEl = backdrop.querySelector('.settings-panel-host') as HTMLElement;
 
@@ -449,6 +467,32 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
         aria-selected="${isActive ? 'true' : 'false'}"
       >${esc(tab.label)}</button>`;
     }).join('');
+  }
+
+  function renderVersionFooter(): void {
+    const status = computeVersionStatus(versionSnapshot);
+    if (!status.primaryVersion && !status.hasMismatch) {
+      versionFooterEl.hidden = true;
+      versionFooterEl.innerHTML = '';
+      return;
+    }
+    versionFooterEl.hidden = false;
+    const labelHtml = status.primaryVersion
+      ? `<span class="settings-version-footer-label">${esc(
+          t('settings.version.footer_label', {version: status.primaryVersion}),
+        )}</span>`
+      : '';
+    const mismatchTitle = t('settings.version.footer_mismatch_title');
+    const dotHtml = status.hasMismatch
+      ? `<button
+          type="button"
+          class="settings-version-mismatch-dot"
+          data-action="open-version-details"
+          title="${esc(mismatchTitle)}"
+          aria-label="${esc(mismatchTitle)}"
+        ></button>`
+      : '';
+    versionFooterEl.innerHTML = `${labelHtml}${dotHtml}`;
   }
 
   function renderCapsuleTab(cfg: MonitorConfig): string {
@@ -944,6 +988,58 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
     `;
   }
 
+  function renderVersionSection(): string {
+    const status = computeVersionStatus(versionSnapshot);
+    const unavailable = t('settings.service.version.unavailable');
+    const rows: Array<{key: 'runtime' | 'ui' | 'extension'; label: string; value: string}> = [
+      {
+        key: 'runtime',
+        label: t('settings.service.version.runtime'),
+        value: versionSnapshot.runtimeVersion || unavailable,
+      },
+      {
+        key: 'ui',
+        label: t('settings.service.version.ui'),
+        value: versionSnapshot.uiVersion || unavailable,
+      },
+      {
+        key: 'extension',
+        label: t('settings.service.version.extension'),
+        value: versionSnapshot.extensionVersion || unavailable,
+      },
+    ];
+    const rowsHtml = rows
+      .map(
+        (row) => `
+          <div class="settings-version-row" data-version-row="${esc(row.key)}">
+            <span class="settings-version-key">${esc(row.label)}</span>
+            <span class="settings-version-value">${esc(row.value)}</span>
+          </div>`,
+      )
+      .join('');
+    const mismatchBannerHtml = status.hasMismatch
+      ? `<div class="settings-version-mismatch-banner" role="status">${esc(
+          t('settings.service.version.mismatch_warn', {detail: status.mismatchDetail}),
+        )}</div>`
+      : '';
+    const copyLabel = versionCopied
+      ? t('settings.service.version.copied_btn')
+      : t('settings.service.version.copy_btn');
+    return `
+      <section class="settings-section settings-version-section" data-version-section>
+        <div class="settings-section-head">
+          <h3 class="settings-section-title">${esc(t('settings.service.section.version'))}</h3>
+          <button
+            type="button"
+            class="settings-action-btn"
+            data-action="copy-versions"
+          >${esc(copyLabel)}</button>
+        </div>
+        ${mismatchBannerHtml}
+        <div class="settings-version-grid">${rowsHtml}</div>
+      </section>`;
+  }
+
   function renderServiceTab(cfg: MonitorConfig): string {
     const svc = cfg.service;
     const hosts = diagnostics?.hosts?.length ? diagnostics.hosts : buildFallbackHosts(cfg);
@@ -1043,6 +1139,7 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
           checked: svc.auto_patch_debug_port,
         })}
       </section>
+      ${renderVersionSection()}
       <section class="settings-section">
         <div class="settings-section-head">
           <div>
@@ -1108,6 +1205,7 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
     renderChrome();
     renderSaveStatus();
     renderNav();
+    renderVersionFooter();
     renderFeedback();
     renderActivePanel();
   }
@@ -1373,6 +1471,51 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
     }, debounceMs);
   }
 
+  async function runCopyVersions(): Promise<void> {
+    const status = computeVersionStatus(versionSnapshot);
+    let copied = false;
+    try {
+      if (options.onCopyVersions) {
+        const res = await options.onCopyVersions(status.copyText);
+        if (res && typeof res === 'object' && 'ok' in res) {
+          copied = Boolean(res.ok);
+          if (!copied && res.message) {
+            showFeedback('error', res.message);
+          }
+        } else {
+          copied = true;
+        }
+      } else {
+        const clipboard = doc.defaultView?.navigator?.clipboard ?? globalThis.navigator?.clipboard;
+        if (clipboard && typeof clipboard.writeText === 'function') {
+          await clipboard.writeText(status.copyText);
+          copied = true;
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showFeedback('error', msg);
+      options.onError?.(msg, err);
+      return;
+    }
+
+    if (!copied) return;
+    versionCopied = true;
+    if (activeTab === 'service') {
+      renderActivePanel();
+    }
+    if (versionCopyTimer !== null) {
+      clearTimeout(versionCopyTimer);
+    }
+    versionCopyTimer = setTimeout(() => {
+      versionCopyTimer = null;
+      versionCopied = false;
+      if (activeTab === 'service') {
+        renderActivePanel();
+      }
+    }, 1500);
+  }
+
   async function runRefreshDiagnostics(): Promise<void> {
     if (!options.onRefreshDiagnostics || refreshingDiagnostics) return;
     refreshingDiagnostics = true;
@@ -1499,6 +1642,20 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
       close();
       return;
     }
+    if (action === 'open-version-details') {
+      if (activeTab !== 'service') {
+        activeTab = 'service';
+        confirmAuthorizeHost = null;
+        confirmResetOpen = false;
+        renderNav();
+        renderActivePanel();
+      }
+      return;
+    }
+    if (action === 'copy-versions') {
+      void runCopyVersions();
+      return;
+    }
     if (action === 'apply-retention-preset') {
       const preset = actionEl.getAttribute('data-preset') as RetentionPresetId | null;
       if (preset && RETENTION_PRESET_IDS.includes(preset)) {
@@ -1622,10 +1779,21 @@ export function createSettingsDrawer(options: CreateSettingsDrawerOptions): Sett
         renderActivePanel();
       }
     },
+    setVersions(versions: VersionSnapshot): void {
+      versionSnapshot = normalizeVersionSnapshot(versions);
+      renderVersionFooter();
+      if (activeTab === 'service') {
+        renderActivePanel();
+      }
+    },
     destroy(): void {
       if (debounceTimer !== null) {
         clearTimeout(debounceTimer);
         debounceTimer = null;
+      }
+      if (versionCopyTimer !== null) {
+        clearTimeout(versionCopyTimer);
+        versionCopyTimer = null;
       }
       backdrop.removeEventListener('click', handleBackdropClick);
       backdrop.removeEventListener('change', handleFormChange);

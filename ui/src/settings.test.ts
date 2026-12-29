@@ -1,6 +1,8 @@
 import {describe, it} from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {parseHTML} from 'linkedom';
+import {computeVersionStatus, normalizeVersionForCompare} from './bridge.ts';
 import {initUiI18n, setUiLocale} from './i18n/index.ts';
 import {
   DEFAULT_MONITOR_CONFIG,
@@ -1373,5 +1375,195 @@ describe('retention config, settings tab & archive HTTP bridge', () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+});
+
+describe('settings drawer version display & bridge-mcp version check', () => {
+  it('renders primary version with runtime->ui fallback and hides footer when both are empty', () => {
+    setUiLocale('zh-CN');
+    const {document: doc} = createDom();
+    const drawer = createSettingsDrawer({
+      doc,
+      initialVersions: {
+        runtimeVersion: '',
+        uiVersion: '',
+        extensionVersion: '',
+        surface: 'web',
+      },
+      onPatch: async (_patch, next) => next,
+    });
+    doc.body.appendChild(drawer.element);
+
+    const footer = drawer.element.querySelector('[data-version-footer]') as HTMLElement;
+    assert.ok(footer);
+    assert.equal(footer.hidden, true);
+    assert.equal(footer.textContent?.trim(), '');
+
+    // Fallback to uiVersion when runtimeVersion is missing (legacy backend / non-IDE host)
+    drawer.setVersions({
+      runtimeVersion: '',
+      uiVersion: '0.6.1',
+      extensionVersion: '',
+      surface: 'web',
+    });
+    assert.equal(footer.hidden, false);
+    assert.equal(
+      footer.querySelector('.settings-version-footer-label')?.textContent,
+      'CastRun v0.6.1',
+    );
+    assert.equal(footer.querySelector('.settings-version-mismatch-dot'), null);
+
+    drawer.open('service');
+    assert.equal(
+      drawer.element.querySelector('[data-version-row="runtime"] .settings-version-value')?.textContent,
+      '—',
+    );
+    assert.equal(
+      drawer.element.querySelector('[data-version-row="ui"] .settings-version-value')?.textContent,
+      '0.6.1',
+    );
+    assert.equal(
+      drawer.element.querySelector('[data-version-row="extension"] .settings-version-value')?.textContent,
+      '—',
+    );
+    assert.equal(drawer.element.querySelector('.settings-version-mismatch-banner'), null);
+
+    // Runtime version takes precedence once populated
+    drawer.setVersions({
+      runtimeVersion: '0.6.2',
+      uiVersion: '0.6.2',
+      extensionVersion: '0.6.2',
+      surface: 'vscode-tab',
+    });
+    assert.equal(
+      footer.querySelector('.settings-version-footer-label')?.textContent,
+      'CastRun v0.6.2',
+    );
+    assert.equal(
+      drawer.element.querySelector('[data-version-row="runtime"] .settings-version-value')?.textContent,
+      '0.6.2',
+    );
+    assert.equal(
+      drawer.element.querySelector('[data-version-row="extension"] .settings-version-value')?.textContent,
+      '0.6.2',
+    );
+    assert.equal(drawer.element.querySelector('.settings-version-mismatch-banner'), null);
+
+    drawer.destroy();
+  });
+
+  it('treats equivalent PEP 440 and SemVer prerelease strings as matching without false alarm', () => {
+    assert.equal(normalizeVersionForCompare('0.6.1rc1'), '0.6.1-rc.1');
+    assert.equal(normalizeVersionForCompare('0.6.1-rc.1'), '0.6.1-rc.1');
+    assert.equal(normalizeVersionForCompare('v0.6.1-rc.1'), '0.6.1-rc.1');
+    assert.equal(normalizeVersionForCompare('0.6.1b2'), '0.6.1-beta.2');
+    assert.equal(normalizeVersionForCompare('0.6.1-beta.2'), '0.6.1-beta.2');
+
+    const status = computeVersionStatus({
+      runtimeVersion: '0.6.1rc1',
+      uiVersion: '0.6.1-rc.1',
+      extensionVersion: 'v0.6.1-rc.1',
+      surface: 'vscode-tab',
+    });
+    assert.equal(status.hasMismatch, false);
+
+    const {document: doc} = createDom();
+    const drawer = createSettingsDrawer({
+      doc,
+      initialVersions: {
+        runtimeVersion: '0.6.1rc1',
+        uiVersion: '0.6.1-rc.1',
+        extensionVersion: 'v0.6.1-rc.1',
+        surface: 'vscode-tab',
+      },
+      onPatch: async (_patch, next) => next,
+    });
+    doc.body.appendChild(drawer.element);
+    drawer.open('service');
+
+    assert.equal(drawer.element.querySelector('.settings-version-mismatch-dot'), null);
+    assert.equal(drawer.element.querySelector('.settings-version-mismatch-banner'), null);
+
+    drawer.destroy();
+  });
+
+  it('shows mismatch dot in footer that switches to service tab and displays amber warning banner', () => {
+    setUiLocale('zh-CN');
+    const {document: doc} = createDom();
+    const drawer = createSettingsDrawer({
+      doc,
+      initialVersions: {
+        runtimeVersion: '0.6.2',
+        uiVersion: '0.6.1',
+        extensionVersion: '0.6.2',
+        surface: 'vscode-tab',
+      },
+      onPatch: async (_patch, next) => next,
+    });
+    doc.body.appendChild(drawer.element);
+    drawer.open('capsule');
+
+    assert.equal(drawer.getActiveTab(), 'capsule');
+    const dot = drawer.element.querySelector('.settings-version-mismatch-dot') as HTMLButtonElement;
+    assert.ok(dot, 'mismatch indicator dot should render in footer');
+    assert.match(dot.getAttribute('title') || '', /不一致/);
+
+    dot.click();
+    assert.equal(drawer.getActiveTab(), 'service');
+
+    const banner = drawer.element.querySelector('.settings-version-mismatch-banner') as HTMLElement;
+    assert.ok(banner, 'mismatch banner should render in service tab');
+    assert.match(banner.textContent || '', /0\.6\.2/);
+    assert.match(banner.textContent || '', /0\.6\.1/);
+
+    drawer.destroy();
+  });
+
+  it('invokes onCopyVersions with formatted copyText and toggles copied button state', async () => {
+    setUiLocale('en');
+    const copiedPayloads: string[] = [];
+    const {document: doc} = createDom();
+    const drawer = createSettingsDrawer({
+      doc,
+      initialVersions: {
+        runtimeVersion: '0.6.2',
+        uiVersion: '0.6.2',
+        extensionVersion: '0.6.1',
+        surface: 'vscode-tab',
+      },
+      onCopyVersions: async (text) => {
+        copiedPayloads.push(text);
+        return {ok: true};
+      },
+      onPatch: async (_patch, next) => next,
+    });
+    doc.body.appendChild(drawer.element);
+    try {
+      drawer.open('service');
+      const copyBtn = drawer.element.querySelector('[data-action="copy-versions"]') as HTMLButtonElement;
+      assert.ok(copyBtn);
+      assert.equal(copyBtn.textContent, 'Copy versions');
+
+      copyBtn.click();
+      await sleep(20);
+
+      assert.equal(copiedPayloads.length, 1);
+      assert.match(copiedPayloads[0], /Runtime: 0\.6\.2/);
+      assert.match(copiedPayloads[0], /Monitor UI: 0\.6\.2/);
+      assert.match(copiedPayloads[0], /IDE Extension: 0\.6\.1/);
+      assert.match(copiedPayloads[0], /Surface: vscode-tab/);
+      assert.match(copiedPayloads[0], /Mismatch:/);
+
+      const updatedBtn = drawer.element.querySelector('[data-action="copy-versions"]') as HTMLButtonElement;
+      assert.equal(updatedBtn.textContent, 'Copied');
+    } finally {
+      setUiLocale('zh-CN');
+      drawer.destroy();
+    }
+  });
+
+  it('does not hardcode version: "1.0.0" in bridge-mcp.ts', () => {
+    const src = fs.readFileSync(new URL('./bridge-mcp.ts', import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /version\s*:\s*['"]1\.0\.0['"]/);
   });
 });

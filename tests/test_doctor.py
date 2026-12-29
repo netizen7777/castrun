@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from castrun import cli
+from castrun import __version__, cli
 from castrun import doctor
 from castrun.i18n import set_runtime_lang
 from castrun.models import QuotaBucket, QuotaGroup, QuotaSnapshot
@@ -151,6 +151,7 @@ def test_doctor_healthy_json_contract_and_read_only_zero_network(
     report = doctor.run_doctor(live=False, home_override=castrun_home, cwd=work_dir)
 
     assert report["schema_version"] == 1
+    assert report["castrun_version"] == __version__
     assert report["live"] is False
     assert report["ok"] is True
 
@@ -178,6 +179,88 @@ def test_doctor_healthy_json_contract_and_read_only_zero_network(
     by_id = _checks_by_id(report)
     assert by_id["config.main"]["status"] == "warn"
     assert "castrun init" in (by_id["config.main"]["fix_hint"] or "")
+
+    runtime_checks = [item for item in report["checks"] if item["group"] == "runtime"]
+    assert runtime_checks
+    assert runtime_checks[0]["id"] == "runtime.castrun"
+    assert runtime_checks[0]["status"] == "ok"
+    assert runtime_checks[0]["details"]["version"] == __version__
+    assert runtime_checks[0]["details"]["mismatches"] == []
+
+
+def test_doctor_runtime_castrun_version_drift_and_standalone_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    castrun_home, _ = _patch_healthy_env(monkeypatch, tmp_path)
+
+    # (a) Source repo with component version drift -> warn with non-empty mismatches
+    fake_repo = tmp_path / "sample-repo"
+    fake_doctor_py = fake_repo / "castrun" / "doctor.py"
+    fake_doctor_py.parent.mkdir(parents=True, exist_ok=True)
+    fake_doctor_py.write_text("# placeholder\n", encoding="utf-8")
+    (fake_repo / "pyproject.toml").write_text("[project]\nname = 'castrun'\n", encoding="utf-8")
+
+    # Matching component (with leading 'v' prefix normalization) should not trigger mismatch
+    matched_manifest = fake_repo / "ui" / "package.json"
+    matched_manifest.parent.mkdir(parents=True, exist_ok=True)
+    matched_manifest.write_text(json.dumps({"version": f"v{__version__}"}), encoding="utf-8")
+
+    drifted_manifest = fake_repo / "ide-extension" / "package.json"
+    drifted_manifest.parent.mkdir(parents=True, exist_ok=True)
+    drifted_manifest.write_text(json.dumps({"version": "999.0.0"}), encoding="utf-8")
+
+    monkeypatch.setattr(doctor, "__file__", str(fake_doctor_py))
+    rep_drift = doctor.run_doctor(home_override=castrun_home, cwd=tmp_path)
+    castrun_drift = _checks_by_id(rep_drift)["runtime.castrun"]
+
+    assert rep_drift["ok"] is True
+    assert rep_drift["castrun_version"] == __version__
+    assert castrun_drift["status"] == "warn"
+    assert castrun_drift["details"]["version"] == __version__
+    assert castrun_drift["details"]["mismatches"] == [
+        {
+            "component": "ide-extension/package.json",
+            "version": "999.0.0",
+            "expected": __version__,
+        }
+    ]
+    assert "ide-extension/package.json=999.0.0" in castrun_drift["message"]
+
+    # Ensure mismatch message survives cp1252 stream in both languages
+    set_runtime_lang("en")
+    try:
+        rep_drift_en = doctor.run_doctor(home_override=castrun_home, cwd=tmp_path)
+        drift_text_en = doctor.format_doctor_report(rep_drift_en)
+        assert f"v{__version__}" in drift_text_en.splitlines()[0]
+        assert drift_text_en.encode("cp1252")
+    finally:
+        set_runtime_lang(None)
+
+    set_runtime_lang("zh-CN")
+    try:
+        rep_drift_zh = doctor.run_doctor(home_override=castrun_home, cwd=tmp_path)
+        drift_text_zh = doctor.format_doctor_report(rep_drift_zh)
+        assert f"v{__version__}" in drift_text_zh.splitlines()[0]
+        buf = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="replace")
+        buf.write(drift_text_zh)
+        buf.flush()
+    finally:
+        set_runtime_lang(None)
+
+    # (b) Standalone installed package without repo pyproject.toml -> silently ok
+    fake_site = tmp_path / "site-packages" / "castrun" / "doctor.py"
+    fake_site.parent.mkdir(parents=True, exist_ok=True)
+    fake_site.write_text("# placeholder\n", encoding="utf-8")
+
+    monkeypatch.setattr(doctor, "__file__", str(fake_site))
+    rep_pkg = doctor.run_doctor(home_override=castrun_home, cwd=tmp_path)
+    castrun_pkg = _checks_by_id(rep_pkg)["runtime.castrun"]
+
+    assert rep_pkg["ok"] is True
+    assert castrun_pkg["status"] == "ok"
+    assert castrun_pkg["details"]["version"] == __version__
+    assert castrun_pkg["details"]["mismatches"] == []
 
 
 def test_doctor_runtime_python_git_and_releases(
@@ -515,10 +598,18 @@ def test_format_doctor_report_bilingual_dedup_fixes_and_cp1252_safe(
         )
         text_en = doctor.format_doctor_report(report_en)
         encoded = text_en.encode("cp1252")
+        assert f"v{__version__}" in text_en.splitlines()[0]
         assert b"[OK]" in encoded
         assert b"[WARN]" in encoded
         assert "Suggested fixes" in text_en
         assert text_en.count("castrun init") == 1
+
+        # Legacy report dict without castrun_version gracefully falls back to __version__
+        legacy_report = dict(report_en)
+        legacy_report.pop("castrun_version", None)
+        legacy_text_en = doctor.format_doctor_report(legacy_report)
+        assert f"v{__version__}" in legacy_text_en.splitlines()[0]
+        legacy_text_en.encode("cp1252")
     finally:
         set_runtime_lang(None)
 
@@ -527,6 +618,7 @@ def test_format_doctor_report_bilingual_dedup_fixes_and_cp1252_safe(
     try:
         report_zh = doctor.run_doctor(home_override=castrun_home, cwd=tmp_path)
         text_zh = doctor.format_doctor_report(report_zh)
+        assert f"v{__version__}" in text_zh.splitlines()[0]
         assert "[OK]" in text_zh
         assert "[WARN]" in text_zh
         buf = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="replace")
@@ -534,6 +626,24 @@ def test_format_doctor_report_bilingual_dedup_fixes_and_cp1252_safe(
         buf.flush()
     finally:
         set_runtime_lang(None)
+
+    # Subprocess under PYTHONIOENCODING=cp1252 formats English doctor output cleanly
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "cp1252"
+    env["CASTRUN_HOME"] = str(castrun_home)
+    env["HOME"] = str(tmp_path / "user-home")
+    env["USERPROFILE"] = str(tmp_path / "user-home")
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    proc = subprocess.run(
+        [sys.executable, "-m", "castrun.cli", "doctor", "--lang", "en"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=False,
+    )
+    assert f"v{__version__}" in proc.stdout.splitlines()[0]
+    assert "UnicodeEncodeError" not in proc.stderr
 
 
 def test_cli_doctor_json_and_exit_codes(
@@ -547,6 +657,7 @@ def test_cli_doctor_json_and_exit_codes(
     assert rc_ok == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["schema_version"] == 1
+    assert payload["castrun_version"] == __version__
     assert payload["ok"] is True
     assert payload["live"] is False
 

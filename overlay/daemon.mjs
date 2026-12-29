@@ -45,7 +45,9 @@ import {
   buildLocalHandoff,
   collectLocalCapsuleSnapshot,
   killLocalRun,
+  readLocalCapsuleAckState,
   replyLocalTaskCli,
+  writeLocalCapsuleAckState,
   writeLocalPauseWritesState,
 } from './local-store.mjs';
 
@@ -529,6 +531,7 @@ export class OverlayDaemon {
     this.configPath = path.join(this.homeDir, 'monitor.json');
     this.focusPath = path.join(this.homeDir, 'state', 'monitor_focus.json');
     this.desktopContextPath = path.join(this.homeDir, 'state', 'antigravity_desktop_context.json');
+    this._ackedFailureByOrigin = new Map();
 
     this.adminPort = Number.isInteger(Number(options.adminPort))
       ? Number(options.adminPort)
@@ -966,14 +969,14 @@ export class OverlayDaemon {
         }
       }
 
-      const mountedCount = [...this.sessions.values()].filter((s) => s.hostId === hostId).length;
+      const hostSessions = [...this.sessions.values()].filter((s) => s.hostId === hostId);
       this.hostStates[hostId] = {
         host: hostId,
         origin: spec.origin,
         status: 'connected',
         port: portInfo.port,
-        mounted: mountedCount > 0,
-        targets: mountedCount,
+        mounted: hostSessions.some((s) => s.mounted !== false),
+        targets: hostSessions.length,
       };
     }
 
@@ -990,6 +993,34 @@ export class OverlayDaemon {
       await this.pollAndPushState();
     }
     this._lastConfigLanguage = nextConfigLanguage;
+  }
+
+  _getAcknowledgedFailureSig(origin) {
+    const originKey = (typeof origin === 'string' && origin.trim()) ? origin.trim().toLowerCase() : 'local';
+    try {
+      const disk = readLocalCapsuleAckState(this.homeDir);
+      const diskSig = disk[originKey]?.failure_signature || '';
+      if (diskSig) {
+        this._ackedFailureByOrigin.set(originKey, diskSig);
+        return diskSig;
+      }
+    } catch (_err) {
+      // ignore disk read failure; fall back to in-memory cache
+    }
+    return this._ackedFailureByOrigin.get(originKey) || '';
+  }
+
+  _setAcknowledgedFailureSig(origin, failureSignature) {
+    const originKey = (typeof origin === 'string' && origin.trim()) ? origin.trim().toLowerCase() : 'local';
+    const sig = typeof failureSignature === 'string' ? failureSignature.trim() : '';
+    if (!sig) return '';
+    this._ackedFailureByOrigin.set(originKey, sig);
+    try {
+      writeLocalCapsuleAckState(this.homeDir, originKey, sig, this._now());
+    } catch (_err) {
+      // ignore disk write failure; in-memory state still syncs across live sessions
+    }
+    return sig;
   }
 
   async _attachTarget(key, target, port, cfg, portFile = '') {
@@ -1027,12 +1058,14 @@ export class OverlayDaemon {
         cfg,
       );
       this._lastPushedLanguage = snapshot.language;
-      session.lastPushedJson = JSON.stringify({ snapshot, config: cfg });
+      const acknowledgedFailureSig = this._getAcknowledgedFailureSig(target.origin);
+      session.lastPushedJson = JSON.stringify({ snapshot, config: cfg, acknowledgedFailureSig });
       const injectScript = buildInjectScript({
         snapshot,
         config: cfg,
         origin: target.origin,
         hostId: target.hostId,
+        acknowledgedFailureSig,
       });
 
       try {
@@ -1048,6 +1081,7 @@ export class OverlayDaemon {
         throw new Error('Capsule inject evaluation threw an exception');
       }
 
+      await this._syncSessionMountState(session, evalRes);
       this.sessions.set(key, session);
     } catch (_err) {
       try {
@@ -1069,12 +1103,14 @@ export class OverlayDaemon {
         cfg,
       );
     this._lastPushedLanguage = snapshot.language;
-    const payloadJson = JSON.stringify({ snapshot, config: cfg });
+    const acknowledgedFailureSig = this._getAcknowledgedFailureSig(session.origin);
+    const payloadJson = JSON.stringify({ snapshot, config: cfg, acknowledgedFailureSig });
     const injectScript = buildInjectScript({
       snapshot,
       config: cfg,
       origin: session.origin,
       hostId: session.hostId,
+      acknowledgedFailureSig,
     });
     try {
       await session.client.addBinding(RPC_BINDING_NAME);
@@ -1094,7 +1130,34 @@ export class OverlayDaemon {
       return false;
     }
     session.lastPushedJson = payloadJson;
+    await this._syncSessionMountState(session, evalRes);
     return true;
+  }
+
+  async _syncSessionMountState(session, evalRes = null) {
+    if (!session) return;
+    const directVal = evalRes && evalRes.result ? evalRes.result.value : undefined;
+    if (directVal && typeof directVal === 'object' && typeof directVal.mounted === 'boolean') {
+      session.mounted = directVal.mounted;
+      return;
+    }
+    if (!session.client || !session.client.connected) {
+      return;
+    }
+    try {
+      const stateRes = await session.client.evaluate('window.__castrunOverlayState?.mounted');
+      if (hasEvalException(stateRes)) {
+        return;
+      }
+      const val = stateRes && stateRes.result ? stateRes.result.value : undefined;
+      if (typeof val === 'boolean') {
+        session.mounted = val;
+      } else if (val && typeof val === 'object' && typeof val.mounted === 'boolean') {
+        session.mounted = val.mounted;
+      }
+    } catch (_err) {
+      // ignore transient state probe failure
+    }
   }
 
   async _verifyOrHealSession(key, session, target, port, cfg, portFile = '') {
@@ -1104,13 +1167,18 @@ export class OverlayDaemon {
       return;
     }
 
-    const probeExpr = `(typeof window[${JSON.stringify(UPDATE_HOOK_NAME)}] === 'function' && Boolean(document.getElementById(${JSON.stringify(ROOT_ELEMENT_ID)})))`;
+    const probeExpr = `({ alive: typeof window[${JSON.stringify(UPDATE_HOOK_NAME)}] === 'function', mounted: window.__castrunOverlayState?.mounted })`;
     try {
       const probeRes = await session.client.evaluate(probeExpr);
+      const val = probeRes && probeRes.result ? probeRes.result.value : undefined;
       const isMissing =
         hasEvalException(probeRes) ||
-        (probeRes && probeRes.result && probeRes.result.value === false);
+        val === false ||
+        Boolean(val && typeof val === 'object' && val.alive === false);
       if (!isMissing) {
+        if (val && typeof val === 'object' && typeof val.mounted === 'boolean') {
+          session.mounted = val.mounted;
+        }
         return;
       }
       const healed = await this._reinjectSession(session, cfg);
@@ -1153,10 +1221,10 @@ export class OverlayDaemon {
   }
 
   _refreshHostStateCount(hostId) {
-    const count = [...this.sessions.values()].filter((s) => s.hostId === hostId).length;
+    const hostSessions = [...this.sessions.values()].filter((s) => s.hostId === hostId);
     if (this.hostStates[hostId]) {
-      this.hostStates[hostId].mounted = count > 0;
-      this.hostStates[hostId].targets = count;
+      this.hostStates[hostId].mounted = hostSessions.some((s) => s.mounted !== false);
+      this.hostStates[hostId].targets = hostSessions.length;
     }
   }
 
@@ -1181,7 +1249,8 @@ export class OverlayDaemon {
         cfg,
       );
       this._lastPushedLanguage = snapshot.language;
-      const payloadJson = JSON.stringify({ snapshot, config: cfg });
+      const acknowledgedFailureSig = this._getAcknowledgedFailureSig(origin);
+      const payloadJson = JSON.stringify({ snapshot, config: cfg, acknowledgedFailureSig });
       const expr = `window.${UPDATE_HOOK_NAME}?.(${payloadJson}) === true || typeof window.${UPDATE_HOOK_NAME} === 'function'`;
       for (const session of [...this.sessions.values()]) {
         if (session.origin !== origin) continue;
@@ -1231,6 +1300,17 @@ export class OverlayDaemon {
     if (action === 'refresh') {
       await this.pollAndPushState(origin, { force: true });
       return { handled: true, action };
+    }
+
+    if (action === 'acknowledgeFailure') {
+      const failureSignature =
+        typeof message.failureSignature === 'string' ? message.failureSignature.trim() : '';
+      if (!failureSignature) {
+        return { handled: false, error: 'missing_failure_signature' };
+      }
+      this._setAcknowledgedFailureSig(origin, failureSignature);
+      await this.pollAndPushState(origin);
+      return { handled: true, action, origin, failureSignature };
     }
 
     if (action === 'togglePause') {
@@ -1689,14 +1769,16 @@ export class OverlayDaemon {
   writeStatus() {
     const mountedSet = new Set();
     for (const session of this.sessions.values()) {
-      mountedSet.add(session.hostId);
+      if (session.mounted !== false) {
+        mountedSet.add(session.hostId);
+      }
     }
     const mountedHosts = SUPPORTED_HOST_IDS.filter((id) => mountedSet.has(id));
     for (const hostId of SUPPORTED_HOST_IDS) {
       if (this.hostStates[hostId]) {
-        const count = [...this.sessions.values()].filter((s) => s.hostId === hostId).length;
-        this.hostStates[hostId].mounted = count > 0;
-        this.hostStates[hostId].targets = count;
+        const hostSessions = [...this.sessions.values()].filter((s) => s.hostId === hostId);
+        this.hostStates[hostId].mounted = hostSessions.some((s) => s.mounted !== false);
+        this.hostStates[hostId].targets = hostSessions.length;
       }
     }
 

@@ -1386,6 +1386,7 @@ def build_mcp_server(
                     origin=resolved_origin,
                 )
                 payload = {
+                    "runtime_version": __version__,
                     "pause_writes": pause_state,
                     "active_locks": active_locks,
                     "resource_locks": active_locks,

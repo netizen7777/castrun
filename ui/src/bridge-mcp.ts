@@ -6,6 +6,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import {z} from 'zod';
 import {
+  getUiVersion,
   isLocalAdminLocation,
   parseControlState,
   parsePauseWritesResult,
@@ -698,7 +699,7 @@ export function createMcpBridge(): MonitorHostBridge {
   }
 
   const hostKind = detectHost(navigator.userAgent);
-  const app = new App({name: 'CastRun Monitor', version: '1.0.0'}, {});
+  const app = new App({name: 'CastRun Monitor', version: getUiVersion() || '0.0.0'}, {});
 
   async function callToolRaw<T>(name: string, args: Record<string, unknown>): Promise<T> {
     const res = await app.callServerTool({name, arguments: args});

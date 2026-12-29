@@ -1264,12 +1264,200 @@ const STYLESHEET = `
 }
 `;
 
+export function isEligibleHostDocument(doc, win, hostId) {
+  if (!doc || !win) {
+    return false;
+  }
+
+  try {
+    if (win.top !== undefined && win.top !== null && win !== win.top) {
+      return false;
+    }
+    if (win.frameElement !== undefined && win.frameElement !== null) {
+      return false;
+    }
+  } catch (_err) {
+    return false;
+  }
+
+  if (typeof doc.contentType === 'string' && doc.contentType.trim()) {
+    const ct = doc.contentType.trim().toLowerCase().split(';')[0].trim();
+    if (ct !== 'text/html' && ct !== 'application/xhtml+xml') {
+      return false;
+    }
+  }
+
+  const body = doc.body;
+  if (!body || typeof body !== 'object') {
+    return false;
+  }
+
+  const isOwnNode = (el) => {
+    if (!el || typeof el !== 'object') return false;
+    if (
+      el.id === 'castrun-topbar-capsule-root' ||
+      el.id === 'castrun-topbar-capsule-portal'
+    ) {
+      return true;
+    }
+    if (typeof el.getAttribute === 'function') {
+      try {
+        if (el.getAttribute('data-castrun-overlay') === 'true') return true;
+      } catch (_err) {
+        // ignore
+      }
+    }
+    return false;
+  };
+
+  if (body.children && typeof body.children.length === 'number') {
+    const rawKids = Array.isArray(body.children) ? body.children : Array.from(body.children);
+    const nonOverlayKids = rawKids.filter((ch) => ch && !isOwnNode(ch));
+    const contentKids = nonOverlayKids.filter((ch) => {
+      const tag = String(ch.tagName || '').toUpperCase();
+      return tag !== 'SCRIPT' && tag !== 'STYLE' && tag !== 'LINK' && tag !== 'NOSCRIPT';
+    });
+
+    if (
+      contentKids.length > 0 &&
+      contentKids.every((ch) => String(ch.tagName || '').toUpperCase() === 'PRE')
+    ) {
+      return false;
+    }
+
+    if (contentKids.length === 0) {
+      let hasRegisteredAnchor = false;
+      const probeSelectors = [
+        '.monaco-workbench',
+        '.monaco-workbench .part.titlebar > .titlebar-container > .titlebar-right',
+        '.part.titlebar .titlebar-right',
+        '.titlebar-right',
+        '[class*="@container/titlebar"]',
+        '.part.titlebar .window-controls-container',
+        '.window-controls-container',
+        '#ag-usage-monitor-capsule',
+        '.wm-capsule-host',
+        '[data-ag-overlay-host="1"]',
+        '#usage-monitor-capsule-root',
+      ];
+      for (const sel of probeSelectors) {
+        if (typeof doc.querySelectorAll === 'function') {
+          try {
+            const list = doc.querySelectorAll(sel);
+            if (list && list.length > 0) {
+              hasRegisteredAnchor = true;
+              break;
+            }
+          } catch (_err) {
+            // ignore
+          }
+        }
+        if (typeof doc.querySelector === 'function') {
+          try {
+            if (doc.querySelector(sel)) {
+              hasRegisteredAnchor = true;
+              break;
+            }
+          } catch (_err) {
+            // ignore
+          }
+        }
+      }
+      if (!hasRegisteredAnchor) {
+        return false;
+      }
+    }
+  }
+
+  const normHostId = typeof hostId === 'string' ? hostId.trim().toLowerCase() : '';
+  const isIdeHost =
+    normHostId === 'vscode' ||
+    normHostId === 'cursor' ||
+    normHostId === 'codebuddy' ||
+    normHostId === 'antigravity_ide';
+
+  if (isIdeHost) {
+    const workbenches = [];
+    if (typeof doc.querySelectorAll === 'function') {
+      try {
+        const nodes = doc.querySelectorAll('.monaco-workbench');
+        if (nodes && nodes.length > 0) {
+          for (const n of nodes) {
+            if (n) workbenches.push(n);
+          }
+        }
+      } catch (_err) {
+        // ignore
+      }
+    }
+    if (workbenches.length === 0 && typeof doc.querySelector === 'function') {
+      try {
+        const single = doc.querySelector('.monaco-workbench');
+        if (single) workbenches.push(single);
+      } catch (_err) {
+        // ignore
+      }
+    }
+    const isVisibleWorkbench = (wb) => {
+      if (!wb || typeof wb !== 'object') return false;
+      if (typeof wb.hasAttribute === 'function') {
+        try {
+          if (wb.hasAttribute('hidden')) return false;
+        } catch (_err) {
+          // ignore
+        }
+      } else if (typeof wb.getAttribute === 'function') {
+        try {
+          if (wb.getAttribute('hidden') !== null) return false;
+        } catch (_err) {
+          // ignore
+        }
+      }
+      if (typeof win.getComputedStyle === 'function') {
+        try {
+          const cs = win.getComputedStyle(wb);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) {
+            return false;
+          }
+        } catch (_err) {
+          // ignore
+        }
+      }
+      if (typeof wb.getBoundingClientRect === 'function') {
+        try {
+          const r = wb.getBoundingClientRect();
+          if (
+            r &&
+            ((typeof r.width === 'number' && r.width <= 0) ||
+              (typeof r.height === 'number' && r.height <= 0))
+          ) {
+            return false;
+          }
+        } catch (_err) {
+          // ignore
+        }
+      }
+      return true;
+    };
+
+    if (!workbenches.some(isVisibleWorkbench)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function buildInjectScript(initialOptions = {}) {
   const safeInit = JSON.stringify({
     snapshot: initialOptions.snapshot || null,
     config: initialOptions.config || null,
     origin: initialOptions.origin || null,
     hostId: initialOptions.hostId || null,
+    acknowledgedFailureSig:
+      typeof initialOptions.acknowledgedFailureSig === 'string'
+        ? initialOptions.acknowledgedFailureSig.trim()
+        : '',
   });
 
   const sharedRuntime = [
@@ -1296,6 +1484,7 @@ export function buildInjectScript(initialOptions = {}) {
     mapTaskStatusBubble.toString(),
     computeCapsuleViewModel.toString(),
     createCapsuleInteractionController.toString(),
+    isEligibleHostDocument.toString(),
     resolveAnchorPlacement.toString(),
     assignSpriteVariantKey.toString(),
     inferAgentActivity.toString(),
@@ -1398,7 +1587,10 @@ export function buildInjectScript(initialOptions = {}) {
   let currentConfig = INITIAL_OPTIONS.config || null;
   let doneLatch = null;
   let doneLatchTimer = null;
-  let acknowledgedFailureSig = '';
+  let acknowledgedFailureSig =
+    typeof INITIAL_OPTIONS.acknowledgedFailureSig === 'string'
+      ? INITIAL_OPTIONS.acknowledgedFailureSig.trim()
+      : '';
   let prevHadActiveRun = false;
   let lastActiveRunMeta = null;
 
@@ -1432,6 +1624,8 @@ export function buildInjectScript(initialOptions = {}) {
   }
 
   let currentPlacement = null;
+  let unmountedWaitSinceMs = 0;
+  let unmountedWaitElapsedMs = 0;
   let lastPayloadSignature = '';
   let contextMenuOpen = false;
   let lastMenuPos = { x: undefined, y: undefined };
@@ -1485,9 +1679,18 @@ export function buildInjectScript(initialOptions = {}) {
 
   function acknowledgeAlerts() {
     let changed = clearDoneLatch();
+    let newlyAckedSig = '';
     if (currentVm.failureSignature && acknowledgedFailureSig !== currentVm.failureSignature) {
       acknowledgedFailureSig = currentVm.failureSignature;
+      newlyAckedSig = currentVm.failureSignature;
       changed = true;
+    }
+    if (newlyAckedSig) {
+      callRpc({
+        action: 'acknowledgeFailure',
+        origin: currentVm.origin,
+        failureSignature: newlyAckedSig,
+      });
     }
     if (changed) {
       currentVm = computeCapsuleViewModel(currentSnapshot, currentConfig, buildRuntimeOpts());
@@ -1745,30 +1948,118 @@ export function buildInjectScript(initialOptions = {}) {
     return false;
   }
 
+  function clearHostFixedStyle() {
+    host.style.position = '';
+    host.style.top = '';
+    host.style.right = '';
+    host.style.zIndex = '';
+  }
+
+  function describeIneligibleDocumentReason(doc, win, hostId) {
+    if (!doc || !win) return 'missing_document';
+    try {
+      if (win.top !== undefined && win.top !== null && win !== win.top) return 'subframe';
+      if (win.frameElement !== undefined && win.frameElement !== null) return 'subframe';
+    } catch (_err) {
+      return 'subframe';
+    }
+    if (typeof doc.contentType === 'string' && doc.contentType.trim()) {
+      const ct = doc.contentType.trim().toLowerCase().split(';')[0].trim();
+      if (ct !== 'text/html' && ct !== 'application/xhtml+xml') {
+        return 'non_html_document';
+      }
+    }
+    if (!doc.body) return 'missing_body';
+    if (doc.body.children && typeof doc.body.children.length === 'number') {
+      const rawKids = Array.isArray(doc.body.children) ? doc.body.children : Array.from(doc.body.children);
+      const contentKids = rawKids.filter((ch) => {
+        if (!ch || ch === host || ch === portalHost) return false;
+        const tag = String(ch.tagName || '').toUpperCase();
+        return tag !== 'SCRIPT' && tag !== 'STYLE' && tag !== 'LINK' && tag !== 'NOSCRIPT';
+      });
+      if (
+        contentKids.length > 0 &&
+        contentKids.every((ch) => String(ch.tagName || '').toUpperCase() === 'PRE')
+      ) {
+        return 'plain_file_view';
+      }
+    }
+    const normHostId = typeof hostId === 'string' ? hostId.trim().toLowerCase() : '';
+    if (
+      normHostId === 'vscode' ||
+      normHostId === 'cursor' ||
+      normHostId === 'codebuddy' ||
+      normHostId === 'antigravity_ide'
+    ) {
+      return 'missing_workbench';
+    }
+    return 'ineligible_document';
+  }
+
+  function detachForUnmountedWait(reason) {
+    const cleanReason = String(reason || 'no_valid_titlebar');
+    if (unmountedWaitSinceMs === 0) {
+      unmountedWaitSinceMs = Date.now();
+      unmountedWaitElapsedMs = 0;
+    }
+    hideContextMenu();
+    if (typeof interactionCtrl !== 'undefined' && interactionCtrl) {
+      interactionCtrl.closeTier2();
+      if (interactionCtrl.getState().tier1Open) {
+        interactionCtrl.onEscape();
+      }
+    }
+    hoverBubbleEl.classList.remove('is-open');
+    popoverEl.classList.remove('is-open');
+    if (typeof stopMiniOffice === 'function') {
+      stopMiniOffice();
+    }
+    clearHostFixedStyle();
+    if (host.parentNode) {
+      host.parentNode.removeChild(host);
+    }
+    if (portalHost.parentNode) {
+      portalHost.parentNode.removeChild(portalHost);
+    }
+    window.__castrunOverlayState = {
+      mounted: false,
+      strategy: 'unmounted_wait',
+      reason: cleanReason,
+    };
+    return false;
+  }
+
   function mountHostElement(position) {
-    ensurePortalMounted();
-    const prevPlacement = currentPlacement;
-    const placement = resolveAnchorPlacement(document, position);
+    if (!isEligibleHostDocument(document, window, INITIAL_OPTIONS.hostId)) {
+      const reason = describeIneligibleDocumentReason(document, window, INITIAL_OPTIONS.hostId);
+      currentPlacement = {
+        strategy: 'unmounted_wait',
+        relation: 'none',
+        anchor: null,
+        container: null,
+        fixed: false,
+        selector: null,
+        reason,
+      };
+      return detachForUnmountedWait(reason);
+    }
+
+    const placement = resolveAnchorPlacement(document, position, {
+      hostId: INITIAL_OPTIONS.hostId,
+      win: window,
+    });
     currentPlacement = placement;
-    const targetContainer = placement.container;
-    if (!targetContainer) {
-      return false;
+    const targetContainer = placement && placement.container ? placement.container : null;
+    if (!placement || placement.strategy === 'unmounted_wait' || !targetContainer) {
+      return detachForUnmountedWait((placement && placement.reason) || 'no_valid_titlebar');
     }
 
-    const prevFixed = Boolean(prevPlacement && prevPlacement.fixed);
-    if (placement.fixed && placement.style) {
-      host.style.position = placement.style.position;
-      host.style.top = placement.style.top;
-      host.style.right = placement.style.right;
-      host.style.zIndex = placement.style.zIndex;
-    } else {
-      host.style.position = '';
-      host.style.top = '';
-      host.style.right = '';
-      host.style.zIndex = '';
-    }
+    unmountedWaitSinceMs = 0;
+    unmountedWaitElapsedMs = 0;
+    clearHostFixedStyle();
+    ensurePortalMounted();
 
-    let moved = prevFixed !== Boolean(placement.fixed);
+    let moved = false;
 
     if (placement.strategy === 'relative_to_usage' && placement.anchor) {
       const desiredRef = placement.relation === 'after' ? placement.anchor.nextSibling || null : placement.anchor;
@@ -1799,6 +2090,13 @@ export function buildInjectScript(initialOptions = {}) {
         moved = true;
       }
     }
+
+    window.__castrunOverlayState = {
+      mounted: true,
+      strategy: placement.strategy,
+      selector: placement.selector || null,
+      reason: null,
+    };
 
     return moved;
   }
@@ -1857,12 +2155,27 @@ export function buildInjectScript(initialOptions = {}) {
       clearTimeout(reconcileTimer);
       reconcileTimer = null;
     }
-    const hostConnected = Boolean(host.parentNode && (host.isConnected === undefined || host.isConnected));
-    const portalConnected = Boolean(portalHost.parentNode && (portalHost.isConnected === undefined || portalHost.isConnected));
-    const needsFastRetry = !hostConnected || !portalConnected || !currentPlacement || currentPlacement.strategy === 'fixed_fallback';
-    const delayMs = needsFastRetry ? 350 : 1500;
+    const isWaiting = !currentPlacement || currentPlacement.strategy === 'unmounted_wait';
+    let delayMs = 1500;
+    if (isWaiting) {
+      const wallElapsed =
+        unmountedWaitSinceMs > 0 ? Math.max(0, Date.now() - unmountedWaitSinceMs) : 0;
+      const effectiveElapsed = Math.max(unmountedWaitElapsedMs, wallElapsed);
+      delayMs = effectiveElapsed < 5000 ? 500 : 1500;
+    } else {
+      const hostConnected = Boolean(
+        host.parentNode && (host.isConnected === undefined || host.isConnected)
+      );
+      const portalConnected = Boolean(
+        portalHost.parentNode && (portalHost.isConnected === undefined || portalHost.isConnected)
+      );
+      delayMs = !hostConnected || !portalConnected ? 500 : 1500;
+    }
     reconcileTimer = setTimeout(() => {
       reconcileTimer = null;
+      if (isWaiting) {
+        unmountedWaitElapsedMs += delayMs;
+      }
       reconcilePlacement();
     }, delayMs);
     if (reconcileTimer && typeof reconcileTimer.unref === 'function') {
@@ -2016,6 +2329,10 @@ export function buildInjectScript(initialOptions = {}) {
   }
 
   function renderContextMenu(x, y) {
+    if (!host.parentNode || !currentPlacement || currentPlacement.strategy === 'unmounted_wait') {
+      hideContextMenu();
+      return;
+    }
     ensurePortalMounted();
     lastMenuPos = { x, y };
     menuEl.textContent = '';
@@ -2316,6 +2633,10 @@ export function buildInjectScript(initialOptions = {}) {
     const iState = interactionCtrl.getState();
     const hb = vm.hoverBubble;
     if (!vm.visible || !vm.hover.enabled || !iState.tier1Open || iState.tier2Open || !hb || !hb.visible) {
+      hoverBubbleEl.classList.remove('is-open');
+      return;
+    }
+    if (!host.parentNode || !currentPlacement || currentPlacement.strategy === 'unmounted_wait') {
       hoverBubbleEl.classList.remove('is-open');
       return;
     }
@@ -3076,7 +3397,13 @@ export function buildInjectScript(initialOptions = {}) {
   function renderPopover() {
     const vm = currentVm;
     const iState = interactionCtrl.getState();
-    if (!vm.visible || !iState.tier2Open) {
+    if (
+      !vm.visible ||
+      !iState.tier2Open ||
+      !host.parentNode ||
+      !currentPlacement ||
+      currentPlacement.strategy === 'unmounted_wait'
+    ) {
       popoverEl.classList.remove('is-open');
       stopMiniOffice();
       return;
@@ -4342,6 +4669,12 @@ export function buildInjectScript(initialOptions = {}) {
 
   window[UPDATE_NAME] = function updateOverlay(payload) {
     if (unmounted || !payload || typeof payload !== 'object') return;
+    if ('acknowledgedFailureSig' in payload && typeof payload.acknowledgedFailureSig === 'string') {
+      const incomingAck = payload.acknowledgedFailureSig.trim();
+      if (incomingAck) {
+        acknowledgedFailureSig = incomingAck;
+      }
+    }
     if ('snapshot' in payload || 'config' in payload) {
       if (payload.snapshot && typeof payload.snapshot === 'object') {
         currentSnapshot = payload.snapshot;
@@ -4349,7 +4682,7 @@ export function buildInjectScript(initialOptions = {}) {
       if ('config' in payload) {
         currentConfig = payload.config;
       }
-    } else {
+    } else if (!('acknowledgedFailureSig' in payload)) {
       currentSnapshot = payload;
       if ('language' in payload && currentConfig && typeof currentConfig === 'object') {
         if (
@@ -4377,6 +4710,7 @@ export function buildInjectScript(initialOptions = {}) {
       s: currentSnapshot,
       c: currentConfig,
       h: readHostLanguage(),
+      a: acknowledgedFailureSig,
     });
     const hostConnected = Boolean(host.parentNode && (host.isConnected === undefined || host.isConnected));
     const portalConnected = Boolean(portalHost.parentNode && (portalHost.isConnected === undefined || portalHost.isConnected));
@@ -4549,11 +4883,19 @@ export function buildInjectScript(initialOptions = {}) {
     } catch (_err) {
       window[REPLY_RESULT_NAME] = undefined;
     }
+    try {
+      delete window.__castrunOverlayState;
+    } catch (_err) {
+      window.__castrunOverlayState = undefined;
+    }
   };
 
   mountHostElement(currentVm.position);
-  renderAll();
+  if (host.parentNode) {
+    renderAll();
+  }
   syncHostWorkspaceContextIfChanged(true);
   scheduleReconcile();
+  return window.__castrunOverlayState;
 })();`;
 }

@@ -1,5 +1,64 @@
 # Changelog
 
+## [1.4.0] - 2026-12-29
+
+> **CastRun (`castrun`) v1.4.0 — introduces minimalist multi-surface version visibility & drift diagnostics, upgrades the Top-bar Capsule Tier 1 hover card to a full 5-state summary, and hardens overlay injection with a four-layer anti-misinjection guard that eliminates `fixed_fallback`.**
+>
+> **CastRun（`castrun`）v1.4.0 —— 新增极简多端版本号呈现与不一致诊断，将顶栏胶囊 Tier 1 悬停气泡升级为全状态三段式摘要卡片，并落地悬浮胶囊四道防误挂载防线、彻底移除 `fixed_fallback` 根治辅栏/预览器误注入问题。**
+
+### Highlights / 核心亮点
+
+- **Minimalist Version Display & Multi-Component Drift Diagnostics / 极简版本号展示与多端不一致诊断**
+  Added `runtime_version` across Admin HTTP, MCP App, and IDE Bridge plus build-time `__CASTRUN_UI_VERSION__` injection and strict-CSP `data-extension-version` forwarding, removing the hardcoded `'1.0.0'` in `bridge-mcp.ts`. Monitor keeps the main header and capsule clutter-free while surfacing a silent primary version (with clickable amber mismatch dot) in the Settings Drawer footer and a 3-component version card (Python Runtime / Monitor UI / IDE Extension) with PEP 440/SemVer normalization and one-click copy in the Service & Diagnostics tab. `castrun doctor` now reports `castrun_version` and checks source-repo component alignment, and `scripts/bump-version.py` synchronizes all 6 manifests including `overlay/package.json`.
+  在 Admin HTTP、MCP App 与 IDE Bridge 全链路透出 `runtime_version`，配合前端构建期 `__CASTRUN_UI_VERSION__` 注入与严格 CSP 下的 `data-extension-version` 透传，清除 `bridge-mcp.ts` 中的 `'1.0.0'` 硬编码。保持主界面与悬浮胶囊零多余元素，仅在设置抽屉左下角展示静默主版本与可点击琥珀色不一致圆点，并在「服务与诊断」Tab 提供三端版本明细（支持 PEP 440/SemVer 预发布等价归一化）、不一致标黄告警与一键复制；`castrun doctor` 同步展示版本号与源码模式子组件漂移告警，`scripts/bump-version.py` 扩展为统一管理含 `overlay/package.json` 在内的 6 个版本清单。
+- **Top-bar Capsule Four-Layer Anti-Misinjection Guard / 悬浮胶囊四道防误挂载防线（移除 `fixed_fallback`）**
+  Eliminated `fixed_fallback` in favor of an `unmounted_wait` strategy that actively detaches both `host` and `portalHost` whenever no valid host titlebar exists. Added strict CDP target filtering (blocking local file viewers/previews, `openerId` popups, IDE `auxiliaryWindow.html`, webviews, and DevTools), self-contained titlebar geometry & ancestor/sash blacklists, document eligibility guards (`window === window.top`, HTML MIME, visible workbench), and daemon health probing based on `UPDATE_HOOK_NAME` to prevent re-inject loops while reporting accurate `mounted` state.
+  彻底删除 `fixed_fallback` 改用宁缺毋滥的 `unmounted_wait` 策略，找不到合法主顶栏时主动摘除 `host` 与 `portalHost` 残留；通过 CDP 目标过滤（拦截本地文件预览器、`openerId` 弹窗、IDE 辅助窗、webview 与 DevTools）、自包含顶栏几何与辅栏/sash 黑名单、文档资格守卫（顶层窗口/HTML MIME/可见 workbench）及 `daemon.mjs` 基于 `UPDATE_HOOK_NAME` 探活，彻底解决 Antigravity Desktop 右侧文件预览器等场景的误注入与自愈死循环。
+- **Top-bar Capsule Tier 1 Five-State Summary Card / 顶栏胶囊 Tier 1 全状态三段式悬停卡片**
+  Upgraded the Tier 1 hover bubble into a 300px frosted read-only summary card across all 5 states (`paused`, `needs_input`, `failed`, `running`, `idle`), featuring 160-character pending question previews, prioritized active mini-agents with overflow counts, lock and extra-run badges, viewport-clamped positioning, native `title` suppression, and `reduced_motion` support.
+  将顶栏胶囊 Tier 1 悬停提示升级为 300px 磨砂只读三段式摘要卡片，完整覆盖五种运行态，支持待回复问题 160 字预览、活跃 Agent 优先级排序与溢出计数、锁与额外 Run 徽章、基于实测尺寸的视口边界定位、屏蔽原生 `title` 提示及减弱动效适配。
+- **Active-Run Failure Isolation & Cross-Host Acknowledgement Sync / 活跃 Run 失败归属隔离与跨宿主已读同步**
+  Scoped active-state capsule pills and Tier 1 hover cards strictly to failures belonging to active runs (and filtered finished historical failed tasks out of active hover agent lists), preventing prior completed/failed runs from mislabeling a healthy running run. Added per-origin persistence (`<home>/state/capsule_ack.json`) and an `acknowledgeFailure` RPC broadcast in `overlay/daemon.mjs` so clearing a failure badge in one host or window (e.g., Antigravity Desktop) immediately clears it across all sibling hosts/windows (e.g., Antigravity IDE) and persists across reloads and restarts.
+  将活跃态顶栏胶囊与悬停卡片的失败红标严格限定在当前活跃 Run 自身，并从活跃卡片任务列表中过滤历史已结束的失败任务，避免旧 Run 的失败误挂到健康运行中的 Run；同时新增按 `origin` 持久化的 `<home>/state/capsule_ack.json` 与 `acknowledgeFailure` RPC 广播，在任意宿主/窗口（如 Antigravity Desktop）清除失败标记后，同源对端窗口（如 Antigravity IDE）立即同步清除且重载/重启不回弹。
+
+### Quick Install / 快速安装
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://github.com/netizen7777/castrun/releases/download/v1.4.0/install.sh | bash
+```
+
+**Windows (PowerShell 5.1+ / 7+):**
+
+```powershell
+irm https://github.com/netizen7777/castrun/releases/download/v1.4.0/install.ps1 | iex
+```
+
+**Direct Python Wheel / 直接安装 `.whl`（已内含预构建监控 UI）：**
+
+```bash
+pip install "https://github.com/netizen7777/castrun/releases/download/v1.4.0/castrun-1.4.0-py3-none-any.whl[all]"
+```
+
+### Release Assets / 发布产物说明
+
+| Artifact / 产物 | Purpose / 用途 |
+| :--- | :--- |
+| `install.sh` | One-line installer for macOS & Linux / macOS 与 Linux 一键安装脚本 |
+| `install.ps1` | One-line installer for Windows PowerShell / Windows 一键安装脚本 |
+| `castrun-v1.4.0.tar.gz` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for macOS & Linux / 完整离线包（Unix） |
+| `castrun-v1.4.0.zip` | Full offline bundle (CLI + prebuilt Monitor UI + Overlay + Skills + VSIX) for Windows / 完整离线包（Windows） |
+| `castrun-1.4.0-py3-none-any.whl` | Prebuilt Python wheel with bundled Monitor UI & locales / 含监控 UI 与双语包的 Python Wheel 包 |
+| `castrun-ide-1.4.0.vsix` | IDE extension for VS Code, Cursor, Antigravity & CodeBuddy / 编辑器扩展安装包 |
+| `SHA256SUMS.txt` | SHA-256 checksums for all release artifacts / 全部发行产物 SHA-256 校验清单 |
+
+### Requirements / 运行环境
+
+- **Python**: `3.11+` (core CLI has zero third-party dependencies; `mcp` / `admin` extras are optional)
+- **Platforms**: macOS, Linux, Windows (verified by automated smoke tests on Ubuntu, macOS, and Windows)
+- **Docs / 文档**: [README (English)](https://github.com/netizen7777/castrun/blob/v1.4.0/README.md) · [简体中文文档](https://github.com/netizen7777/castrun/blob/v1.4.0/README.zh-CN.md)
+
 ## [1.3.0] - 2026-12-29
 
 > **CastRun (`castrun`) v1.3.0 — hardens CLI/ACP orchestration with strict resume/escalate session isolation, model-aware effort clamping (including Antigravity `--effort` pass-through), worker circuit-breaker & `castrun-report` diff cross-checking, and prefix-cache-friendly prompt assembly.**

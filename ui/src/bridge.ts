@@ -27,6 +27,131 @@ export type HandoffMode = 'new-session' | 'copy' | 'none';
 export type DiffViewMode = 'unified' | 'split';
 export type ScopeMode = 'workspace' | 'all';
 
+declare const __CASTRUN_UI_VERSION__: string | undefined;
+
+export interface VersionSnapshot {
+  runtimeVersion: string;
+  uiVersion: string;
+  extensionVersion: string;
+  surface: string;
+}
+
+export interface VersionEntry {
+  key: 'runtime' | 'ui' | 'extension';
+  label: string;
+  version: string;
+  normalized: string;
+}
+
+export interface VersionStatus {
+  primaryVersion: string;
+  hasMismatch: boolean;
+  mismatchDetail: string;
+  copyText: string;
+  entries: VersionEntry[];
+}
+
+export function getUiVersion(): string {
+  try {
+    if (typeof __CASTRUN_UI_VERSION__ === 'string') {
+      return __CASTRUN_UI_VERSION__.trim();
+    }
+  } catch {
+    // Guard against ReferenceError in unbundled Node test environments
+  }
+  return '';
+}
+
+export function getExtensionVersion(doc?: Document | null): string {
+  const targetDoc = doc === undefined ? (typeof document !== 'undefined' ? document : null) : doc;
+  if (!targetDoc || typeof targetDoc.querySelector !== 'function') return '';
+  const el = targetDoc.querySelector('script[data-extension-version]');
+  const raw = el?.getAttribute?.('data-extension-version');
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+export function normalizeVersionForCompare(v: string): string {
+  const cleaned = String(v ?? '').trim().replace(/^[vV]+/, '').trim().toLowerCase();
+  if (!cleaned) return '';
+  const match = cleaned.match(
+    /^(\d+(?:\.\d+)*)(?:[-._]?(alpha|a|beta|b|rc|c|pre|preview|dev|post)[-._]?(\d+)?)?$/,
+  );
+  if (!match) return cleaned;
+  const base = match[1];
+  const rawTag = match[2];
+  const rawNum = match[3];
+  if (!rawTag) return base;
+  let canonicalTag: string;
+  if (rawTag === 'a' || rawTag === 'alpha') {
+    canonicalTag = 'alpha';
+  } else if (rawTag === 'b' || rawTag === 'beta') {
+    canonicalTag = 'beta';
+  } else if (rawTag === 'rc' || rawTag === 'c' || rawTag === 'pre' || rawTag === 'preview') {
+    canonicalTag = 'rc';
+  } else {
+    canonicalTag = rawTag;
+  }
+  if (rawNum !== undefined && rawNum !== '') {
+    return `${base}-${canonicalTag}.${parseInt(rawNum, 10)}`;
+  }
+  return `${base}-${canonicalTag}`;
+}
+
+export function computeVersionStatus(snapshot: VersionSnapshot): VersionStatus {
+  const runtimeVersion = typeof snapshot.runtimeVersion === 'string' ? snapshot.runtimeVersion.trim() : '';
+  const uiVersion = typeof snapshot.uiVersion === 'string' ? snapshot.uiVersion.trim() : '';
+  const extensionVersion = typeof snapshot.extensionVersion === 'string' ? snapshot.extensionVersion.trim() : '';
+  const surface = typeof snapshot.surface === 'string' ? snapshot.surface.trim() : '';
+
+  const primaryVersion = runtimeVersion || uiVersion || '';
+  const entries: VersionEntry[] = [
+    {
+      key: 'runtime',
+      label: 'Runtime',
+      version: runtimeVersion,
+      normalized: normalizeVersionForCompare(runtimeVersion),
+    },
+    {
+      key: 'ui',
+      label: 'Monitor UI',
+      version: uiVersion,
+      normalized: normalizeVersionForCompare(uiVersion),
+    },
+    {
+      key: 'extension',
+      label: 'IDE Extension',
+      version: extensionVersion,
+      normalized: normalizeVersionForCompare(extensionVersion),
+    },
+  ];
+
+  const nonEmptyEntries = entries.filter((entry) => entry.normalized !== '');
+  const uniqueNormalized = new Set(nonEmptyEntries.map((entry) => entry.normalized));
+  const hasMismatch = uniqueNormalized.size > 1;
+  const mismatchDetail = hasMismatch
+    ? nonEmptyEntries.map((entry) => `${entry.label} ${entry.version}`).join(' / ')
+    : '';
+
+  const lines = [
+    'CastRun Versions',
+    `Runtime: ${runtimeVersion || 'N/A'}`,
+    `Monitor UI: ${uiVersion || 'N/A'}`,
+    `IDE Extension: ${extensionVersion || 'N/A'}`,
+    `Surface: ${surface || 'N/A'}`,
+  ];
+  if (hasMismatch && mismatchDetail) {
+    lines.push(`Mismatch: ${mismatchDetail}`);
+  }
+
+  return {
+    primaryVersion,
+    hasMismatch,
+    mismatchDetail,
+    copyText: lines.join('\n'),
+    entries,
+  };
+}
+
 export interface HandoffOptions {
   isSameWorkspace?: boolean;
   allowHostFallback?: boolean;
@@ -192,6 +317,7 @@ export interface ControlState {
   pause_writes: PauseWritesState;
   active_locks: ActiveResourceLock[];
   csrf_token?: string;
+  runtimeVersion: string;
 }
 
 export interface PauseWritesResult {
@@ -362,6 +488,7 @@ export function parseControlState(raw: unknown, supported = true): ControlState 
       supported,
       pause_writes: {...DEFAULT_PAUSE_WRITES_STATE},
       active_locks: [],
+      runtimeVersion: '',
     };
   }
   const obj = raw as Record<string, unknown>;
@@ -370,11 +497,13 @@ export function parseControlState(raw: unknown, supported = true): ControlState 
   const csrfToken = typeof obj.csrf_token === 'string' && obj.csrf_token.trim()
     ? obj.csrf_token.trim()
     : undefined;
+  const runtimeVersion = typeof obj.runtime_version === 'string' ? obj.runtime_version.trim() : '';
   return {
     supported,
     pause_writes: parsePauseWritesState(pauseRaw),
     active_locks: parseActiveResourceLocks(locksRaw),
     csrf_token: csrfToken,
+    runtimeVersion,
   };
 }
 

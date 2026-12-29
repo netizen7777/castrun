@@ -38,9 +38,11 @@ import {
   clearLocalManifestCache,
   collectLocalCapsuleSnapshot,
   killLocalRun,
+  readLocalCapsuleAckState,
   readLocalPauseWritesState,
   redactLocalSecrets,
   replyLocalTaskCli,
+  writeLocalCapsuleAckState,
   writeLocalPauseWritesState,
 } from '../local-store.mjs';
 
@@ -1332,7 +1334,19 @@ test('OverlayDaemon self-heals when injected capsule is unmounted externally or 
                   sock.emitServerMessage({ id: msg.id, result: { result: { type: 'undefined' } } });
                   return;
                 }
-                if (expr.includes('getElementById')) {
+                if (expr.includes('getElementById') || expr.includes(`window[${JSON.stringify(UPDATE_HOOK_NAME)}]`)) {
+                  sock.emitServerMessage({
+                    id: msg.id,
+                    result: {
+                      result: {
+                        type: 'object',
+                        value: { alive: mountedInPage, mounted: mountedInPage },
+                      },
+                    },
+                  });
+                  return;
+                }
+                if (expr.includes('__castrunOverlayState?.mounted')) {
                   sock.emitServerMessage({
                     id: msg.id,
                     result: { result: { type: 'boolean', value: mountedInPage } },
@@ -2412,5 +2426,460 @@ test('collectLocalCapsuleSnapshot merges streaming step_update and acp_update de
   } finally {
     clearLocalManifestCache();
     fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('classifyHostTarget rejects file viewers, popups with openerId, auxiliaryWindow, webviews, about:blank, and DevTools while allowing valid main windows', () => {
+  // 1. Antigravity Desktop rejected targets: local .json, preview, file-viewer, openerId popup, about:blank, DevTools
+  const agRejected = [
+    {
+      id: 'ag-json-file',
+      type: 'page',
+      title: 'plan.json - Antigravity',
+      url: 'file:///Users/demo/sample-app/plan.json',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/ag-json-file',
+    },
+    {
+      id: 'ag-app-json',
+      type: 'page',
+      title: 'Antigravity',
+      url: 'app://localhost/Users/demo/sample-app/plan.json',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/ag-app-json',
+    },
+    {
+      id: 'ag-preview-url',
+      type: 'page',
+      title: 'Antigravity',
+      url: 'file:///Applications/Antigravity.app/Contents/Resources/app/preview.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/ag-preview-url',
+    },
+    {
+      id: 'ag-file-viewer-url',
+      type: 'page',
+      title: 'Antigravity',
+      url: 'app://localhost/file-viewer/plan',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/ag-file-viewer-url',
+    },
+    {
+      id: 'ag-popup-opener',
+      type: 'page',
+      openerId: 'ag-main-1',
+      title: 'Antigravity',
+      url: 'file:///Applications/Antigravity.app/Contents/Resources/app/index.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/ag-popup-opener',
+    },
+    {
+      id: 'ag-blank',
+      type: 'page',
+      title: 'Antigravity',
+      url: 'about:blank',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/ag-blank',
+    },
+    {
+      id: 'ag-devtools',
+      type: 'page',
+      title: 'DevTools',
+      url: 'devtools://devtools/bundled/inspector.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/ag-devtools',
+    },
+  ];
+  for (const target of agRejected) {
+    assert.equal(
+      classifyHostTarget('antigravity_desktop', target, { adminPort: 28891 }),
+      null,
+      `expected antigravity_desktop to reject ${target.id}`,
+    );
+  }
+
+  // 2. IDE rejected targets: auxiliaryWindow.html, vscode-webview://, about:blank, DevTools, openerId popup
+  const ideRejected = [
+    {
+      id: 'ide-aux-win',
+      type: 'page',
+      title: 'Auxiliary Window',
+      url: 'vscode-file://vscode-app/Applications/Cursor.app/out/vs/code/electron-browser/workbench/auxiliaryWindow.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/ide-aux-win',
+    },
+    {
+      id: 'ide-webview',
+      type: 'page',
+      title: 'Preview',
+      url: 'vscode-webview://1a2b3c/index.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/ide-webview',
+    },
+    {
+      id: 'ide-blank',
+      type: 'page',
+      title: '',
+      url: 'about:blank',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/ide-blank',
+    },
+    {
+      id: 'ide-devtools',
+      type: 'page',
+      title: 'DevTools',
+      url: 'devtools://devtools/bundled/inspector.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/ide-devtools',
+    },
+    {
+      id: 'ide-opener-popup',
+      type: 'page',
+      openerId: 'ide-main-1',
+      title: 'sample-app — Cursor',
+      url: 'vscode-file://vscode-app/Applications/Cursor.app/out/vs/code/electron-browser/workbench/workbench.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/ide-opener-popup',
+
+    },
+  ];
+  for (const ideHost of ['vscode', 'cursor', 'codebuddy', 'antigravity_ide']) {
+    for (const target of ideRejected) {
+      assert.equal(
+        classifyHostTarget(ideHost, target, { adminPort: 28891 }),
+        null,
+        `expected ${ideHost} to reject ${target.id}`,
+      );
+    }
+  }
+
+  // 3. Valid main windows remain allowed
+  for (const ideHost of ['vscode', 'cursor', 'codebuddy', 'antigravity_ide']) {
+    const okIde = classifyHostTarget(ideHost, {
+      id: `${ideHost}-main`,
+      type: 'page',
+      title: 'sample-app',
+      url: 'vscode-file://vscode-app/Applications/IDE.app/out/vs/code/electron-browser/workbench/workbench.html',
+      webSocketDebuggerUrl: `ws://127.0.0.1:9222/devtools/page/${ideHost}-main`,
+    });
+    assert.equal(okIde?.hostId, ideHost);
+    assert.equal(okIde?.targetId, `${ideHost}-main`);
+  }
+
+  const okAgFile = classifyHostTarget('antigravity_desktop', {
+    id: 'ag-main-file',
+    type: 'page',
+    title: 'Antigravity',
+    url: 'file:///Applications/Antigravity.app/Contents/Resources/app/index.html',
+    webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/ag-main-file',
+  });
+  assert.equal(okAgFile?.hostId, 'antigravity_desktop');
+  assert.equal(okAgFile?.targetId, 'ag-main-file');
+
+  const okAgLoopback = classifyHostTarget(
+    'antigravity_desktop',
+    {
+      id: 'ag-main-http',
+      type: 'page',
+      title: 'sample-app - Antigravity',
+      url: 'http://127.0.0.1:54496/c/12345678?project=sample-app',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:54491/devtools/page/ag-main-http',
+    },
+    { adminPort: 28891 },
+  );
+  assert.equal(okAgLoopback?.hostId, 'antigravity_desktop');
+  assert.equal(okAgLoopback?.targetId, 'ag-main-http');
+});
+
+test('OverlayDaemon _verifyOrHealSession and _refreshHostStateCount avoid re-inject loop in unmounted_wait', async () => {
+  const homeDir = makeTempDir('castrun-wait-home-');
+  const hostFilesDir = makeTempDir('castrun-wait-hosts-');
+  try {
+    const agPortFile = path.join(hostFilesDir, 'ag-port');
+    fs.writeFileSync(agPortFile, '9223\n/devtools/browser/ag-wait\n', 'utf8');
+
+    let hookAlive = false;
+    let overlayMounted = false;
+
+    const fetchMock = async (url) => {
+      if (url.includes('/api/monitor/config')) {
+        return {
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              appearance: { language: 'zh-CN' },
+              capsule: { enabled: true, hosts: { antigravity_desktop: true } },
+            }),
+        };
+      }
+      if (url.includes('/api/monitor/capsule')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({ origin: 'antigravity', active_count: 0, runs: [] }),
+        };
+      }
+      return { status: 404, text: async () => '{}' };
+    };
+
+    const socketsByUrl = new Map();
+    const daemon = new OverlayDaemon({
+      homeDir,
+      adminPort: 28891,
+      fetchImpl: fetchMock,
+      fetchTargetsFn: async () => [
+        {
+          id: 'ag-main',
+          type: 'page',
+          title: 'sample-app - Antigravity',
+          url: 'file:///Applications/Antigravity.app/Contents/Resources/app/index.html',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/ag-main',
+        },
+      ],
+      getHostPortPathsFn: (hostId) =>
+        hostId === 'antigravity_desktop' ? [agPortFile] : [path.join(hostFilesDir, `${hostId}-missing`)],
+      createCdpClient: () =>
+        new CdpClient({
+          webSocketFactory: (url) => {
+            const ws = new FakeWebSocket(url, (msg, sock) => {
+              if (msg.method === 'Runtime.evaluate') {
+                const expr = String(msg.params?.expression || '');
+                if (expr.includes('INITIAL_OPTIONS')) {
+                  hookAlive = true;
+                  overlayMounted = false;
+                  sock.emitServerMessage({
+                    id: msg.id,
+                    result: {
+                      result: {
+                        type: 'object',
+                        value: { mounted: false, strategy: 'unmounted_wait', reason: 'no_valid_titlebar' },
+                      },
+                    },
+                  });
+                  return;
+                }
+                if (expr.includes(`window[${JSON.stringify(UPDATE_HOOK_NAME)}]`)) {
+                  sock.emitServerMessage({
+                    id: msg.id,
+                    result: {
+                      result: {
+                        type: 'object',
+                        value: { alive: hookAlive, mounted: overlayMounted },
+                      },
+                    },
+                  });
+                  return;
+                }
+                if (expr.includes('__castrunOverlayState?.mounted')) {
+                  sock.emitServerMessage({
+                    id: msg.id,
+                    result: { result: { type: 'boolean', value: overlayMounted } },
+                  });
+                  return;
+                }
+              }
+              sock.emitServerMessage({ id: msg.id, result: {} });
+            });
+            socketsByUrl.set(url, ws);
+            return ws;
+          },
+        }),
+    });
+
+    // 1. Initial inject enters unmounted_wait (hook alive, DOM not mounted)
+    await daemon.scanAndMountHosts();
+    const ws = socketsByUrl.get('ws://127.0.0.1:9223/devtools/page/ag-main');
+    assert.ok(ws);
+    const countInjects = () =>
+      ws.sent.filter((m) => m.method === 'Runtime.evaluate' && m.params.expression.includes('INITIAL_OPTIONS')).length;
+    assert.equal(countInjects(), 1);
+    assert.equal(daemon.hostStates.antigravity_desktop.mounted, false);
+    assert.equal(daemon.hostStates.antigravity_desktop.targets, 1);
+
+    // 2. Repeated scans call _verifyOrHealSession -> hookAlive=true, mounted=false must NOT trigger re-inject loop
+    await daemon.scanAndMountHosts();
+    await daemon.scanAndMountHosts();
+    assert.equal(countInjects(), 1, 'unmounted_wait with live update hook must never trigger re-inject loop');
+    assert.equal(daemon.hostStates.antigravity_desktop.mounted, false);
+    assert.equal(daemon.hostStates.antigravity_desktop.targets, 1);
+
+    // _refreshHostStateCount preserves mounted=false and targets=1
+    daemon._refreshHostStateCount('antigravity_desktop');
+    assert.equal(daemon.hostStates.antigravity_desktop.mounted, false);
+    assert.equal(daemon.hostStates.antigravity_desktop.targets, 1);
+
+    // 3. Once the page mounts lazily into its titlebar, next scan updates mounted=true without re-injecting
+    overlayMounted = true;
+    await daemon.scanAndMountHosts();
+    assert.equal(countInjects(), 1);
+    assert.equal(daemon.hostStates.antigravity_desktop.mounted, true);
+    assert.equal(daemon.hostStates.antigravity_desktop.targets, 1);
+
+    await daemon.shutdown('test_done');
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(hostFilesDir, { recursive: true, force: true });
+  }
+});
+
+test('OverlayDaemon persists acknowledgeFailure per origin and broadcasts immediately across antigravity_desktop and antigravity_ide', async () => {
+  const homeDir = makeTempDir('castrun-daemon-ack-');
+  const hostFilesDir = makeTempDir('castrun-hosts-ack-');
+  try {
+    const desktopPortFile = path.join(hostFilesDir, 'Antigravity', 'DevToolsActivePort');
+    const idePortFile = path.join(hostFilesDir, 'Antigravity IDE', 'DevToolsActivePort');
+    fs.mkdirSync(path.dirname(desktopPortFile), { recursive: true });
+    fs.mkdirSync(path.dirname(idePortFile), { recursive: true });
+    fs.writeFileSync(desktopPortFile, '9231\n/devtools/browser/ag-desktop\n', 'utf-8');
+    fs.writeFileSync(idePortFile, '9232\n/devtools/browser/ag-ide\n', 'utf-8');
+
+    const failedSnapshot = {
+      origin: 'antigravity',
+      active_count: 0,
+      failed_tasks: 0,
+      has_unread_failure: true,
+      runs: [
+        {
+          run_id: 'run-fail-99',
+          run_name: 'Old Failed Run',
+          status: 'failed',
+          failed_count: 1,
+          updated_at: '2026-12-29T07:00:00Z',
+        },
+      ],
+      capsule_config: { enabled: true, hosts: { antigravity_desktop: true, antigravity_ide: true } },
+    };
+
+    const socketsByUrl = new Map();
+    const fetchMock = async (url) => {
+      if (url.includes('/api/monitor/config')) {
+        return {
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              appearance: { language: 'zh-CN' },
+              capsule: {
+                enabled: true,
+                click_target: 'auto',
+                hosts: { antigravity_desktop: true, antigravity_ide: true },
+              },
+            }),
+        };
+      }
+      if (url.includes('/api/monitor/capsule')) {
+        return { status: 200, text: async () => JSON.stringify(failedSnapshot) };
+      }
+      return { status: 404, text: async () => '{}' };
+    };
+    const makeDaemon = () =>
+      new OverlayDaemon({
+        homeDir,
+        standalone: true,
+        adminPort: 28891,
+        fetchImpl: fetchMock,
+        getHostPortPathsFn: (hostId) => {
+          if (hostId === 'antigravity_desktop') return [desktopPortFile];
+          if (hostId === 'antigravity_ide') return [idePortFile];
+          return [path.join(hostFilesDir, `${hostId}-missing`)];
+        },
+        fetchTargetsFn: async (port) => {
+          if (port === 9231) {
+            return [
+              {
+                id: 'ag-desktop-main',
+                type: 'page',
+                title: 'sample-app - Antigravity',
+                url: 'file:///Applications/Antigravity.app/Contents/Resources/app/index.html',
+                webSocketDebuggerUrl: 'ws://127.0.0.1:9231/devtools/page/ag-desktop-main',
+              },
+            ];
+          }
+          if (port === 9232) {
+            return [
+              {
+                id: 'ag-ide-main',
+                type: 'page',
+                title: 'sample-app — Antigravity IDE',
+                url: 'vscode-file://vscode-app/out/vs/code/electron-browser/workbench/workbench.html',
+                webSocketDebuggerUrl: 'ws://127.0.0.1:9232/devtools/page/ag-ide-main',
+              },
+            ];
+          }
+          return [];
+        },
+        createCdpClient: () =>
+          new CdpClient({
+            webSocketFactory: (url) => {
+              const ws = new FakeWebSocket(url, (msg, sock) => {
+                if (msg.method === 'Runtime.evaluate') {
+                  const expr = String(msg.params?.expression || '');
+                  if (expr.includes('INITIAL_OPTIONS')) {
+                    sock.emitServerMessage({
+                      id: msg.id,
+                      result: { result: { type: 'object', value: { mounted: true, strategy: 'titlebar_container' } } },
+                    });
+                    return;
+                  }
+                  sock.emitServerMessage({
+                    id: msg.id,
+                    result: { result: { type: 'boolean', value: true } },
+                  });
+                  return;
+                }
+                sock.emitServerMessage({ id: msg.id, result: {} });
+              });
+              socketsByUrl.set(url, ws);
+              return ws;
+            },
+          }),
+      });
+
+    const daemon = makeDaemon();
+    await daemon.scanAndMountHosts();
+
+    const desktopWs = socketsByUrl.get('ws://127.0.0.1:9231/devtools/page/ag-desktop-main');
+    const ideWs = socketsByUrl.get('ws://127.0.0.1:9232/devtools/page/ag-ide-main');
+    assert.ok(desktopWs, 'antigravity_desktop session should connect');
+    assert.ok(ideWs, 'antigravity_ide session should connect');
+
+    const desktopSession = [...daemon.sessions.values()].find((s) => s.hostId === 'antigravity_desktop');
+    assert.ok(desktopSession);
+
+    const sig = 'run-fail-99|failed|1|2026-12-29T07:00:00Z';
+    const ackRes = await daemon.handleBindingCalled(desktopSession, {
+      name: RPC_BINDING_NAME,
+      payload: JSON.stringify({
+        action: 'acknowledgeFailure',
+        origin: 'antigravity',
+        failureSignature: sig,
+      }),
+    });
+    assert.equal(ackRes.handled, true);
+    assert.equal(ackRes.action, 'acknowledgeFailure');
+
+    // 1. Persisted on disk per origin
+    const ackState = readLocalCapsuleAckState(homeDir);
+    assert.equal(ackState.antigravity?.failure_signature, sig);
+
+    // 2. Broadcasted immediately to Antigravity IDE session
+    const ideUpdates = ideWs.sent.filter(
+      (m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes(UPDATE_HOOK_NAME)
+    );
+    assert.ok(
+      ideUpdates.some((m) => String(m.params.expression).includes(`"acknowledgedFailureSig":${JSON.stringify(sig)}`)),
+      'antigravity_ide must immediately receive acknowledgedFailureSig update'
+    );
+
+    await daemon.shutdown('test_done');
+
+    // 3. New daemon instance (simulating restart / newly attached window) injects with persisted acknowledgedFailureSig
+    socketsByUrl.clear();
+    const restartedDaemon = makeDaemon();
+    await restartedDaemon.scanAndMountHosts();
+    const restartedIdeWs = socketsByUrl.get('ws://127.0.0.1:9232/devtools/page/ag-ide-main');
+    assert.ok(restartedIdeWs);
+    const injectEval = restartedIdeWs.sent.find(
+      (m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('INITIAL_OPTIONS')
+    );
+    assert.ok(injectEval);
+    assert.ok(
+      String(injectEval.params.expression).includes(`"acknowledgedFailureSig":${JSON.stringify(sig)}`),
+      'restarted daemon must inject persisted acknowledgedFailureSig into newly mounted windows'
+    );
+    await restartedDaemon.shutdown('test_done');
+
+    // Also verify writeLocalCapsuleAckState helper directly supports clearing
+    writeLocalCapsuleAckState(homeDir, 'antigravity', '');
+    assert.deepEqual(readLocalCapsuleAckState(homeDir), {});
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(hostFilesDir, { recursive: true, force: true });
   }
 });

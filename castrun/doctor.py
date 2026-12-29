@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import platform_utils
+from . import __version__, platform_utils
 from .config import (
     DEFAULT_CONFIG,
     get_config_path,
@@ -59,6 +61,93 @@ _STATUS_BADGES: dict[str, str] = {
     "warn": "[WARN]",
     "fail": "[FAIL]",
 }
+_COMPONENT_MANIFESTS: tuple[str, ...] = (
+    "ui/package.json",
+    "ide-extension/package.json",
+    "overlay/package.json",
+    "codebuddy-plugin/.codebuddy-plugin/plugin.json",
+)
+_VERSION_NORM_RE = re.compile(
+    r"^(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
+    r"(?:[-.]?(?P<pre_label>alpha|a|beta|b|rc)(?:\.?(?P<pre_num>\d+))?)?$",
+    re.IGNORECASE,
+)
+_PRE_LABEL_MAP: dict[str, str] = {
+    "alpha": "a",
+    "a": "a",
+    "beta": "b",
+    "b": "b",
+    "rc": "rc",
+}
+
+
+def _normalize_version(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.startswith(("v", "V")):
+        cleaned = cleaned[1:]
+    match = _VERSION_NORM_RE.fullmatch(cleaned)
+    if not match:
+        return cleaned.lower()
+    base = f"{match.group('major')}.{match.group('minor')}.{match.group('patch')}"
+    pre_label = match.group("pre_label")
+    if not pre_label:
+        return base
+    pep_label = _PRE_LABEL_MAP[pre_label.lower()]
+    pre_num = match.group("pre_num")
+    return f"{base}{pep_label}{int(pre_num) if pre_num is not None else 0}"
+
+
+def _check_runtime_castrun() -> dict[str, Any]:
+    install_dir = Path(__file__).resolve().parent
+    repo_root = install_dir.parent
+    mismatches: list[dict[str, str]] = []
+
+    if (repo_root / "pyproject.toml").is_file():
+        expected_norm = _normalize_version(__version__)
+        for rel_path in _COMPONENT_MANIFESTS:
+            manifest_path = repo_root / rel_path
+            if not manifest_path.is_file():
+                continue
+            try:
+                raw_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(raw_data, dict):
+                continue
+            raw_ver = raw_data.get("version")
+            if not isinstance(raw_ver, str) or not raw_ver.strip():
+                continue
+            found_ver = raw_ver.strip()
+            if _normalize_version(found_ver) != expected_norm:
+                mismatches.append(
+                    {
+                        "component": rel_path,
+                        "version": found_ver,
+                        "expected": __version__,
+                    }
+                )
+
+    details: dict[str, Any] = {
+        "version": __version__,
+        "install_dir": str(install_dir),
+        "mismatches": mismatches,
+    }
+    if mismatches:
+        detail_text = ", ".join(f"{m['component']}={m['version']}" for m in mismatches)
+        return _make_check(
+            "runtime.castrun",
+            "runtime",
+            "warn",
+            t("doctor.runtime.castrun_mismatch", version=__version__, detail=detail_text),
+            details=details,
+        )
+    return _make_check(
+        "runtime.castrun",
+        "runtime",
+        "ok",
+        t("doctor.runtime.castrun_ok", version=__version__),
+        details=details,
+    )
 
 
 def _make_check(
@@ -1259,6 +1348,7 @@ def run_doctor(
 
     checks: list[dict[str, Any]] = []
     # 1. runtime
+    checks.append(_check_runtime_castrun())
     checks.append(_check_runtime_python())
     checks.append(_check_runtime_git())
     checks.append(_check_runtime_home(home_dir))
@@ -1298,6 +1388,7 @@ def run_doctor(
 
     return {
         "schema_version": SCHEMA_VERSION,
+        "castrun_version": __version__,
         "ok": summary["fail"] == 0,
         "live": bool(live),
         "summary": summary,
@@ -1307,6 +1398,7 @@ def run_doctor(
 
 def format_doctor_report(report: dict[str, Any]) -> str:
     """Format a run_doctor() report into a grouped, cp1252-safe text summary."""
+    version = str(report.get("castrun_version") or __version__)
     mode = t("doctor.report.mode_live") if report.get("live") else t("doctor.report.mode_fast")
     summary = report.get("summary") or {}
     ok_cnt = int(summary.get("ok", 0))
@@ -1315,7 +1407,7 @@ def format_doctor_report(report: dict[str, Any]) -> str:
     overall = t("doctor.report.overall_ok") if report.get("ok") else t("doctor.report.overall_fail")
 
     lines: list[str] = [
-        t("doctor.report.title", mode=mode),
+        t("doctor.report.title", version=version, mode=mode),
         t("doctor.report.summary", status=overall, ok=ok_cnt, warn=warn_cnt, fail=fail_cnt),
     ]
 

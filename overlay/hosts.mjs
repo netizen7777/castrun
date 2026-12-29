@@ -197,9 +197,32 @@ const EXCLUDED_URL_PREFIXES = [
   'vscode-webview://',
   'chrome-extension://',
   'chrome-untrusted://',
+  'chrome:',
+  'edge:',
+  'electron:',
+  'view-source:',
+  'javascript:',
   'about:blank',
   'data:',
   'blob:',
+];
+
+const EXCLUDED_URL_FRAGMENTS = [
+  '/webview/',
+  '/webview-pre/',
+  'webview.html',
+  'webview-host',
+  'fake.html',
+  'serviceworker',
+  'auxiliarywindow',
+  'auxiliary-window',
+  'file-preview',
+  'file-viewer',
+  'markdown-preview',
+  'diff-viewer',
+  'notification-center',
+  'splash',
+  'about.html',
 ];
 
 function isInternalWebviewOrDevtoolsUrl(url) {
@@ -210,14 +233,10 @@ function isInternalWebviewOrDevtoolsUrl(url) {
       return true;
     }
   }
-  if (
-    lower.includes('/webview/') ||
-    lower.includes('/webview-pre/') ||
-    lower.includes('webview.html') ||
-    lower.includes('fake.html') ||
-    lower.includes('serviceworker')
-  ) {
-    return true;
+  for (const fragment of EXCLUDED_URL_FRAGMENTS) {
+    if (lower.includes(fragment)) {
+      return true;
+    }
   }
   return false;
 }
@@ -241,6 +260,53 @@ const ANTIGRAVITY_DESKTOP_LOCAL_PROTOCOLS = new Set([
   'antigravity:',
 ]);
 
+const DISALLOWED_BUSINESS_EXTENSIONS = Object.freeze([
+  '.json',
+  '.md',
+  '.txt',
+  '.ts',
+  '.js',
+  '.py',
+  '.pdf',
+  '.png',
+  '.jpg',
+  '.svg',
+  '.xml',
+  '.yaml',
+  '.yml',
+  '.log',
+]);
+
+const ANTIGRAVITY_EXCLUDED_ROUTE_TOKENS = Object.freeze([
+  'preview',
+  'viewer',
+  'file-browser',
+  'auxiliary',
+  'popup',
+  'settings',
+]);
+
+const ANTIGRAVITY_SUBWINDOW_TITLE_RE = /^(devtools|find|preview|file viewer)\b/i;
+
+function decodeUrlPartSafe(raw) {
+  const str = String(raw || '');
+  try {
+    return decodeURIComponent(str);
+  } catch (_err) {
+    return str;
+  }
+}
+
+function hasDisallowedBusinessExtension(pathLike) {
+  const cleaned = decodeUrlPartSafe(pathLike)
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .trim()
+    .toLowerCase();
+  if (!cleaned) return false;
+  return DISALLOWED_BUSINESS_EXTENSIONS.some((ext) => cleaned.endsWith(ext));
+}
+
 function isLoopbackHostname(hostname) {
   return LOOPBACK_HOSTNAMES.has(String(hostname || '').trim().toLowerCase());
 }
@@ -260,9 +326,32 @@ function isMountableHostPageUrl(spec, url, title, options = {}) {
   }
 
   const protocol = parsed.protocol.toLowerCase();
+  const normHost = decodeUrlPartSafe(parsed.hostname).toLowerCase();
+  const normPath = decodeUrlPartSafe(parsed.pathname).replace(/\\/g, '/').toLowerCase();
+  const normSearch = decodeUrlPartSafe(parsed.search).toLowerCase();
+  const normHash = decodeUrlPartSafe(parsed.hash).toLowerCase();
+  const cleanTitle = String(title || '').trim();
 
   if (spec.id === 'antigravity_desktop') {
+    if (cleanTitle && ANTIGRAVITY_SUBWINDOW_TITLE_RE.test(cleanTitle)) {
+      return false;
+    }
     if (ANTIGRAVITY_DESKTOP_LOCAL_PROTOCOLS.has(protocol)) {
+      if (hasDisallowedBusinessExtension(normPath) || hasDisallowedBusinessExtension(normHost)) {
+        return false;
+      }
+      if (normHash) {
+        const hashPath = normHash.replace(/^#/, '').split('?')[0];
+        if (hasDisallowedBusinessExtension(hashPath)) {
+          return false;
+        }
+      }
+      const routeSurface = `${normHost}/${normPath}/${normSearch}/${normHash}`;
+      for (const token of ANTIGRAVITY_EXCLUDED_ROUTE_TOKENS) {
+        if (routeSurface.includes(token)) {
+          return false;
+        }
+      }
       return true;
     }
     if (protocol === 'http:' || protocol === 'https:') {
@@ -283,7 +372,26 @@ function isMountableHostPageUrl(spec, url, title, options = {}) {
     return false;
   }
 
-  return IDE_WORKBENCH_PROTOCOLS.has(protocol);
+  if (!IDE_WORKBENCH_PROTOCOLS.has(protocol)) {
+    return false;
+  }
+
+  const ideRouteSurface = `${normHost}/${normPath}/${normSearch}/${normHash}`;
+  if (
+    ideRouteSurface.includes('auxiliarywindow') ||
+    ideRouteSurface.includes('auxiliary-window') ||
+    ideRouteSurface.includes('workbench-empty')
+  ) {
+    return false;
+  }
+  if (hasDisallowedBusinessExtension(normPath)) {
+    return false;
+  }
+
+  return (
+    normPath.includes('/workbench/workbench') ||
+    /(?:^|\/)workbench\.html$/i.test(normPath)
+  );
 }
 
 /**
@@ -310,17 +418,23 @@ export function classifyHostTarget(hostId, target, options = {}) {
   }
 
   const url = typeof target.url === 'string' ? target.url.trim() : '';
+  if (!url || /^about:blank(?:[?#]|$)/i.test(url)) {
+    return null;
+  }
   if (isInternalWebviewOrDevtoolsUrl(url)) {
     return null;
   }
 
-  const title = typeof target.title === 'string' ? target.title.trim() : '';
-  if (/^devtools\b/i.test(title) && !url.includes('workbench')) {
+  // Exclude embedded iframe/webview or child popup pages with parentId or openerId
+  if (target.parentId !== undefined && target.parentId !== null && String(target.parentId).trim() !== '') {
+    return null;
+  }
+  if (target.openerId !== undefined && target.openerId !== null && String(target.openerId).trim() !== '') {
     return null;
   }
 
-  // Exclude embedded iframe/webview pages that expose parentId pointing to another page
-  if (typeof target.parentId === 'string' && target.parentId.trim()) {
+  const title = typeof target.title === 'string' ? target.title.trim() : '';
+  if (/^devtools\b/i.test(title) && !url.toLowerCase().includes('workbench')) {
     return null;
   }
 

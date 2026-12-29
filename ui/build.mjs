@@ -5,6 +5,10 @@ import {fileURLToPath} from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
+const uiPkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8'));
+const uiVersionDefine = {
+  __CASTRUN_UI_VERSION__: JSON.stringify(typeof uiPkg?.version === 'string' ? uiPkg.version : ''),
+};
 const htmlOut = path.resolve(repoRoot, 'castrun/ui/monitor.html');
 const mermaidOut = path.resolve(repoRoot, 'castrun/ui/mermaid.js');
 const katexOut = path.resolve(repoRoot, 'castrun/ui/katex.js');
@@ -171,6 +175,7 @@ const mcpResult = await esbuild.build({
   format: 'iife',
   target: ['es2020'],
   write: false,
+  define: {...uiVersionDefine},
   loader: {'.png': 'dataurl'},
   plugins: [mermaidLazyStubPlugin, katexLazyStubPlugin],
 });
@@ -212,6 +217,7 @@ await esbuild.build({
   format: 'iife',
   target: ['es2020'],
   outfile: jsOut,
+  define: {...uiVersionDefine},
   loader: {'.png': 'dataurl'},
   plugins: [mermaidLazyStubPlugin, katexLazyStubPlugin],
 });

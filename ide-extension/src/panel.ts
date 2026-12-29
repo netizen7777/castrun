@@ -252,6 +252,15 @@ export class MonitorPanelController {
     const mermaidUri = webview.asWebviewUri(this.vscode.Uri.joinPath(media, 'mermaid.js'));
     const katexUri = webview.asWebviewUri(this.vscode.Uri.joinPath(media, 'katex.js'));
     const nonce = randomBytes(16).toString('hex');
+    const rawExtVersion = (
+      this.options.context.extension?.packageJSON as {version?: unknown} | undefined
+    )?.version;
+    const extVersion = typeof rawExtVersion === 'string' ? rawExtVersion.trim() : '';
+    const safeVersion = extVersion
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
     const csp = `default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${webview.cspSource} data:;`;
     return `<!DOCTYPE html>
 <html lang="${getExtLocale()}">
@@ -265,7 +274,7 @@ export class MonitorPanelController {
 </head>
 <body>
   <div id="root">${BOOT_SPLASH_HTML}</div>
-  <script defer nonce="${nonce}" data-mermaid-uri="${mermaidUri}" data-katex-uri="${katexUri}" src="${jsUri}"></script>
+  <script defer nonce="${nonce}" data-mermaid-uri="${mermaidUri}" data-katex-uri="${katexUri}" data-extension-version="${safeVersion}" src="${jsUri}"></script>
 </body>
 </html>`;
   }

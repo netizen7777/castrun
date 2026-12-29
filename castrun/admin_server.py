@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from . import security
+from . import __version__, security
 from .cli import build_handoff
 from .config import atomic_write_json, get_home_dir
 from .engine import DispatcherEngine
@@ -635,6 +635,7 @@ def create_admin_app(
         needs_input_count, needs_input_tasks = _aggregate_needs_input(runs)
         snapshot: dict[str, Any] = {
             "origin": req_origin,
+            "runtime_version": __version__,
             "runs": runs,
             "needs_input_count": needs_input_count,
             "needs_input_tasks": needs_input_tasks,

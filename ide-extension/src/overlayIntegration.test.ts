@@ -47,7 +47,7 @@ function createFakeStatusBarVsCode() {
   };
 }
 
-function createFakePanelVsCode(options?: {language?: string}) {
+function createFakePanelVsCode(options?: {language?: string; extensionVersion?: string}) {
   let messageHandler: ((msg: unknown) => void) | null = null;
   let disposeHandler: (() => void) | null = null;
   const posted: Array<Record<string, unknown>> = [];
@@ -85,6 +85,9 @@ function createFakePanelVsCode(options?: {language?: string}) {
 
   const context = {
     extensionUri: {scheme: 'file', path: '/ext', fsPath: '/ext'},
+    ...(options?.extensionVersion !== undefined
+      ? {extension: {packageJSON: {version: options.extensionVersion}}}
+      : {}),
     subscriptions: [] as Array<{dispose: () => unknown}>,
   } as unknown as import('vscode').ExtensionContext;
 
@@ -539,5 +542,58 @@ describe('MonitorPanelController cold-start command queue', () => {
     assert.match(html, /data-splash-retry/);
     assert.doesNotMatch(html, /\son[a-z]+=/i, 'must not contain inline event handlers');
     assert.doesNotMatch(html, /\sstyle=/i, 'must not contain inline style attributes');
+  });
+
+  it('injects escaped data-extension-version on script tag under strict CSP', async () => {
+    const fake = createFakePanelVsCode({language: 'zh-CN', extensionVersion: '0.6.1'});
+    const controller = new MonitorPanelController({
+      vscode: fake.vscode,
+      context: fake.context,
+      getBridge: () => {
+        throw new Error('not needed');
+      },
+      getOpenFileColumn: () => 'beside',
+    });
+
+    await controller.openMonitor(false);
+    const html = fake.createdPanels[0]?.webview.html ?? '';
+    const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+    assert.equal(scriptTags.length, 1);
+    const [, scriptAttrs, scriptBody] = scriptTags[0];
+    assert.equal(scriptBody.trim(), '');
+    assert.match(scriptAttrs, /data-extension-version="0\.6\.1"/);
+    assert.doesNotMatch(html, /\son[a-z]+=/i);
+
+    const fakeEscaped = createFakePanelVsCode({
+      language: 'en',
+      extensionVersion: '0.6.1-"<dev>&1',
+    });
+    const controllerEscaped = new MonitorPanelController({
+      vscode: fakeEscaped.vscode,
+      context: fakeEscaped.context,
+      getBridge: () => {
+        throw new Error('not needed');
+      },
+      getOpenFileColumn: () => 'beside',
+    });
+    await controllerEscaped.openMonitor(false);
+    const escapedHtml = fakeEscaped.createdPanels[0]?.webview.html ?? '';
+    assert.match(
+      escapedHtml,
+      /data-extension-version="0\.6\.1-&quot;&lt;dev&gt;&amp;1"/,
+    );
+
+    const fakeMissing = createFakePanelVsCode({language: 'en'});
+    const controllerMissing = new MonitorPanelController({
+      vscode: fakeMissing.vscode,
+      context: fakeMissing.context,
+      getBridge: () => {
+        throw new Error('not needed');
+      },
+      getOpenFileColumn: () => 'beside',
+    });
+    await controllerMissing.openMonitor(false);
+    const missingHtml = fakeMissing.createdPanels[0]?.webview.html ?? '';
+    assert.match(missingHtml, /data-extension-version=""/);
   });
 });

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 import {
   CAPSULE_MESSAGES,
@@ -239,6 +240,15 @@ function createMiniDom() {
   };
 
   return { MockNode, doc, win };
+}
+
+function attachDefaultTitlebar(doc, MockNode) {
+  const titlebar = new MockNode('div');
+  titlebar.className = 'titlebar-right';
+  titlebar.getBoundingClientRect = () => ({ left: 860, right: 1260, top: 0, bottom: 35, width: 400, height: 35 });
+  doc.body.appendChild(titlebar);
+  doc._registerSelector('.titlebar-right', titlebar);
+  return titlebar;
 }
 
 test('WORKER_COLORS exposes exact colors for 4 workers', () => {
@@ -486,7 +496,7 @@ test('createHoverController enforces 180ms open, 260ms close, popover cancel, an
   assert.ok(states.length >= 5);
 });
 
-test('resolveAnchorPlacement handles usage-monitor coexistence, titlebar containers, and fixed fallback', () => {
+test('resolveAnchorPlacement handles usage-monitor coexistence, titlebar containers, and unmounted_wait', () => {
   const usageParent = { id: 'titlebar-parent' };
   const usageNode = { id: 'usage-monitor-capsule-root', parentElement: usageParent };
   const docWithUsage = {
@@ -528,14 +538,14 @@ test('resolveAnchorPlacement handles usage-monitor coexistence, titlebar contain
   assert.equal(controlsPlace.relation, 'before');
   assert.equal(controlsPlace.container, controlsParent);
 
-  // Fallback fixed placement
+  // No valid titlebar -> unmounted_wait (no fixed fallback onto document.body)
   const bodyEl = { tagName: 'BODY' };
   const emptyDoc = { querySelector: () => null, body: bodyEl };
   const fallbackPlace = resolveAnchorPlacement(emptyDoc, 'auto');
-  assert.equal(fallbackPlace.strategy, 'fixed_fallback');
-  assert.equal(fallbackPlace.fixed, true);
-  assert.equal(fallbackPlace.container, bodyEl);
-  assert.equal(fallbackPlace.style.position, 'fixed');
+  assert.equal(fallbackPlace.strategy, 'unmounted_wait');
+  assert.equal(fallbackPlace.fixed, false);
+  assert.equal(fallbackPlace.container, null);
+  assert.equal(fallbackPlace.anchor, null);
 });
 
 test('buildInjectScript produces valid JS with Shadow DOM, hooks, coexistence, RPC, and clean unmount', () => {
@@ -800,7 +810,8 @@ test('buildInjectScript supports auto hostLang detection and hot language switch
     config: { enabled: true, appearance: { language: 'auto' } },
   });
 
-  const { doc, win } = createMiniDom();
+  const { MockNode, doc, win } = createMiniDom();
+  attachDefaultTitlebar(doc, MockNode);
   win.navigator = { language: 'en-US' };
   const origSetTimeout = globalThis.setTimeout;
   const origClearTimeout = globalThis.clearTimeout;
@@ -1019,7 +1030,7 @@ test('buildInjectScript avoids innerHTML for Trusted Types CSP and mounts in Ant
   win[UNMOUNT_HOOK_NAME]();
 });
 
-test('capsule auto-reanchors from fixed_fallback to delayed Antigravity toolbar, drops outer border, and uses 16px SVG settings icon', () => {
+test('capsule auto-reanchors from unmounted_wait to delayed Antigravity toolbar, drops outer border, and uses 16px SVG settings icon', () => {
   const script = buildInjectScript({
     origin: 'antigravity',
     snapshot: {
@@ -1035,26 +1046,41 @@ test('capsule auto-reanchors from fixed_fallback to delayed Antigravity toolbar,
   assert.match(script, /font-variant-numeric:\s*tabular-nums;/);
   assert.match(script, /\.cr-icon-btn svg\s*\{[^}]*width:\s*16px;[^}]*height:\s*16px;/);
 
-  // 2. resolveAnchorPlacement prioritizes visible pane-titlebar-toolbar and skips hidden 0x0 containers
-  const hiddenToolbar = {
-    id: 'hidden-toolbar',
-    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+  // 2. resolveAnchorPlacement prioritizes visible @container/titlebar -> pane-titlebar-toolbar and skips hidden 0x0 containers
+  const hiddenTitlebar = {
+    id: 'hidden-titlebar',
+    className: 'flex @container/titlebar',
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+  };
+  const visibleLeft = {
+    id: 'visible-left',
+    getBoundingClientRect: () => ({ left: 12, top: 4, right: 240, bottom: 32, width: 228, height: 28 }),
   };
   const visibleToolbar = {
     id: 'visible-toolbar',
-    getBoundingClientRect: () => ({ width: 378, height: 28 }),
+    getBoundingClientRect: () => ({ left: 880, top: 4, right: 1258, bottom: 32, width: 378, height: 28 }),
+  };
+  const visibleTitlebar = {
+    id: 'visible-titlebar',
+    className: 'flex @container/titlebar',
+    children: [visibleLeft, visibleToolbar],
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 1280, bottom: 36, width: 1280, height: 36 }),
+    querySelector: (sel) => (sel.includes('pane-titlebar-toolbar') ? visibleToolbar : null),
   };
   const docWithHiddenAndVisible = {
     querySelectorAll: (sel) =>
-      sel === '[data-testid="pane-titlebar-toolbar"]' ? [hiddenToolbar, visibleToolbar] : [],
+      sel === '[class*="@container/titlebar"]' ? [hiddenTitlebar, visibleTitlebar] : [],
     querySelector: () => null,
   };
-  const visiblePlace = resolveAnchorPlacement(docWithHiddenAndVisible, 'auto');
+  const visiblePlace = resolveAnchorPlacement(docWithHiddenAndVisible, 'auto', {
+    hostId: 'antigravity_desktop',
+    win: { innerWidth: 1280, innerHeight: 800 },
+  });
   assert.equal(visiblePlace.strategy, 'titlebar_container');
-  assert.equal(visiblePlace.selector, '[data-testid="pane-titlebar-toolbar"]');
+  assert.equal(visiblePlace.selector, '[class*="@container/titlebar"]');
   assert.equal(visiblePlace.container, visibleToolbar);
 
-  // 3. Runtime auto-reanchor from fixed_fallback -> pane-titlebar-toolbar -> before usage-monitor peer
+  // 3. Runtime auto-reanchor from unmounted_wait -> @container/titlebar toolbar -> before usage-monitor peer
   const { MockNode, doc, win } = createMiniDom();
   doc.createElementNS = (_ns, tag) => new MockNode(tag);
   const origSetTimeout = globalThis.setTimeout;
@@ -1076,29 +1102,42 @@ test('capsule auto-reanchors from fixed_fallback to delayed Antigravity toolbar,
     const runner = new Function('window', 'document', script);
     runner(win, doc);
 
-    const host = doc.getElementById(ROOT_ELEMENT_ID);
-    assert.ok(host);
-    // Initially falls back to body fixed placement because React titlebar has not mounted yet
-    assert.equal(host.parentNode, doc.body);
-    assert.equal(host.style.position, 'fixed');
+    // Initially stays unmounted_wait with zero DOM residue because React titlebar has not mounted yet
+    assert.equal(doc.getElementById(ROOT_ELEMENT_ID), null);
+    assert.equal(doc.getElementById(PORTAL_ELEMENT_ID), null);
+    assert.equal(win.__castrunOverlayState?.mounted, false);
+    assert.equal(win.__castrunOverlayState?.strategy, 'unmounted_wait');
 
-    // Antigravity Desktop toolbar renders lazily
+    // Antigravity Desktop titlebar + toolbar renders lazily
+    const titlebar = new MockNode('div');
+    titlebar.className = 'flex @container/titlebar';
+    titlebar.getBoundingClientRect = () => ({ left: 0, right: 1280, top: 0, bottom: 38, width: 1280, height: 38 });
+    const leftGroup = new MockNode('div');
+    leftGroup.getBoundingClientRect = () => ({ left: 12, right: 320, top: 4, bottom: 32, width: 308, height: 28 });
     const toolbar = new MockNode('div');
     toolbar.setAttribute('data-testid', 'pane-titlebar-toolbar');
+    toolbar.getBoundingClientRect = () => ({ left: 880, right: 1260, top: 4, bottom: 32, width: 380, height: 28 });
     const existingBtn = new MockNode('button');
     toolbar.appendChild(existingBtn);
-    doc.body.appendChild(toolbar);
-    doc._registerSelector('[data-testid="pane-titlebar-toolbar"]', toolbar);
+    titlebar.appendChild(leftGroup);
+    titlebar.appendChild(toolbar);
+    titlebar.querySelector = (sel) => (sel.includes('pane-titlebar-toolbar') ? toolbar : null);
+    doc.body.appendChild(titlebar);
+    doc._registerSelector('[class*="@container/titlebar"]', titlebar);
 
-    // Fast reconcile tick (350ms) re-anchors into toolbar without needing a new snapshot push
-    timers.advanceBy(350);
+    // Fast reconcile tick (500ms) mounts smoothly into toolbar without needing a new snapshot push
+    timers.advanceBy(500);
+    const host = doc.getElementById(ROOT_ELEMENT_ID);
+    assert.ok(host);
     assert.equal(host.parentNode, toolbar);
     assert.equal(host.style.position, '');
     assert.equal(toolbar.children[0], host);
+    assert.equal(win.__castrunOverlayState?.mounted, true);
 
     // usage-monitor peer mounts later; idle reconcile tick (1500ms) re-anchors before it
     const usagePeer = new MockNode('div');
     usagePeer.id = 'ag-usage-monitor-capsule';
+    usagePeer.getBoundingClientRect = () => ({ left: 1020, right: 1120, top: 6, bottom: 30, width: 100, height: 24 });
     toolbar.appendChild(usagePeer);
     doc._registerSelector('#ag-usage-monitor-capsule', usagePeer);
 
@@ -1390,6 +1429,7 @@ test('buildInjectScript forwards Antigravity Desktop workspace hints (conversati
   });
 
   const { MockNode, doc, win } = createMiniDom();
+  attachDefaultTitlebar(doc, MockNode);
   win.location = {
     pathname: '/c/9088f3c1-9efe-4c60-8a36-56b07241c935',
     search: '?project=13cc5cbc-b83d-4c04-a489-2e43a7756fae',
@@ -1749,6 +1789,7 @@ test('buildInjectScript renders amber breathing dot, respects reduced_motion, av
   assert.equal(script.includes('.innerHTML'), false, 'must keep zero innerHTML for Trusted Types CSP');
 
   const { MockNode, doc, win } = createMiniDom();
+  attachDefaultTitlebar(doc, MockNode);
   doc.createElementNS = (_ns, tag) => new MockNode(tag);
   const origCreate = doc.createElement;
   doc.createElement = (tag) => {
@@ -2238,6 +2279,7 @@ test('Topbar Capsule v2 Tier 0: 2px micro-progress bar, 20s doneLatch transition
   });
 
   const { MockNode, doc, win } = createMiniDom();
+  attachDefaultTitlebar(doc, MockNode);
   doc.createElementNS = (_ns, tag) => new MockNode(tag);
   const origSetTimeout = globalThis.setTimeout;
   const origClearTimeout = globalThis.clearTimeout;
@@ -2350,6 +2392,7 @@ test('Topbar Capsule v2 Tier 1: hover summary card shows on idle and active afte
   });
 
   const { MockNode, doc, win } = createMiniDom();
+  attachDefaultTitlebar(doc, MockNode);
   doc.createElementNS = (_ns, tag) => new MockNode(tag);
   const origSetTimeout = globalThis.setTimeout;
   const origClearTimeout = globalThis.clearTimeout;
@@ -2483,6 +2526,7 @@ test('Topbar Capsule v2 Tier 2: click stability, accordion inline reply, draft p
   });
 
   const { MockNode, doc, win } = createMiniDom();
+  attachDefaultTitlebar(doc, MockNode);
   doc.createElementNS = (_ns, tag) => new MockNode(tag);
   const docHandlers = { click: [], keydown: [] };
   const origAdd = doc.addEventListener;
@@ -2742,6 +2786,7 @@ test('Topbar Capsule v2 Stage & Deduplicated Run List: 368x112 canvas mini-offic
   crumb.setAttribute('data-testid', 'breadcrumb-segment');
   crumb.textContent = 'sample-app';
   doc._registerSelector('[data-testid="breadcrumb-segment"]', crumb);
+  attachDefaultTitlebar(doc, MockNode);
 
   const origSetTimeout = globalThis.setTimeout;
   const origClearTimeout = globalThis.clearTimeout;
@@ -3221,6 +3266,7 @@ test('Topbar Capsule Tier 1: positionFloatingEl right-aligns with measured width
   assert.match(script, /\.cr-hover-bubble\s*\{[^}]*width:\s*300px;[^}]*pointer-events:\s*none;/);
 
   const { MockNode, doc, win } = createMiniDom();
+  attachDefaultTitlebar(doc, MockNode);
   doc.createElementNS = (_ns, tag) => new MockNode(tag);
   const origSetTimeout = globalThis.setTimeout;
   const origClearTimeout = globalThis.clearTimeout;
@@ -3359,4 +3405,683 @@ test('Topbar Capsule Tier 1: positionFloatingEl right-aligns with measured width
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;
   }
+});
+
+test('Antigravity Desktop main titlebar + right plan.json file viewer coexistence mounts only in top main titlebar', () => {
+  const { MockNode, doc, win } = createMiniDom();
+  doc.createElementNS = (_ns, tag) => new MockNode(tag);
+
+  // Build right-side plan.json file preview pane with sash, narrow @container/titlebar, and pane-titlebar-toolbar
+  const splitRoot = new MockNode('div');
+  splitRoot.setAttribute('data-testid', 'aux-pane-split');
+  const mainArea = new MockNode('div');
+  const sash = new MockNode('div');
+  sash.setAttribute('data-testid', 'side-panel-sash');
+  sash.getBoundingClientRect = () => ({ left: 820, right: 824, top: 38, bottom: 800, width: 4, height: 762 });
+
+  const previewPane = new MockNode('div');
+  previewPane.setAttribute('data-testid', 'file-viewer');
+  previewPane.getBoundingClientRect = () => ({ left: 824, right: 1280, top: 38, bottom: 800, width: 456, height: 762 });
+
+  const previewTitlebar = new MockNode('div');
+  previewTitlebar.className = 'flex items-center @container/titlebar';
+  previewTitlebar.getBoundingClientRect = () => ({ left: 824, right: 1280, top: 38, bottom: 72, width: 456, height: 34 });
+  const previewTitleLeft = new MockNode('div');
+  previewTitleLeft.textContent = 'plan.json';
+  previewTitleLeft.getBoundingClientRect = () => ({ left: 832, right: 980, top: 42, bottom: 68, width: 148, height: 26 });
+  const previewToolbar = new MockNode('div');
+  previewToolbar.setAttribute('data-testid', 'pane-titlebar-toolbar');
+  previewToolbar.getBoundingClientRect = () => ({ left: 1120, right: 1272, top: 42, bottom: 68, width: 152, height: 26 });
+  previewTitlebar.appendChild(previewTitleLeft);
+  previewTitlebar.appendChild(previewToolbar);
+  previewTitlebar.querySelector = (sel) => (sel.includes('pane-titlebar-toolbar') ? previewToolbar : null);
+  previewPane.appendChild(previewTitlebar);
+
+  splitRoot.appendChild(mainArea);
+  splitRoot.appendChild(sash);
+  splitRoot.appendChild(previewPane);
+
+  // Build top main window titlebar (full width, top=0)
+  const mainTitlebar = new MockNode('div');
+  mainTitlebar.className = 'flex items-center @container/titlebar';
+  mainTitlebar.getBoundingClientRect = () => ({ left: 0, right: 1280, top: 0, bottom: 38, width: 1280, height: 38 });
+  const mainTitleLeft = new MockNode('div');
+  mainTitleLeft.textContent = 'sample-app - Antigravity';
+  mainTitleLeft.getBoundingClientRect = () => ({ left: 16, right: 320, top: 6, bottom: 32, width: 304, height: 26 });
+  const mainToolbar = new MockNode('div');
+  mainToolbar.setAttribute('data-testid', 'pane-titlebar-toolbar');
+  mainToolbar.getBoundingClientRect = () => ({ left: 960, right: 1268, top: 6, bottom: 32, width: 308, height: 26 });
+  mainTitlebar.appendChild(mainTitleLeft);
+  mainTitlebar.appendChild(mainToolbar);
+  mainTitlebar.querySelector = (sel) => (sel.includes('pane-titlebar-toolbar') ? mainToolbar : null);
+
+  doc.body.appendChild(splitRoot);
+  doc.body.appendChild(mainTitlebar);
+
+  // Return previewTitlebar BEFORE mainTitlebar to verify guard + scoring never pick the preview pane
+  doc.querySelectorAll = (sel) => {
+    if (sel === '[class*="@container/titlebar"]') return [previewTitlebar, mainTitlebar];
+    if (sel === '[data-testid="side-panel-sash"]') return [sash];
+    if (sel === '[data-testid="aux-pane-split"]') return [splitRoot];
+    return [];
+  };
+  doc.querySelector = (sel) => {
+    const list = doc.querySelectorAll(sel);
+    return list[0] || null;
+  };
+
+  const placement = resolveAnchorPlacement(doc, 'auto', {
+    hostId: 'antigravity_desktop',
+    win,
+  });
+  assert.equal(placement.strategy, 'titlebar_container');
+  assert.equal(placement.container, mainToolbar);
+  assert.notEqual(placement.container, previewToolbar);
+
+  const script = buildInjectScript({
+    origin: 'antigravity',
+    hostId: 'antigravity_desktop',
+    snapshot: { origin: 'antigravity', active_count: 1, completed_tasks: 1, total_tasks: 2 },
+    config: { enabled: true, appearance: { language: 'zh-CN' } },
+  });
+  new Function('window', 'document', script)(win, doc);
+  try {
+    const host = doc.getElementById(ROOT_ELEMENT_ID);
+    assert.ok(host, 'capsule should mount into top main titlebar');
+    assert.equal(host.parentNode, mainToolbar);
+    assert.equal(previewToolbar.children.length, 0, 'right plan.json preview toolbar must stay untouched');
+    assert.equal(win.__castrunOverlayState?.mounted, true);
+  } finally {
+    win[UNMOUNT_HOOK_NAME]?.();
+  }
+});
+
+test('only right file viewer / aux pane / no main titlebar returns unmounted_wait and leaves zero DOM residue', () => {
+  const { MockNode, doc, win } = createMiniDom();
+  doc.createElementNS = (_ns, tag) => new MockNode(tag);
+
+  // Case A: only a right-side plan.json preview pane exists (no top main titlebar)
+  const previewPane = new MockNode('div');
+  previewPane.setAttribute('data-testid', 'file-preview');
+  const previewTitlebar = new MockNode('div');
+  previewTitlebar.className = 'flex @container/titlebar';
+  previewTitlebar.getBoundingClientRect = () => ({ left: 820, right: 1280, top: 4, bottom: 38, width: 460, height: 34 });
+  const previewToolbar = new MockNode('div');
+  previewToolbar.setAttribute('data-testid', 'pane-titlebar-toolbar');
+  previewToolbar.getBoundingClientRect = () => ({ left: 1120, right: 1272, top: 6, bottom: 32, width: 152, height: 26 });
+  previewTitlebar.appendChild(previewToolbar);
+  previewTitlebar.querySelector = (sel) => (sel.includes('pane-titlebar-toolbar') ? previewToolbar : null);
+  previewPane.appendChild(previewTitlebar);
+  doc.body.appendChild(previewPane);
+
+  let mainTitlebar = null;
+  let mainToolbar = null;
+  doc.querySelectorAll = (sel) => {
+    if (sel === '[class*="@container/titlebar"]') {
+      return mainTitlebar ? [previewTitlebar, mainTitlebar] : [previewTitlebar];
+    }
+    return [];
+  };
+  doc.querySelector = (sel) => doc.querySelectorAll(sel)[0] || null;
+
+  const placement = resolveAnchorPlacement(doc, 'auto', {
+    hostId: 'antigravity_desktop',
+    win,
+  });
+  assert.equal(placement.strategy, 'unmounted_wait');
+  assert.equal(placement.container, null);
+  assert.equal(placement.fixed, false);
+
+  const script = buildInjectScript({
+    origin: 'antigravity',
+    hostId: 'antigravity_desktop',
+    snapshot: { origin: 'antigravity', active_count: 0 },
+    config: { enabled: true, appearance: { language: 'zh-CN' } },
+  });
+  new Function('window', 'document', script)(win, doc);
+  try {
+    assert.equal(doc.getElementById(ROOT_ELEMENT_ID), null, 'host must not remain in DOM');
+    assert.equal(doc.getElementById(PORTAL_ELEMENT_ID), null, 'portalHost must not remain in DOM');
+    assert.equal(win.__castrunOverlayState?.mounted, false);
+    assert.equal(win.__castrunOverlayState?.strategy, 'unmounted_wait');
+
+    // Case B: mount into main titlebar first, then remove main titlebar -> next update actively detaches host & portalHost
+    mainTitlebar = new MockNode('div');
+    mainTitlebar.className = 'flex @container/titlebar';
+    mainTitlebar.getBoundingClientRect = () => ({ left: 0, right: 1280, top: 0, bottom: 38, width: 1280, height: 38 });
+    const leftGroup = new MockNode('div');
+    mainToolbar = new MockNode('div');
+    mainToolbar.setAttribute('data-testid', 'pane-titlebar-toolbar');
+    mainToolbar.getBoundingClientRect = () => ({ left: 960, right: 1268, top: 6, bottom: 32, width: 308, height: 26 });
+    mainTitlebar.appendChild(leftGroup);
+    mainTitlebar.appendChild(mainToolbar);
+    mainTitlebar.querySelector = (sel) => (sel.includes('pane-titlebar-toolbar') ? mainToolbar : null);
+    doc.body.appendChild(mainTitlebar);
+
+    win[UPDATE_HOOK_NAME]({
+      snapshot: { origin: 'antigravity', active_count: 1 },
+      config: { enabled: true, appearance: { language: 'zh-CN' } },
+    });
+    assert.ok(doc.getElementById(ROOT_ELEMENT_ID));
+    assert.ok(doc.getElementById(PORTAL_ELEMENT_ID));
+    assert.equal(win.__castrunOverlayState?.mounted, true);
+
+    // Main titlebar disappears, leaving only preview pane
+    doc.body.removeChild(mainTitlebar);
+    mainTitlebar = null;
+    win[UPDATE_HOOK_NAME]({
+      snapshot: { origin: 'antigravity', active_count: 2 },
+      config: { enabled: true, appearance: { language: 'zh-CN' } },
+    });
+    assert.equal(doc.getElementById(ROOT_ELEMENT_ID), null, 'host must be detached when main titlebar vanishes');
+    assert.equal(doc.getElementById(PORTAL_ELEMENT_ID), null, 'portalHost must be detached when main titlebar vanishes');
+    assert.equal(win.__castrunOverlayState?.mounted, false);
+    assert.equal(win.__castrunOverlayState?.strategy, 'unmounted_wait');
+  } finally {
+    win[UNMOUNT_HOOK_NAME]?.();
+  }
+});
+
+test('delayed main titlebar rendering transitions smoothly from unmounted_wait to mounted via reconcile', () => {
+  const { MockNode, doc, win } = createMiniDom();
+  doc.createElementNS = (_ns, tag) => new MockNode(tag);
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const timers = createFakeTimerHarness();
+  globalThis.setTimeout = timers.setTimer;
+  globalThis.clearTimeout = timers.clearTimer;
+
+  const script = buildInjectScript({
+    origin: 'antigravity',
+    hostId: 'antigravity_desktop',
+    snapshot: { origin: 'antigravity', active_count: 1, completed_tasks: 1, total_tasks: 3 },
+    config: { enabled: true, appearance: { language: 'zh-CN' } },
+  });
+
+  try {
+    new Function('window', 'document', script)(win, doc);
+    assert.equal(doc.getElementById(ROOT_ELEMENT_ID), null);
+    assert.equal(doc.getElementById(PORTAL_ELEMENT_ID), null);
+    assert.equal(win.__castrunOverlayState?.mounted, false);
+    assert.equal(win.__castrunOverlayState?.strategy, 'unmounted_wait');
+
+    // Main titlebar renders lazily
+    const titlebar = new MockNode('div');
+    titlebar.className = 'flex @container/titlebar';
+    titlebar.getBoundingClientRect = () => ({ left: 0, right: 1280, top: 0, bottom: 38, width: 1280, height: 38 });
+    const leftGroup = new MockNode('div');
+    const toolbar = new MockNode('div');
+    toolbar.setAttribute('data-testid', 'pane-titlebar-toolbar');
+    toolbar.getBoundingClientRect = () => ({ left: 920, right: 1268, top: 6, bottom: 32, width: 348, height: 26 });
+    titlebar.appendChild(leftGroup);
+    titlebar.appendChild(toolbar);
+    titlebar.querySelector = (sel) => (sel.includes('pane-titlebar-toolbar') ? toolbar : null);
+    doc.body.appendChild(titlebar);
+    doc._registerSelector('[class*="@container/titlebar"]', titlebar);
+
+    timers.advanceBy(500);
+    const host = doc.getElementById(ROOT_ELEMENT_ID);
+    const portalHost = doc.getElementById(PORTAL_ELEMENT_ID);
+    assert.ok(host, 'host should mount after reconcile finds main titlebar');
+    assert.ok(portalHost, 'portalHost should mount after reconcile finds main titlebar');
+    assert.equal(host.parentNode, toolbar);
+    assert.equal(win.__castrunOverlayState?.mounted, true);
+    assert.equal(win.__castrunOverlayState?.strategy, 'titlebar_container');
+
+    win[UNMOUNT_HOOK_NAME]?.();
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test('nested iframe and non-HTML document guards reject mounting with zero DOM residue', () => {
+  const script = buildInjectScript({
+    origin: 'antigravity',
+    hostId: 'antigravity_desktop',
+    snapshot: { origin: 'antigravity', active_count: 0 },
+    config: { enabled: true, appearance: { language: 'zh-CN' } },
+  });
+
+  // 1. Subframe guard: window !== window.top
+  {
+    const { MockNode, doc, win } = createMiniDom();
+    attachDefaultTitlebar(doc, MockNode);
+    win.top = {};
+    new Function('window', 'document', script)(win, doc);
+    try {
+      assert.equal(doc.getElementById(ROOT_ELEMENT_ID), null);
+      assert.equal(doc.getElementById(PORTAL_ELEMENT_ID), null);
+      assert.equal(win.__castrunOverlayState?.mounted, false);
+      assert.equal(win.__castrunOverlayState?.strategy, 'unmounted_wait');
+      assert.equal(win.__castrunOverlayState?.reason, 'subframe');
+    } finally {
+      win[UNMOUNT_HOOK_NAME]?.();
+    }
+  }
+
+  // 2. Non-HTML document guard: contentType === 'application/json'
+  {
+    const { MockNode, doc, win } = createMiniDom();
+    attachDefaultTitlebar(doc, MockNode);
+    doc.contentType = 'application/json';
+    new Function('window', 'document', script)(win, doc);
+    try {
+      assert.equal(doc.getElementById(ROOT_ELEMENT_ID), null);
+      assert.equal(doc.getElementById(PORTAL_ELEMENT_ID), null);
+      assert.equal(win.__castrunOverlayState?.mounted, false);
+      assert.equal(win.__castrunOverlayState?.strategy, 'unmounted_wait');
+      assert.equal(win.__castrunOverlayState?.reason, 'non_html_document');
+    } finally {
+      win[UNMOUNT_HOOK_NAME]?.();
+    }
+  }
+
+  // 3. Plain-file <pre> viewer guard
+  {
+    const { MockNode, doc, win } = createMiniDom();
+    const pre = new MockNode('pre');
+    pre.textContent = '{"name":"sample-app"}';
+    doc.body.appendChild(pre);
+    new Function('window', 'document', script)(win, doc);
+    try {
+      assert.equal(doc.getElementById(ROOT_ELEMENT_ID), null);
+      assert.equal(doc.getElementById(PORTAL_ELEMENT_ID), null);
+      assert.equal(win.__castrunOverlayState?.mounted, false);
+      assert.equal(win.__castrunOverlayState?.reason, 'plain_file_view');
+    } finally {
+      win[UNMOUNT_HOOK_NAME]?.();
+    }
+  }
+});
+
+test('peer capsule blacklist guard refuses peers inside auxiliarybar, sidebar, or non-top regions', () => {
+  const { MockNode, doc, win } = createMiniDom();
+
+  // 1. Peer inside .part.auxiliarybar
+  const auxBar = new MockNode('div');
+  auxBar.className = 'part auxiliarybar';
+  const auxParent = new MockNode('div');
+  auxParent.getBoundingClientRect = () => ({ left: 960, right: 1260, top: 6, bottom: 30, width: 300, height: 24 });
+  const peerInAux = new MockNode('div');
+  peerInAux.id = 'ag-usage-monitor-capsule';
+  peerInAux.getBoundingClientRect = () => ({ left: 1000, right: 1100, top: 6, bottom: 30, width: 100, height: 24 });
+  auxParent.appendChild(peerInAux);
+  auxBar.appendChild(auxParent);
+  doc.body.appendChild(auxBar);
+
+  // 2. Peer inside .part.sidebar
+  const sideBar = new MockNode('div');
+  sideBar.className = 'part sidebar';
+  const sideParent = new MockNode('div');
+  sideParent.getBoundingClientRect = () => ({ left: 10, right: 260, top: 6, bottom: 30, width: 250, height: 24 });
+  const peerInSide = new MockNode('div');
+  peerInSide.id = 'usage-monitor-capsule-root';
+  peerInSide.getBoundingClientRect = () => ({ left: 40, right: 140, top: 6, bottom: 30, width: 100, height: 24 });
+  sideParent.appendChild(peerInSide);
+  sideBar.appendChild(sideParent);
+  doc.body.appendChild(sideBar);
+
+  // 3. Peer outside topbar geometry (top = 180)
+  const lowerWrap = new MockNode('div');
+  lowerWrap.getBoundingClientRect = () => ({ left: 800, right: 1200, top: 176, bottom: 208, width: 400, height: 32 });
+  const peerLower = new MockNode('div');
+  peerLower.className = 'wm-capsule-host';
+  peerLower.getBoundingClientRect = () => ({ left: 900, right: 1020, top: 180, bottom: 204, width: 120, height: 24 });
+  lowerWrap.appendChild(peerLower);
+  doc.body.appendChild(lowerWrap);
+
+  doc.querySelectorAll = (sel) => {
+    if (sel === '#ag-usage-monitor-capsule') return [peerInAux];
+    if (sel === '#usage-monitor-capsule-root') return [peerInSide];
+    if (sel === '.wm-capsule-host') return [peerLower];
+    return [];
+  };
+  doc.querySelector = (sel) => doc.querySelectorAll(sel)[0] || null;
+
+  const rejected = resolveAnchorPlacement(doc, 'auto', { hostId: 'antigravity_desktop', win });
+  assert.equal(rejected.strategy, 'unmounted_wait');
+  assert.equal(rejected.container, null);
+});
+
+test('vm.runInNewContext executes buildInjectScript({ hostId: antigravity_desktop }) with zero ReferenceError across preview-only and main-titlebar states', () => {
+  const { MockNode, doc, win } = createMiniDom();
+  doc.createElementNS = (_ns, tag) => new MockNode(tag);
+  const timers = createFakeTimerHarness();
+
+  // Right-side plan.json preview pane only at startup
+  const previewPane = new MockNode('div');
+  previewPane.setAttribute('data-testid', 'file-viewer');
+  const previewTitlebar = new MockNode('div');
+  previewTitlebar.className = 'flex @container/titlebar';
+  previewTitlebar.getBoundingClientRect = () => ({ left: 840, right: 1280, top: 40, bottom: 74, width: 440, height: 34 });
+  const previewToolbar = new MockNode('div');
+  previewToolbar.setAttribute('data-testid', 'pane-titlebar-toolbar');
+  previewToolbar.getBoundingClientRect = () => ({ left: 1120, right: 1272, top: 44, bottom: 70, width: 152, height: 26 });
+  previewTitlebar.appendChild(previewToolbar);
+  previewTitlebar.querySelector = (sel) => (sel.includes('pane-titlebar-toolbar') ? previewToolbar : null);
+  previewPane.appendChild(previewTitlebar);
+  doc.body.appendChild(previewPane);
+
+  let mainTitlebar = null;
+  let mainToolbar = null;
+  doc.querySelectorAll = (sel) => {
+    if (sel === '[class*="@container/titlebar"]') {
+      return mainTitlebar ? [previewTitlebar, mainTitlebar] : [previewTitlebar];
+    }
+    return [];
+  };
+  doc.querySelector = (sel) => doc.querySelectorAll(sel)[0] || null;
+
+  const script = buildInjectScript({
+    hostId: 'antigravity_desktop',
+    origin: 'antigravity',
+    snapshot: { origin: 'antigravity', active_count: 1, completed_tasks: 1, total_tasks: 2 },
+    config: { enabled: true, appearance: { language: 'zh-CN' } },
+  });
+
+  const sandbox = {
+    window: win,
+    document: doc,
+    navigator: { language: 'zh-CN', languages: ['zh-CN'] },
+    setTimeout: timers.setTimer,
+    clearTimeout: timers.clearTimer,
+    URLSearchParams,
+    console,
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  win.top = win;
+  win.navigator = sandbox.navigator;
+
+  const initialState = vm.runInNewContext(script, sandbox);
+  assert.equal(initialState.mounted, false);
+  assert.equal(initialState.strategy, 'unmounted_wait');
+  assert.equal(doc.getElementById(ROOT_ELEMENT_ID), null);
+  assert.equal(doc.getElementById(PORTAL_ELEMENT_ID), null);
+  assert.equal(typeof win[UPDATE_HOOK_NAME], 'function');
+
+  // Now mount top main titlebar and trigger reconcile inside the isolated VM context
+  mainTitlebar = new MockNode('div');
+  mainTitlebar.className = 'flex @container/titlebar';
+  mainTitlebar.getBoundingClientRect = () => ({ left: 0, right: 1280, top: 0, bottom: 38, width: 1280, height: 38 });
+  const mainLeft = new MockNode('div');
+  mainToolbar = new MockNode('div');
+  mainToolbar.setAttribute('data-testid', 'pane-titlebar-toolbar');
+  mainToolbar.getBoundingClientRect = () => ({ left: 940, right: 1268, top: 6, bottom: 32, width: 328, height: 26 });
+  mainTitlebar.appendChild(mainLeft);
+  mainTitlebar.appendChild(mainToolbar);
+  mainTitlebar.querySelector = (sel) => (sel.includes('pane-titlebar-toolbar') ? mainToolbar : null);
+  doc.body.appendChild(mainTitlebar);
+
+  timers.advanceBy(500);
+  const host = doc.getElementById(ROOT_ELEMENT_ID);
+  assert.ok(host, 'host should mount into main toolbar inside VM context');
+  assert.equal(host.parentNode, mainToolbar);
+  assert.equal(previewToolbar.children.length, 0);
+  assert.equal(win.__castrunOverlayState?.mounted, true);
+
+  win[UNMOUNT_HOOK_NAME]();
+  assert.equal(doc.getElementById(ROOT_ELEMENT_ID), null);
+  assert.equal(doc.getElementById(PORTAL_ELEMENT_ID), null);
+});
+
+test('active capsule and hover card do not attribute historical finished failures to a healthy active run', () => {
+  const snapshot = {
+    origin: 'antigravity',
+    active_count: 1,
+    running_tasks: 2,
+    queued_tasks: 2,
+    completed_tasks: 0,
+    failed_tasks: 0,
+    total_tasks: 4,
+    elapsed_seconds: 78,
+    has_unread_failure: true,
+    runs: [
+      {
+        run_id: 'run-healthy-active',
+        run_name: 'sample-active-feature',
+        status: 'running',
+        completed_count: 0,
+        task_count: 4,
+        failed_count: 0,
+        elapsed_seconds: 78,
+        updated_at: '2026-12-29T08:00:00Z',
+        active_tasks: [
+          { task_id: 't1', role: 'builder', worker: 'antigravity', status: 'running', latest_title: 'tool: read_file' },
+          { task_id: 't2', role: 'reviewer', worker: 'antigravity', status: 'running', latest_title: 'reviewing' },
+        ],
+      },
+      {
+        run_id: 'run-old-failed',
+        run_name: 'old-broken-run',
+        status: 'failed',
+        completed_count: 1,
+        task_count: 2,
+        failed_count: 1,
+        elapsed_seconds: 40,
+        updated_at: '2026-12-29T07:30:00Z',
+        active_tasks: [],
+      },
+    ],
+    mini_office_agents: [
+      { key: 'run-healthy-active:t1', run_id: 'run-healthy-active', task_id: 't1', role: 'builder', worker: 'antigravity', status: 'running', latest_title: 'tool: read_file' },
+      { key: 'run-healthy-active:t2', run_id: 'run-healthy-active', task_id: 't2', role: 'reviewer', worker: 'antigravity', status: 'running', latest_title: 'reviewing' },
+      { key: 'run-old-failed:t-err', run_id: 'run-old-failed', task_id: 't-err', role: 'qa', worker: 'antigravity', status: 'failed', latest_title: 'old error' },
+    ],
+  };
+
+  const vmActive = computeCapsuleViewModel(snapshot, {
+    enabled: true,
+    language: 'zh-CN',
+    slots: ['active_count', 'progress', 'elapsed', 'alert'],
+  });
+  assert.equal(vmActive.state, 'active');
+  assert.equal(vmActive.tone, 'running');
+  assert.equal(vmActive.badgeTone, 'active');
+  assert.equal(vmActive.activeFailedCount, 0);
+  assert.equal(vmActive.activeHasUnreadFailure, false);
+  assert.equal(vmActive.hasUnreadFailure, true);
+  assert.ok(!vmActive.segments.some((s) => s.tone === 'bad'), 'active pill must not render historical failure badge');
+  assert.equal(vmActive.hoverBubble.mode, 'active');
+  assert.equal(vmActive.hoverBubble.tone, 'running');
+  assert.equal(vmActive.hoverBubble.badge, '⌨');
+  assert.equal(vmActive.hoverBubble.title, 'sample-active-feature');
+  assert.ok(
+    !vmActive.hoverBubble.badges.some((b) => b.key === 'failed'),
+    'hover card for healthy active run must not display historical failure badge'
+  );
+  assert.deepEqual(
+    vmActive.hoverBubble.agents.map((a) => a.key),
+    ['run-healthy-active:t1', 'run-healthy-active:t2'],
+    'hover card agents must exclude finished historical failed run tasks'
+  );
+
+  // When the active run itself fails a task, both pill and hover card highlight the active run failure
+  const activeWithOwnFailure = computeCapsuleViewModel(
+    {
+      ...snapshot,
+      failed_tasks: 1,
+      runs: [
+        { ...snapshot.runs[0], failed_count: 1 },
+        snapshot.runs[1],
+      ],
+    },
+    { enabled: true, language: 'zh-CN', slots: ['active_count', 'progress', 'elapsed', 'alert'] }
+  );
+  assert.equal(activeWithOwnFailure.tone, 'failed');
+  assert.equal(activeWithOwnFailure.badgeTone, 'bad');
+  assert.equal(activeWithOwnFailure.activeFailedCount, 1);
+  assert.ok(activeWithOwnFailure.segments.some((s) => s.tone === 'bad' && s.text.includes('1')));
+  assert.equal(activeWithOwnFailure.hoverBubble.tone, 'failed');
+  assert.equal(activeWithOwnFailure.hoverBubble.badge, '⚠');
+  assert.ok(activeWithOwnFailure.hoverBubble.badges.some((b) => b.key === 'failed' && b.text.includes('1')));
+
+  // When two runs are active and only the secondary active run has a failure, primary hover card stays healthy
+  const multiActiveVm = computeCapsuleViewModel(
+    {
+      ...snapshot,
+      active_count: 2,
+      failed_tasks: 1,
+      runs: [
+        snapshot.runs[0],
+        {
+          run_id: 'run-second-active',
+          run_name: 'secondary-active-run',
+          status: 'running',
+          completed_count: 0,
+          task_count: 2,
+          failed_count: 1,
+          elapsed_seconds: 15,
+          updated_at: '2026-12-29T08:01:00Z',
+          active_tasks: [],
+        },
+      ],
+    },
+    { enabled: true, language: 'zh-CN', slots: ['active_count', 'progress', 'elapsed', 'alert'] }
+  );
+  assert.equal(multiActiveVm.tone, 'failed');
+  assert.equal(multiActiveVm.hoverBubble.title, 'sample-active-feature');
+  assert.equal(multiActiveVm.hoverBubble.tone, 'running');
+  assert.equal(multiActiveVm.hoverBubble.badge, '⌨');
+  assert.ok(!multiActiveVm.hoverBubble.badges.some((b) => b.key === 'failed'));
+
+  // Once active runs finish and historical failure is still unacked, alert state shows the failed historical run
+  const idleAlertVm = computeCapsuleViewModel(
+    {
+      ...snapshot,
+      active_count: 0,
+      running_tasks: 0,
+      queued_tasks: 0,
+      runs: [
+        { ...snapshot.runs[0], status: 'completed', completed_count: 4 },
+        snapshot.runs[1],
+      ],
+    },
+    { enabled: true, language: 'zh-CN' }
+  );
+  assert.equal(idleAlertVm.state, 'alert');
+  assert.equal(idleAlertVm.tone, 'failed');
+  assert.equal(idleAlertVm.hoverBubble.mode, 'alert');
+  assert.equal(idleAlertVm.hoverBubble.recentRuns[0].runId, 'run-old-failed');
+});
+
+test('capsule emits acknowledgeFailure RPC on click and syncs cross-window acknowledgement via update payload & initialOptions', () => {
+  const failedSnapshot = {
+    origin: 'antigravity',
+    active_count: 0,
+    failed_tasks: 0,
+    has_unread_failure: true,
+    runs: [
+      {
+        run_id: 'run-fail-sync',
+        run_name: 'Broken Pipeline',
+        status: 'failed',
+        failed_count: 1,
+        updated_at: '2026-12-29T08:00:00Z',
+      },
+    ],
+  };
+  const cfg = { enabled: true, idle_mode: 'label', appearance: { language: 'zh-CN' } };
+
+  const runInDom = (script, dom) => {
+    const fn = new Function('window', 'document', script);
+    fn(dom.win, dom.doc);
+  };
+
+  const attachAntigravityDesktopTitlebar = (doc, MockNode) => {
+    const titlebar = new MockNode('div');
+    titlebar.className = 'flex @container/titlebar';
+    titlebar.getBoundingClientRect = () => ({ left: 0, right: 1280, top: 0, bottom: 38, width: 1280, height: 38 });
+    const toolbar = new MockNode('div');
+    toolbar.setAttribute('data-testid', 'pane-titlebar-toolbar');
+    toolbar.getBoundingClientRect = () => ({ left: 940, right: 1268, top: 6, bottom: 32, width: 328, height: 26 });
+    titlebar.appendChild(toolbar);
+    titlebar.querySelector = (sel) => (sel.includes('pane-titlebar-toolbar') ? toolbar : null);
+    doc.body.appendChild(titlebar);
+    doc.querySelectorAll = (sel) => (sel === '[class*="@container/titlebar"]' ? [titlebar] : []);
+    doc.querySelector = (sel) => doc.querySelectorAll(sel)[0] || null;
+  };
+
+  // Window 1 (Antigravity Desktop): click acknowledges failure and emits RPC
+  const rpcCalls = [];
+  const dom1 = createMiniDom();
+  attachAntigravityDesktopTitlebar(dom1.doc, dom1.MockNode);
+  dom1.doc.createElementNS = (_ns, tag) => new dom1.MockNode(tag);
+  dom1.win[RPC_BINDING_NAME] = (raw) => rpcCalls.push(JSON.parse(raw));
+  runInDom(
+    buildInjectScript({ hostId: 'antigravity_desktop', origin: 'antigravity', snapshot: failedSnapshot, config: cfg }),
+    dom1
+  );
+  const host1 = dom1.doc.getElementById(ROOT_ELEMENT_ID);
+  const trigger1 = host1.shadowRoot.children.find((el) => el.tagName === 'BUTTON');
+  assert.ok(trigger1.classList.contains('tone-bad'));
+
+  trigger1.dispatch('click');
+  assert.equal(trigger1.classList.contains('tone-bad'), false);
+  const ackRpc = rpcCalls.find((m) => m.action === 'acknowledgeFailure');
+  assert.ok(ackRpc, 'clicking capsule must emit acknowledgeFailure RPC');
+  assert.equal(ackRpc.origin, 'antigravity');
+  assert.ok(ackRpc.failureSignature.includes('run-fail-sync'));
+
+  const attachIdeWorkbenchTitlebar = (doc, MockNode) => {
+    const wb = new MockNode('div');
+    wb.className = 'monaco-workbench';
+    const partTitlebar = new MockNode('div');
+    partTitlebar.className = 'part titlebar';
+    partTitlebar.getBoundingClientRect = () => ({ left: 0, right: 1280, top: 0, bottom: 35, width: 1280, height: 35 });
+    const titlebarContainer = new MockNode('div');
+    titlebarContainer.className = 'titlebar-container';
+    const titlebar = new MockNode('div');
+    titlebar.className = 'titlebar-right';
+    titlebar.getBoundingClientRect = () => ({ left: 860, right: 1260, top: 0, bottom: 35, width: 400, height: 35 });
+    titlebarContainer.appendChild(titlebar);
+    partTitlebar.appendChild(titlebarContainer);
+    wb.appendChild(partTitlebar);
+    doc.body.appendChild(wb);
+    doc._registerSelector('.monaco-workbench', wb);
+    doc._registerSelector('.monaco-workbench .part.titlebar > .titlebar-container > .titlebar-right', titlebar);
+    doc._registerSelector('.titlebar-right', titlebar);
+  };
+
+  // Window 2 (Antigravity IDE): initially shows red failure badge, then clears immediately when daemon broadcasts acknowledgedFailureSig with identical snapshot
+  const dom2 = createMiniDom();
+  attachIdeWorkbenchTitlebar(dom2.doc, dom2.MockNode);
+  dom2.doc.createElementNS = (_ns, tag) => new dom2.MockNode(tag);
+  runInDom(
+    buildInjectScript({ hostId: 'antigravity_ide', origin: 'antigravity', snapshot: failedSnapshot, config: cfg }),
+    dom2
+  );
+  const host2 = dom2.doc.getElementById(ROOT_ELEMENT_ID);
+  const trigger2 = host2.shadowRoot.children.find((el) => el.tagName === 'BUTTON');
+  assert.ok(trigger2.classList.contains('tone-bad'));
+
+  dom2.win[UPDATE_HOOK_NAME]({
+    snapshot: failedSnapshot,
+    config: cfg,
+    acknowledgedFailureSig: ackRpc.failureSignature,
+  });
+  assert.equal(trigger2.classList.contains('tone-bad'), false, 'peer window must clear failure badge on synced ack');
+
+  // Window 3 (reloaded / newly mounted): initialOptions.acknowledgedFailureSig prevents stale failure re-appearing
+  const dom3 = createMiniDom();
+  attachIdeWorkbenchTitlebar(dom3.doc, dom3.MockNode);
+  dom3.doc.createElementNS = (_ns, tag) => new dom3.MockNode(tag);
+  runInDom(
+    buildInjectScript({
+      hostId: 'antigravity_ide',
+      origin: 'antigravity',
+      snapshot: failedSnapshot,
+      config: cfg,
+      acknowledgedFailureSig: ackRpc.failureSignature,
+    }),
+    dom3
+  );
+  const host3 = dom3.doc.getElementById(ROOT_ELEMENT_ID);
+  const trigger3 = host3.shadowRoot.children.find((el) => el.tagName === 'BUTTON');
+  assert.equal(trigger3.classList.contains('tone-bad'), false);
+
+  dom1.win[UNMOUNT_HOOK_NAME]();
+  dom2.win[UNMOUNT_HOOK_NAME]();
+  dom3.win[UNMOUNT_HOOK_NAME]();
 });

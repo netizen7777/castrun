@@ -17,7 +17,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, TextIO
 
-from . import platform_utils, security
+from . import __version__, platform_utils, security
 from .cli import build_handoff
 from .config import atomic_write_json, get_home_dir
 from .engine import DispatcherEngine
@@ -705,6 +705,7 @@ def handle_request(
                 origin=resolved_origin,
             )
             data = {
+                "runtime_version": __version__,
                 "pause_writes": pause_state,
                 "active_locks": active_locks,
                 "resource_locks": active_locks,

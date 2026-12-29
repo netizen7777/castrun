@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from castrun import __version__
 from castrun.ide_bridge import ACTIVE_STATUSES, handle_request, serve_stdio
 from castrun.models import PlanSpec, RouteDecision, TaskResult, TaskSpec
 from castrun.store import RunStore
@@ -367,6 +368,21 @@ class TestIdeBridge(unittest.TestCase):
             err_res = handle_request({"id": 11, "method": "app_list_external_sessions"})
         self.assertFalse(err_res["ok"])
         self.assertNotIn(fake_key, err_res["error"])
+
+    def test_app_get_control_state_returns_runtime_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / ".castrun"
+            res = handle_request(
+                {"id": 12, "method": "app_get_control_state", "params": {}},
+                home_override=home,
+                origin="antigravity",
+            )
+        self.assertEqual(res["id"], 12)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["data"]["runtime_version"], __version__)
+        self.assertIn("pause_writes", res["data"])
+        self.assertIn("active_locks", res["data"])
+        self.assertIn("resource_locks", res["data"])
 
     def test_app_create_acceptance_session_and_enriched_handoff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

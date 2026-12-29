@@ -619,6 +619,66 @@ export function writeLocalPauseWritesState(homeDir, paused, reason = '', nowMs =
   return payload;
 }
 
+/**
+ * Read `<home>/state/capsule_ack.json` containing per-origin acknowledged failure signatures.
+ *
+ * @param {string} homeDir
+ * @returns {Record<string, { failure_signature: string, updated_at: string | null }>}
+ */
+export function readLocalCapsuleAckState(homeDir) {
+  if (!homeDir) return {};
+  const filePath = path.join(homeDir, 'state', 'capsule_ack.json');
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, 'utf-8');
+  } catch (_err) {
+    return {};
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (_err) {
+    return {};
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {};
+  }
+  const out = {};
+  for (const [rawOrigin, entry] of Object.entries(parsed)) {
+    const key = normalizeLocalOrigin(rawOrigin);
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const sig = typeof entry.failure_signature === 'string' ? entry.failure_signature.trim() : '';
+    if (!sig) continue;
+    out[key] = {
+      failure_signature: sig,
+      updated_at: typeof entry.updated_at === 'string' ? entry.updated_at : null,
+    };
+  }
+  return out;
+}
+
+/**
+ * Atomically persist the acknowledged failure signature for a given origin under
+ * `<home>/state/capsule_ack.json` so all windows/hosts sharing the same origin
+ * stay synchronized across reloads and restarts.
+ */
+export function writeLocalCapsuleAckState(homeDir, origin, failureSignature, nowMs = Date.now()) {
+  const originKey = normalizeLocalOrigin(origin);
+  const sig = typeof failureSignature === 'string' ? failureSignature.trim() : '';
+  const current = readLocalCapsuleAckState(homeDir);
+  if (sig) {
+    current[originKey] = {
+      failure_signature: sig,
+      updated_at: new Date(nowMs).toISOString(),
+    };
+  } else {
+    delete current[originKey];
+  }
+  const filePath = path.join(homeDir, 'state', 'capsule_ack.json');
+  atomicWriteJsonLocal(filePath, current);
+  return current[originKey] || null;
+}
+
 function normalizeCapsuleConfigForSnapshot(cfg) {
   const cap = cfg && cfg.capsule && typeof cfg.capsule === 'object' ? cfg.capsule : {};
   const hover = cap.hover && typeof cap.hover === 'object' ? cap.hover : {};

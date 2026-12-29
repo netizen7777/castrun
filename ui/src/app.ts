@@ -3,6 +3,8 @@ import {
   canRollbackTask,
   collectRollbackableTasks,
   formatRollbackBanner,
+  getExtensionVersion,
+  getUiVersion,
   handoffButtonLabel,
   hasWorkspaceContext,
   mergeActiveResourceLocks,
@@ -28,6 +30,7 @@ import {
   type ScopeMode,
   type TaskCheckpointLike,
   type TaskQuestion,
+  type VersionSnapshot,
   type WorkspaceContext,
 } from './bridge.ts';
 import {
@@ -564,6 +567,31 @@ let themeObserver: MutationObserver | null = null;
 let themeRafId = 0;
 let officeDrawer: OfficeDrawerController | null = null;
 let settingsDrawer: SettingsDrawerController | null = null;
+let currentRuntimeVersion = '';
+
+function resolveMonitorSurface(): string {
+  if (typeof document !== 'undefined') {
+    const surface = document.documentElement.dataset.surface?.trim();
+    if (surface) return surface;
+  }
+  return bridge?.hostKind === 'ide' ? 'vscode-tab' : 'web';
+}
+
+function buildVersionSnapshot(runtimeVersion = currentRuntimeVersion): VersionSnapshot {
+  return {
+    runtimeVersion,
+    uiVersion: getUiVersion(),
+    extensionVersion: getExtensionVersion(),
+    surface: resolveMonitorSurface(),
+  };
+}
+
+function syncRuntimeVersion(runtimeVersion: string | undefined): void {
+  const cleaned = typeof runtimeVersion === 'string' ? runtimeVersion.trim() : '';
+  if (!cleaned || cleaned === currentRuntimeVersion) return;
+  currentRuntimeVersion = cleaned;
+  settingsDrawer?.setVersions(buildVersionSnapshot(currentRuntimeVersion));
+}
 let archiveDrawer: ArchiveDrawerController | null = null;
 let officeAppliedRunId: string | null = null;
 let unsubscribeEvents: (() => void) | null = null;
@@ -1342,12 +1370,16 @@ function applyControlPayload(raw: unknown): boolean {
   if (!raw || typeof raw !== 'object') return false;
   const obj = raw as Record<string, unknown>;
   if (!('pause_writes' in obj) && !('active_locks' in obj) && !('resource_locks' in obj)) {
+    if (typeof obj.runtime_version === 'string' && obj.runtime_version.trim()) {
+      syncRuntimeVersion(obj.runtime_version);
+    }
     return false;
   }
   const parsed = parseControlState(obj, true);
   state.controlSupported = true;
   state.pauseWrites = parsed.pause_writes;
   state.activeLocks = parsed.active_locks;
+  syncRuntimeVersion(parsed.runtimeVersion);
   return true;
 }
 
@@ -2149,6 +2181,7 @@ async function refreshAll(forceArtifacts = false, isUserAction = false): Promise
           state.pauseWrites = ctrl.pause_writes;
           state.activeLocks = ctrl.active_locks;
         }
+        syncRuntimeVersion(ctrl.runtimeVersion);
       } catch {
         // Degrade smoothly if host does not support control state
       }
@@ -5087,6 +5120,13 @@ function mountShell(): void {
   if (shell) {
     settingsDrawer = createSettingsDrawer({
       initialConfig: state.monitorConfig,
+      initialVersions: buildVersionSnapshot(),
+      onCopyVersions: async (text) => {
+        if (typeof bridge?.copyText === 'function') {
+          return await bridge.copyText(text);
+        }
+        return await copyTextToClipboard(text);
+      },
       onOptimisticChange: (next) => {
         applyMonitorConfig(next, {fromDrawer: true});
       },
@@ -6385,6 +6425,7 @@ async function boot(): Promise<void> {
             state.pauseWrites = ctrlState.pause_writes;
             state.activeLocks = ctrlState.active_locks;
           }
+          syncRuntimeVersion(ctrlState.runtimeVersion);
         }
         if (fetchedCfg) {
           state.configLoaded = true;
@@ -6430,6 +6471,7 @@ async function boot(): Promise<void> {
             state.pauseWrites = ctrlState.pause_writes;
             state.activeLocks = ctrlState.active_locks;
           }
+          syncRuntimeVersion(ctrlState.runtimeVersion);
         }
         if (fetchedCfg) {
           state.configLoaded = true;
@@ -6521,6 +6563,7 @@ async function boot(): Promise<void> {
           state.pauseWrites = ctrlState.pause_writes;
           state.activeLocks = ctrlState.active_locks;
         }
+        syncRuntimeVersion(ctrlState.runtimeVersion);
       }
 
       if (!activeRunId) {

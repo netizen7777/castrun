@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
-from castrun import admin_server, cli, ide_bridge
+from castrun import __version__, admin_server, cli, ide_bridge
 from castrun.checkpoint import create_git_checkpoint
 from castrun.config import DEFAULT_CONFIG, save_config
 from castrun.i18n import get_runtime_lang
@@ -243,12 +243,14 @@ class TestAdminMonitorApi(unittest.TestCase):
             default_data = r_default.json()
             csrf_headers = {"X-CSRF-Token": default_data["csrf_token"]}
             self.assertEqual(default_data["origin"], "antigravity")
+            self.assertEqual(default_data["runtime_version"], __version__)
             self.assertEqual([r["run_id"] for r in default_data["runs"]], ["run-agy-1"])
 
             # ?origin=cursor isolates runs
             r_cur = client.get("/api/state?origin=cursor")
             self.assertEqual(r_cur.status_code, 200)
             self.assertEqual(r_cur.json()["origin"], "cursor")
+            self.assertEqual(r_cur.json()["runtime_version"], __version__)
             self.assertEqual(
                 {r["run_id"] for r in r_cur.json()["runs"]},
                 {"run-cur-1", "run-cur-q"},

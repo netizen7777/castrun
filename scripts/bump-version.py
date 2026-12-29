@@ -3,10 +3,11 @@
 
 Managed files:
   1. pyproject.toml                                 (PEP 440)
-  2. castrun/__init__.py                   (PEP 440)
+  2. castrun/__init__.py                            (PEP 440)
   3. ui/package.json                                (SemVer)
   4. ide-extension/package.json                     (SemVer)
   5. codebuddy-plugin/.codebuddy-plugin/plugin.json (SemVer)
+  6. overlay/package.json                           (SemVer)
 
 Uses Python standard library only.
 """
@@ -48,6 +49,7 @@ SEMVER_TARGETS = (
     "ui/package.json",
     "ide-extension/package.json",
     "codebuddy-plugin/.codebuddy-plugin/plugin.json",
+    "overlay/package.json",
 )
 
 ALL_TARGETS = PEP440_TARGETS + SEMVER_TARGETS
@@ -167,7 +169,7 @@ def _write_json_version(path: Path, new_version: str) -> None:
 
 
 def read_versions(repo_root: Path) -> dict[str, str]:
-    """Read all 5 managed version fields relative to repo_root."""
+    """Read all 6 managed version fields relative to repo_root."""
     root = Path(repo_root).resolve()
     return {
         "pyproject.toml": _read_pyproject_version(root / "pyproject.toml"),
@@ -177,11 +179,12 @@ def read_versions(repo_root: Path) -> dict[str, str]:
         "codebuddy-plugin/.codebuddy-plugin/plugin.json": _read_json_version(
             root / "codebuddy-plugin" / ".codebuddy-plugin" / "plugin.json"
         ),
+        "overlay/package.json": _read_json_version(root / "overlay" / "package.json"),
     }
 
 
 def check_versions(repo_root: Path, expected_tag: str | None = None) -> tuple[bool, str, str, list[str], dict[str, str]]:
-    """Verify all 5 version files are consistent (and match expected_tag if provided).
+    """Verify all 6 version files are consistent (and match expected_tag if provided).
 
     Returns (ok, expected_semver, expected_pep440, diffs, actual_versions).
     """
@@ -213,7 +216,7 @@ def check_versions(repo_root: Path, expected_tag: str | None = None) -> tuple[bo
 
 
 def set_versions(repo_root: Path, semver_or_tag: str) -> tuple[str, str]:
-    """Synchronize all 5 managed version files to the given SemVer (and derived PEP 440)."""
+    """Synchronize all 6 managed version files to the given SemVer (and derived PEP 440)."""
     root = Path(repo_root).resolve()
     semver = strip_tag_prefix(semver_or_tag)
     pep440 = semver_to_pep440(semver)
@@ -241,13 +244,13 @@ def build_parser() -> argparse.ArgumentParser:
         const="",
         default=None,
         metavar="TAG",
-        help="Verify all 5 files match each other (and optional TAG, e.g. v0.2.0 or 0.2.0-rc.1).",
+        help="Verify all 6 files match each other (and optional TAG, e.g. v0.2.0 or 0.2.0-rc.1).",
     )
     group.add_argument(
         "--set",
         dest="set_version",
         metavar="SEMVER",
-        help="Write synchronized versions to all 5 files (e.g. 0.2.0 or 0.2.0-rc.1).",
+        help="Write synchronized versions to all 6 files (e.g. 0.2.0 or 0.2.0-rc.1).",
     )
     return parser
 
@@ -260,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.set_version is not None:
             semver, pep440 = set_versions(repo_root, args.set_version)
-            print(f"Updated 5 version files: SemVer={semver}, PEP440={pep440}")
+            print(f"Updated 6 version files: SemVer={semver}, PEP440={pep440}")
             return 0
 
         expected_tag = args.check if args.check is not None else ""
@@ -273,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
             for item in diffs:
                 print(f"  - {item}", file=sys.stderr)
             return 1
-        print(f"Version check passed: SemVer={expected_semver}, PEP440={expected_pep440} (5 files synchronized)")
+        print(f"Version check passed: SemVer={expected_semver}, PEP440={expected_pep440} (6 files synchronized)")
         return 0
     except (FileNotFoundError, ValueError, OSError, json.JSONDecodeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

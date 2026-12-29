@@ -329,11 +329,11 @@ export const PEER_CAPSULE_SELECTORS = Object.freeze([
 ]);
 export const TITLEBAR_SELECTORS = Object.freeze([
   '.monaco-workbench .part.titlebar > .titlebar-container > .titlebar-right',
+  '.part.titlebar .titlebar-right',
   '.titlebar-right',
-  '[data-testid="pane-titlebar-toolbar"]',
   '[class*="@container/titlebar"]',
+  '.part.titlebar .window-controls-container',
   '.window-controls-container',
-  '[role="menubar"]',
 ]);
 
 export function formatElapsed(seconds) {
@@ -573,12 +573,18 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
   };
 
   let runFailedSum = 0;
+  let activeRunFailedSum = 0;
   for (const r of rawRuns) {
     if (!r || typeof r !== 'object') continue;
+    const st = String(r.status || '').trim().toLowerCase();
     const fc = Number(r.failed_count || 0);
     if (Number.isFinite(fc) && fc > 0) {
-      runFailedSum += Math.trunc(fc);
-    } else if (failedStatuses.has(String(r.status || ''))) {
+      const countInt = Math.trunc(fc);
+      runFailedSum += countInt;
+      if (activeStatuses.has(st) || st === 'needs_input') {
+        activeRunFailedSum += countInt;
+      }
+    } else if (failedStatuses.has(st)) {
       runFailedSum += 1;
     }
   }
@@ -597,6 +603,8 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
         : hasUnreadFailure
           ? 1
           : 0;
+  const activeFailedCount = failedTasks > 0 ? failedTasks : activeRunFailedSum;
+  const activeHasUnreadFailure = hasUnreadFailure && activeFailedCount > 0;
 
   function summarizeQuestionLine(raw, maxLen = 80) {
     if (typeof raw !== 'string') return '';
@@ -977,12 +985,16 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
   );
 
   // Strict aggregation priority: paused > needs_input > failed > running > just_completed > idle
+  // When active runs exist, only failures belonging to active runs color/badge the active capsule.
+  const showFailureInActive = activeCount > 0 && activeHasUnreadFailure;
+  const showFailureAlert = activeCount > 0 ? showFailureInActive : hasUnreadFailure;
+
   let tone = 'idle';
   if (isPaused) {
     tone = 'paused';
   } else if (needsInputCount > 0) {
     tone = 'needs_input';
-  } else if (hasUnreadFailure) {
+  } else if (showFailureAlert) {
     tone = 'failed';
   } else if (activeCount > 0) {
     tone = 'running';
@@ -1028,7 +1040,7 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     state = 'active';
     visible = true;
     collapsed = false;
-    badgeTone = isPaused ? 'warn' : hasUnreadFailure ? 'bad' : 'active';
+    badgeTone = isPaused ? 'warn' : showFailureInActive ? 'bad' : 'active';
     progressRatio = totalTasks > 0 ? Math.min(1, Math.max(0, completedTasks / totalTasks)) : 0.12;
     const omitVerboseActiveCount = !hasExplicitSlots && (totalTasks > 0 || completedTasks > 0);
 
@@ -1050,10 +1062,10 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
       } else if (slot === 'alert') {
         if (isPaused) {
           segments.push({ key: 'alert', text: tCapsule(locale, 'paused_short'), tone: 'warn' });
-        } else if (hasUnreadFailure) {
+        } else if (showFailureInActive) {
           segments.push({
             key: 'alert',
-            text: tCapsule(locale, 'failed_short', { count: failureCount }),
+            text: tCapsule(locale, 'failed_short', { count: activeFailedCount }),
             tone: 'bad',
           });
         } else if (activeLocks.length > 0) {
@@ -1162,7 +1174,11 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     );
     const extraActiveRunCount = Math.max(0, activeRunTotal - 1);
 
-    const buildBaseBadges = ({ includeExtraRuns = false, includeActiveFail = false } = {}) => {
+    const buildBaseBadges = ({
+      includeExtraRuns = false,
+      includeActiveFail = false,
+      activeFailCount = 0,
+    } = {}) => {
       const list = [];
       if (origin) {
         list.push({ key: 'origin', text: origin, tone: 'neutral' });
@@ -1173,10 +1189,10 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
       if (isPaused) {
         list.push({ key: 'paused', text: tCapsule(locale, 'paused_chip'), tone: 'warn' });
       }
-      if (includeActiveFail && hasUnreadFailure && !isPaused) {
+      if (includeActiveFail && activeFailCount > 0 && !isPaused) {
         list.push({
           key: 'failed',
-          text: tCapsule(locale, 'failed_short', { count: failureCount }),
+          text: tCapsule(locale, 'failed_short', { count: activeFailCount }),
           tone: 'bad',
         });
       }
@@ -1279,10 +1295,19 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
         footerHint: tCapsule(locale, 'hover_footer_needs_input'),
       };
     } else if (state === 'active') {
+      const activeRunIdSet = new Set(
+        allRuns
+          .filter((r) => (r.isActive || r.isNeedsInput) && r.runId)
+          .map((r) => r.runId)
+      );
+      const scopedMiniAgents =
+        activeRunIdSet.size > 0
+          ? miniAgents.filter((a) => !a.runId || activeRunIdSet.has(a.runId))
+          : miniAgents;
       const primaryAgent =
-        miniAgents.find((a) => a.statusKey === 'running') ||
-        miniAgents.find((a) => a.statusKey === 'needs_input') ||
-        miniAgents[0] ||
+        scopedMiniAgents.find((a) => a.statusKey === 'running') ||
+        scopedMiniAgents.find((a) => a.statusKey === 'needs_input') ||
+        scopedMiniAgents[0] ||
         null;
       const priorityRank = (statusKey) => {
         if (statusKey === 'needs_input') return 0;
@@ -1290,7 +1315,7 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
         if (statusKey === 'failed') return 2;
         return 9;
       };
-      const prioritizedAgents = miniAgents
+      const prioritizedAgents = scopedMiniAgents
         .filter((a) => a.statusKey === 'needs_input' || a.statusKey === 'running' || a.statusKey === 'failed')
         .sort((a, b) => priorityRank(a.statusKey) - priorityRank(b.statusKey));
       const shownAgents = prioritizedAgents.slice(0, 3).map((a) => ({
@@ -1307,7 +1332,7 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
         runningTasks + needsInputCount
       );
       const overflowActiveCount = Math.max(0, totalActiveAgents - shownAgents.length);
-      const queuedFromAgents = miniAgents.filter((a) => a.statusKey === 'queued').length;
+      const queuedFromAgents = scopedMiniAgents.filter((a) => a.statusKey === 'queued').length;
       const overflowQueuedCount = Math.max(queuedTasks, queuedFromAgents);
       const title =
         (primaryActiveRun && primaryActiveRun.runName) ||
@@ -1316,18 +1341,40 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
         totalTasks > 0 || completedTasks > 0
           ? `${completedTasks}/${totalTasks} · ${formatElapsed(elapsedSeconds)}`
           : `${tCapsule(locale, 'active_count', { count: activeCount })} · ${formatElapsed(elapsedSeconds)}`;
+      const primaryActiveHasFailure = primaryActiveRun
+        ? Boolean(
+            activeHasUnreadFailure &&
+              (primaryActiveRun.failedCount > 0 || primaryActiveRun.isFailed)
+          )
+        : showFailureInActive;
+      const primaryActiveFailCount = primaryActiveHasFailure
+        ? primaryActiveRun
+          ? primaryActiveRun.failedCount > 0
+            ? primaryActiveRun.failedCount
+            : 1
+          : activeFailedCount
+        : 0;
+      const activeHoverTone = isPaused
+        ? 'paused'
+        : primaryActiveHasFailure
+          ? 'failed'
+          : 'running';
       hoverBubble = {
         visible: true,
         mode: 'active',
-        tone,
-        badge: isPaused ? '⏸' : hasUnreadFailure ? '⚠' : '⌨',
+        tone: activeHoverTone,
+        badge: isPaused ? '⏸' : primaryActiveHasFailure ? '⚠' : '⌨',
         roleLabel: primaryAgent ? primaryAgent.roleLabel : '',
         title,
         subtitle: metaText,
         metaText,
         isCurrentWorkspace: Boolean(primaryActiveRun && primaryActiveRun.isCurrentWorkspace),
         progressRatio,
-        badges: buildBaseBadges({ includeExtraRuns: true, includeActiveFail: true }),
+        badges: buildBaseBadges({
+          includeExtraRuns: true,
+          includeActiveFail: primaryActiveHasFailure,
+          activeFailCount: primaryActiveFailCount,
+        }),
         text:
           (primaryAgent && (primaryAgent.latestTitle || primaryAgent.statusBubble)) ||
           label,
@@ -1435,6 +1482,8 @@ export function computeCapsuleViewModel(snapshot, config, options = {}) {
     pauseReason,
     hasUnreadFailure,
     failureCount,
+    activeFailedCount,
+    activeHasUnreadFailure,
     lockCount: activeLocks.length,
     activeRunId,
     latestRunId,
@@ -1888,64 +1937,476 @@ export function createHoverController(options = {}) {
   };
 }
 
-export function resolveAnchorPlacement(doc, position = 'auto') {
+export function resolveAnchorPlacement(doc, position = 'auto', options = {}) {
   const pos =
     position === 'before_usage' || position === 'after_usage' || position === 'auto'
       ? position
       : 'auto';
+  const opts = options && typeof options === 'object' ? options : {};
+  const rawHostId = typeof opts.hostId === 'string' ? opts.hostId.trim().toLowerCase() : '';
+  const win =
+    (opts.win && typeof opts.win === 'object' ? opts.win : null) ||
+    (doc && doc.defaultView && typeof doc.defaultView === 'object' ? doc.defaultView : null);
+  const vw =
+    win && typeof win.innerWidth === 'number' && Number.isFinite(win.innerWidth) && win.innerWidth > 0
+      ? win.innerWidth
+      : 0;
 
-  const isCandidateVisible = (el) => {
-    if (!el) return false;
-    if (typeof el.getBoundingClientRect === 'function') {
+  const isIdeHost =
+    rawHostId === 'vscode' ||
+    rawHostId === 'cursor' ||
+    rawHostId === 'codebuddy' ||
+    rawHostId === 'antigravity_ide';
+  const isAgDesktopHost = rawHostId === 'antigravity_desktop';
+
+  const FORBIDDEN_ANCESTOR_SELECTOR = [
+    '[data-testid="aux-pane"]',
+    '[data-testid="side-panel"]',
+    '[data-testid="right-sidebar"]',
+    '.part.auxiliarybar',
+    '.part.sidebar',
+    '.part.panel',
+    '.part.editor',
+    '.part.statusbar',
+    '.editor-group-container',
+    '.editor-actions',
+    '[data-testid*="file-viewer"]',
+    '[data-testid*="file-preview"]',
+    '[data-testid*="file-browser"]',
+    '[role="dialog"]',
+    '[role="tabpanel"]',
+    '[data-radix-popper-content-wrapper]',
+    '[data-base-ui-portal]',
+  ].join(', ');
+
+  const IDE_TITLEBAR_SELECTORS = [
+    '.monaco-workbench .part.titlebar > .titlebar-container > .titlebar-right',
+    '.part.titlebar .titlebar-right',
+    '.part.titlebar .window-controls-container',
+  ];
+  const AG_DESKTOP_TITLEBAR_SELECTORS = ['[class*="@container/titlebar"]'];
+  const COMPAT_TITLEBAR_SELECTORS = [
+    '.monaco-workbench .part.titlebar > .titlebar-container > .titlebar-right',
+    '.part.titlebar .titlebar-right',
+    '.titlebar-right',
+    '[class*="@container/titlebar"]',
+    '.part.titlebar .window-controls-container',
+    '.window-controls-container',
+  ];
+
+  const readAttr = (node, name) => {
+    if (!node || typeof node !== 'object') return null;
+    if (typeof node.getAttribute === 'function') {
       try {
-        const rect = el.getBoundingClientRect();
-        if (rect && (rect.width <= 0 || rect.height <= 0)) {
-          return false;
-        }
+        const val = node.getAttribute(name);
+        if (val !== null && val !== undefined) return String(val);
       } catch (_err) {
-        // ignore layout inspection errors in minimal DOM stubs
+        // ignore
       }
     }
-    return true;
+    if (node.attributes && typeof node.attributes.get === 'function') {
+      const val = node.attributes.get(name);
+      if (val !== null && val !== undefined) return String(val);
+    }
+    if (name === 'role' && typeof node.role === 'string') {
+      return node.role;
+    }
+    if (name.startsWith('data-') && node.dataset && typeof node.dataset === 'object') {
+      const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      if (node.dataset[camel] !== undefined && node.dataset[camel] !== null) {
+        return String(node.dataset[camel]);
+      }
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(node, name) &&
+      node[name] !== undefined &&
+      node[name] !== null
+    ) {
+      return String(node[name]);
+    }
+    return null;
   };
 
-  const query = (selector) => {
-    if (!doc) {
-      return null;
-    }
-    if (typeof doc.querySelectorAll === 'function') {
+  const hasAttr = (node, name) => {
+    if (!node || typeof node !== 'object') return false;
+    if (typeof node.hasAttribute === 'function') {
       try {
-        const nodes = doc.querySelectorAll(selector);
-        if (nodes && nodes.length > 0) {
-          for (const node of nodes) {
-            if (isCandidateVisible(node)) {
-              return node;
-            }
-          }
-          return null;
-        }
+        if (node.hasAttribute(name)) return true;
       } catch (_err) {
-        // fall through to querySelector
+        // ignore
       }
     }
-    if (typeof doc.querySelector !== 'function') {
+    return readAttr(node, name) !== null;
+  };
+
+  const readClassString = (node) => {
+    if (!node || typeof node !== 'object') return '';
+    if (typeof node.className === 'string') return node.className;
+    const attrCls = readAttr(node, 'class');
+    return typeof attrCls === 'string' ? attrCls : '';
+  };
+
+  const readClassSet = (node) => {
+    const cls = readClassString(node).trim();
+    if (!cls) return null;
+    return new Set(cls.split(/\s+/).filter(Boolean));
+  };
+
+  const isOwnOrOverlayNode = (el) => {
+    if (!el || typeof el !== 'object') return false;
+    if (el.id === 'castrun-topbar-capsule-root' || el.id === 'castrun-topbar-capsule-portal') {
+      return true;
+    }
+    if (readAttr(el, 'data-castrun-overlay') === 'true') {
+      return true;
+    }
+    return false;
+  };
+
+  const getRect = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') {
       return null;
     }
     try {
-      const node = doc.querySelector(selector);
-      return isCandidateVisible(node) ? node : null;
+      const rect = el.getBoundingClientRect();
+      return rect && typeof rect === 'object' ? rect : null;
     } catch (_err) {
       return null;
     }
   };
 
-  const isOwnOrOverlayNode = (el) => {
+  const isCandidateVisible = (el) => {
     if (!el) return false;
-    if (el.id === 'castrun-topbar-capsule-root') return true;
-    if (typeof el.getAttribute === 'function' && el.getAttribute('data-castrun-overlay') === 'true') {
+    if (hasAttr(el, 'hidden')) return false;
+    const rect = getRect(el);
+    if (rect) {
+      const hasW = typeof rect.width === 'number' && Number.isFinite(rect.width);
+      const hasH = typeof rect.height === 'number' && Number.isFinite(rect.height);
+      if ((hasW && rect.width <= 0) || (hasH && rect.height <= 0)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const passesTopbarGeometry = (el) => {
+    if (!isCandidateVisible(el)) return false;
+    const rect = getRect(el);
+    if (!rect) {
       return true;
     }
+    const hasNonZeroBox =
+      (typeof rect.width === 'number' && Number.isFinite(rect.width) && rect.width > 0) ||
+      (typeof rect.height === 'number' && Number.isFinite(rect.height) && rect.height > 0);
+    if (!hasNonZeroBox) {
+      return false;
+    }
+    if (typeof rect.top === 'number' && Number.isFinite(rect.top)) {
+      if (rect.top < -4 || rect.top > 48) {
+        return false;
+      }
+    }
+    if (typeof rect.height === 'number' && Number.isFinite(rect.height)) {
+      if (rect.height < 16 || rect.height > 68) {
+        return false;
+      }
+    }
+    if (vw > 0) {
+      if (typeof rect.left === 'number' && Number.isFinite(rect.left) && rect.left < -8) {
+        return false;
+      }
+      if (typeof rect.right === 'number' && Number.isFinite(rect.right) && rect.right > vw + 8) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const matchesSingleForbiddenNode = (node) => {
+    if (!node || typeof node !== 'object') return false;
+    const testId = String(readAttr(node, 'data-testid') || '').trim().toLowerCase();
+    if (testId) {
+      if (
+        testId === 'aux-pane' ||
+        testId === 'side-panel' ||
+        testId === 'right-sidebar' ||
+        testId.includes('file-viewer') ||
+        testId.includes('file-preview') ||
+        testId.includes('file-browser')
+      ) {
+        return true;
+      }
+    }
+    const role = String(readAttr(node, 'role') || '').trim().toLowerCase();
+    if (role === 'dialog' || role === 'tabpanel') {
+      return true;
+    }
+    if (
+      hasAttr(node, 'data-radix-popper-content-wrapper') ||
+      hasAttr(node, 'data-base-ui-portal')
+    ) {
+      return true;
+    }
+    const classes = readClassSet(node);
+    if (classes) {
+      if (classes.has('editor-group-container') || classes.has('editor-actions')) {
+        return true;
+      }
+      if (
+        classes.has('part') &&
+        (classes.has('auxiliarybar') ||
+          classes.has('sidebar') ||
+          classes.has('panel') ||
+          classes.has('editor') ||
+          classes.has('statusbar'))
+      ) {
+        return true;
+      }
+    }
     return false;
+  };
+
+  const hasForbiddenAncestor = (el) => {
+    if (!el || typeof el !== 'object') return true;
+    if (typeof el.closest === 'function') {
+      try {
+        if (el.closest(FORBIDDEN_ANCESTOR_SELECTOR)) {
+          return true;
+        }
+      } catch (_err) {
+        // fall through to manual ancestor walk
+      }
+    }
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 64) {
+      if (matchesSingleForbiddenNode(cur)) {
+        return true;
+      }
+      cur = cur.parentElement || cur.parentNode || null;
+      depth += 1;
+    }
+    return false;
+  };
+
+  const queryAllRaw = (selector) => {
+    if (!doc) return [];
+    const results = [];
+    const seen = new Set();
+    if (typeof doc.querySelectorAll === 'function') {
+      try {
+        const nodes = doc.querySelectorAll(selector);
+        if (nodes && nodes.length > 0) {
+          for (const node of nodes) {
+            if (node && !seen.has(node)) {
+              seen.add(node);
+              results.push(node);
+            }
+          }
+        }
+      } catch (_err) {
+        // fall through
+      }
+    }
+    if (results.length === 0 && typeof doc.querySelector === 'function') {
+      try {
+        const single = doc.querySelector(selector);
+        if (single && !seen.has(single)) {
+          seen.add(single);
+          results.push(single);
+        }
+      } catch (_err) {
+        // ignore
+      }
+    }
+    return results;
+  };
+
+  const isDescendantOrSelf = (target, root) => {
+    if (!target || !root) return false;
+    if (target === root) return true;
+    if (typeof root.contains === 'function') {
+      try {
+        if (root.contains(target)) return true;
+      } catch (_err) {
+        // fall through
+      }
+    }
+    let cur = target.parentElement || target.parentNode || null;
+    let depth = 0;
+    while (cur && depth < 64) {
+      if (cur === root) return true;
+      cur = cur.parentElement || cur.parentNode || null;
+      depth += 1;
+    }
+    return false;
+  };
+
+  const sashEntries = [];
+  for (const sashSel of ['[data-testid="side-panel-sash"]', '[data-testid="aux-pane-sash"]']) {
+    for (const sashNode of queryAllRaw(sashSel)) {
+      if (!sashNode || hasAttr(sashNode, 'hidden')) continue;
+      const sRect = getRect(sashNode);
+      if (sRect) {
+        const sHasW = typeof sRect.width === 'number' && Number.isFinite(sRect.width);
+        const sHasH = typeof sRect.height === 'number' && Number.isFinite(sRect.height);
+        if (sHasH && sRect.height <= 0 && (!sHasW || sRect.width <= 0)) {
+          continue;
+        }
+      }
+      const sashParent = sashNode.parentElement || sashNode.parentNode || null;
+      const auxPanes = [];
+      if (sashParent && sashParent.children) {
+        const kids = Array.isArray(sashParent.children)
+          ? sashParent.children
+          : Array.from(sashParent.children);
+        const idx = kids.findIndex((ch) => isDescendantOrSelf(sashNode, ch));
+        if (idx >= 0) {
+          for (let i = idx + 1; i < kids.length; i += 1) {
+            if (kids[i]) auxPanes.push(kids[i]);
+          }
+        }
+      }
+      let nextSib = sashNode.nextElementSibling || null;
+      while (nextSib) {
+        if (!auxPanes.includes(nextSib)) auxPanes.push(nextSib);
+        nextSib = nextSib.nextElementSibling || null;
+      }
+      sashEntries.push({
+        node: sashNode,
+        rect: sRect,
+        parent: sashParent,
+        auxPanes,
+      });
+    }
+  }
+
+  const splitRoots = queryAllRaw('[data-testid="aux-pane-split"]');
+
+  const isExcludedBySash = (el) => {
+    if (sashEntries.length === 0 || !el) return false;
+    const rect = getRect(el);
+    for (const entry of sashEntries) {
+      for (const pane of entry.auxPanes) {
+        if (isDescendantOrSelf(el, pane)) {
+          return true;
+        }
+      }
+      const sashLeft =
+        entry.rect && typeof entry.rect.left === 'number' && Number.isFinite(entry.rect.left)
+          ? entry.rect.left
+          : null;
+      if (sashLeft !== null && rect && typeof rect.left === 'number' && Number.isFinite(rect.left)) {
+        if (rect.left >= sashLeft - 4) {
+          if (typeof rect.top === 'number' && Number.isFinite(rect.top) && rect.top > 44) {
+            return true;
+          }
+          if (entry.parent && isDescendantOrSelf(el, entry.parent)) {
+            return true;
+          }
+          for (const splitRoot of splitRoots) {
+            if (isDescendantOrSelf(el, splitRoot)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  const isContainerTitlebarNode = (node) => {
+    const cls = readClassString(node);
+    return cls.includes('@container/titlebar');
+  };
+
+  const isMonacoTitlebarNode = (node) => {
+    const classes = readClassSet(node);
+    return Boolean(classes && classes.has('part') && classes.has('titlebar'));
+  };
+
+  const findTitlebarRoot = (el) => {
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 32) {
+      if (isContainerTitlebarNode(cur) || isMonacoTitlebarNode(cur)) {
+        return cur;
+      }
+      cur = cur.parentElement || cur.parentNode || null;
+      depth += 1;
+    }
+    return null;
+  };
+
+  const passesContainerTitlebarWidth = (el, matchedAsContainerTitlebar = false) => {
+    let barNode = matchedAsContainerTitlebar ? el : null;
+    if (!barNode) {
+      let cur = el;
+      let depth = 0;
+      while (cur && depth < 32) {
+        if (isContainerTitlebarNode(cur)) {
+          barNode = cur;
+          break;
+        }
+        cur = cur.parentElement || cur.parentNode || null;
+        depth += 1;
+      }
+    }
+    if (!barNode) return true;
+    if (!passesTopbarGeometry(barNode)) return false;
+    if (vw > 0) {
+      const barRect = getRect(barNode);
+      if (
+        barRect &&
+        typeof barRect.width === 'number' &&
+        Number.isFinite(barRect.width) &&
+        barRect.width < vw * 0.5
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const scoreCandidate = (el, selectorIndex, matchedAsContainerTitlebar = false) => {
+    const barRoot = matchedAsContainerTitlebar ? el : findTitlebarRoot(el);
+    const elRect = getRect(el);
+    const barRect = barRoot ? getRect(barRoot) : null;
+    const parent = el.parentElement || el.parentNode || null;
+    const parentTag = parent ? String(parent.tagName || '').toUpperCase() : '';
+    const parentRect =
+      !barRect && parent && parentTag !== 'BODY' && parentTag !== 'HTML' ? getRect(parent) : null;
+    const refRect = barRect || parentRect || elRect;
+
+    const top =
+      refRect && typeof refRect.top === 'number' && Number.isFinite(refRect.top)
+        ? refRect.top
+        : elRect && typeof elRect.top === 'number' && Number.isFinite(elRect.top)
+          ? elRect.top
+          : 0;
+    const barW =
+      refRect && typeof refRect.width === 'number' && Number.isFinite(refRect.width)
+        ? refRect.width
+        : 0;
+    const elW =
+      elRect && typeof elRect.width === 'number' && Number.isFinite(elRect.width)
+        ? elRect.width
+        : 0;
+    return {
+      top,
+      width: Math.max(barW, elW),
+      selectorIndex,
+    };
+  };
+
+  const compareCandidateScores = (a, b) => {
+    if (a.score.top !== b.score.top) {
+      return a.score.top - b.score.top;
+    }
+    if (a.score.width !== b.score.width) {
+      return b.score.width - a.score.width;
+    }
+    return a.score.selectorIndex - b.score.selectorIndex;
   };
 
   const isUsablePeerCapsule = (el) => {
@@ -1955,50 +2416,140 @@ export function resolveAnchorPlacement(doc, position = 'auto') {
     const parentTag = String(parent.tagName || '').toUpperCase();
     // Ignore floating portals attached directly to body/html; only anchor next to in-flow bar peers.
     if (parentTag === 'BODY' || parentTag === 'HTML') return false;
-    return isCandidateVisible(el) && isCandidateVisible(parent);
+    if (hasForbiddenAncestor(el) || isExcludedBySash(el) || isExcludedBySash(parent)) {
+      return false;
+    }
+    if (!passesTopbarGeometry(el) || !passesTopbarGeometry(parent)) {
+      return false;
+    }
+    if (!passesContainerTitlebarWidth(el, false)) {
+      return false;
+    }
+    return true;
   };
 
   const peerSelectors =
     typeof PEER_CAPSULE_SELECTORS !== 'undefined' && Array.isArray(PEER_CAPSULE_SELECTORS)
       ? PEER_CAPSULE_SELECTORS
-      : [USAGE_MONITOR_SELECTOR];
+      : [
+          '#ag-usage-monitor-capsule',
+          '.wm-capsule-host',
+          '[data-ag-overlay-host="1"]',
+          '#usage-monitor-capsule-root',
+        ];
 
-  for (const selector of peerSelectors) {
-    const peerEl = query(selector);
-    if (!isUsablePeerCapsule(peerEl)) continue;
-    const container = peerEl.parentElement || peerEl.parentNode || null;
-    return {
-      strategy: 'relative_to_usage',
-      relation: pos === 'after_usage' ? 'after' : 'before',
-      anchor: peerEl,
-      container,
-      fixed: false,
-      selector,
-    };
+  const peerCandidates = [];
+  for (let i = 0; i < peerSelectors.length; i += 1) {
+    const selector = peerSelectors[i];
+    for (const peerEl of queryAllRaw(selector)) {
+      if (!isUsablePeerCapsule(peerEl)) continue;
+      peerCandidates.push({
+        el: peerEl,
+        selector,
+        score: scoreCandidate(peerEl, i, false),
+      });
+    }
   }
 
-  for (const selector of TITLEBAR_SELECTORS) {
-    const el = query(selector);
-    if (!el) continue;
-    if (selector === '[class*="@container/titlebar"]') {
+  if (peerCandidates.length > 0) {
+    peerCandidates.sort(compareCandidateScores);
+    const bestPeer = peerCandidates[0];
+    const container = bestPeer.el.parentElement || bestPeer.el.parentNode || null;
+    if (container) {
+      return {
+        strategy: 'relative_to_usage',
+        relation: pos === 'after_usage' ? 'after' : 'before',
+        anchor: bestPeer.el,
+        container,
+        fixed: false,
+        selector: bestPeer.selector,
+      };
+    }
+  }
+
+  const activeTitlebarSelectors = isIdeHost
+    ? IDE_TITLEBAR_SELECTORS
+    : isAgDesktopHost
+      ? AG_DESKTOP_TITLEBAR_SELECTORS
+      : COMPAT_TITLEBAR_SELECTORS;
+
+  const titlebarCandidates = [];
+  for (let i = 0; i < activeTitlebarSelectors.length; i += 1) {
+    const selector = activeTitlebarSelectors[i];
+    const isContainerSel = selector === '[class*="@container/titlebar"]';
+    const isControlsSel = selector.endsWith('.window-controls-container');
+
+    for (const el of queryAllRaw(selector)) {
+      if (!el || isOwnOrOverlayNode(el)) continue;
+      if (hasForbiddenAncestor(el) || isExcludedBySash(el)) continue;
+      if (!passesTopbarGeometry(el)) continue;
+      if (!passesContainerTitlebarWidth(el, isContainerSel)) continue;
+      if (isControlsSel) {
+        const parent = el.parentElement || el.parentNode || null;
+        if (!parent || hasForbiddenAncestor(parent) || isExcludedBySash(parent)) continue;
+        if (!passesTopbarGeometry(parent)) continue;
+      }
+      titlebarCandidates.push({
+        el,
+        selector,
+        isContainerSel,
+        isControlsSel,
+        score: scoreCandidate(el, i, isContainerSel),
+      });
+    }
+  }
+
+  if (titlebarCandidates.length > 0) {
+    titlebarCandidates.sort(compareCandidateScores);
+    const chosen = titlebarCandidates[0];
+    const el = chosen.el;
+    const selector = chosen.selector;
+
+    if (chosen.isContainerSel) {
       let targetContainer = el;
       let explicitRight = null;
       if (typeof el.querySelector === 'function') {
-        try {
-          explicitRight =
-            el.querySelector(':scope > [data-testid="pane-titlebar-toolbar"]') ||
-            el.querySelector(':scope > div.shrink-0');
-        } catch (_err) {
-          explicitRight = null;
+        const innerSelectors = [
+          ':scope > [data-testid="pane-titlebar-toolbar"]',
+          ':scope > div.shrink-0',
+          '[data-testid="pane-titlebar-toolbar"]',
+        ];
+        for (const innerSel of innerSelectors) {
+          let candidateRight = null;
+          try {
+            candidateRight = el.querySelector(innerSel);
+          } catch (_err) {
+            candidateRight = null;
+          }
+          if (
+            candidateRight &&
+            !isOwnOrOverlayNode(candidateRight) &&
+            !hasForbiddenAncestor(candidateRight) &&
+            !isExcludedBySash(candidateRight) &&
+            passesTopbarGeometry(candidateRight)
+          ) {
+            explicitRight = candidateRight;
+            break;
+          }
         }
       }
-      const children = Array.isArray(el.children)
-        ? el.children.filter((ch) => ch && !isOwnOrOverlayNode(ch))
-        : Array.from(el.children || []).filter((ch) => ch && !isOwnOrOverlayNode(ch));
+      const rawChildren = Array.isArray(el.children)
+        ? el.children
+        : Array.from(el.children || []);
+      const children = rawChildren.filter(
+        (ch) =>
+          ch &&
+          !isOwnOrOverlayNode(ch) &&
+          !hasForbiddenAncestor(ch) &&
+          !isExcludedBySash(ch) &&
+          isCandidateVisible(ch)
+      );
       const firstChild = children[0] || null;
-      const fallbackRight = children.length > 1 ? children[children.length - 1] : null;
-      const rightGroup =
-        (explicitRight && !isOwnOrOverlayNode(explicitRight) ? explicitRight : null) || fallbackRight;
+      const fallbackRight =
+        children.length > 1 && passesTopbarGeometry(children[children.length - 1])
+          ? children[children.length - 1]
+          : null;
+      const rightGroup = explicitRight || fallbackRight;
       if (rightGroup && rightGroup !== firstChild) {
         targetContainer = rightGroup;
       }
@@ -2011,7 +2562,8 @@ export function resolveAnchorPlacement(doc, position = 'auto') {
         selector,
       };
     }
-    if (selector === '.window-controls-container') {
+
+    if (chosen.isControlsSel) {
       const parent = el.parentElement || el.parentNode || null;
       if (parent) {
         return {
@@ -2024,6 +2576,7 @@ export function resolveAnchorPlacement(doc, position = 'auto') {
         };
       }
     }
+
     return {
       strategy: 'titlebar_container',
       relation: pos === 'after_usage' ? 'append' : 'prepend',
@@ -2035,17 +2588,12 @@ export function resolveAnchorPlacement(doc, position = 'auto') {
   }
 
   return {
-    strategy: 'fixed_fallback',
-    relation: 'append',
+    strategy: 'unmounted_wait',
+    relation: 'none',
     anchor: null,
-    container: (doc && (doc.body || doc.documentElement)) || null,
-    fixed: true,
+    container: null,
+    fixed: false,
     selector: null,
-    style: {
-      position: 'fixed',
-      top: '6px',
-      right: '148px',
-      zIndex: '2147483000',
-    },
+    reason: 'no_valid_titlebar',
   };
 }

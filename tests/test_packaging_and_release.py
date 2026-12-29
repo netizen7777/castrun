@@ -146,11 +146,18 @@ castrun = ["rules/*.md", "scenes/*.md", "agents.json", "ui/monitor.html", "local
     (cb / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
     (cb / ".DS_Store").write_bytes(b"junk")
 
-    # 6. skills
+    # 6. overlay/package.json
+    (root / "overlay").mkdir(parents=True)
+    (root / "overlay" / "package.json").write_text(
+        json.dumps({"name": "castrun-overlay", "version": semver, "private": True, "type": "module"}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    # 7. skills
     (root / "skills" / "castrun").mkdir(parents=True)
     (root / "skills" / "castrun" / "SKILL.md").write_text("# castrun\n", encoding="utf-8")
 
-    # 7. root files
+    # 8. root files
     (root / "README.md").write_text("# castrun\n", encoding="utf-8")
     (root / "config.example.json").write_text("{}\n", encoding="utf-8")
     (root / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
@@ -210,15 +217,29 @@ def test_bump_version_set_and_check_stable_and_prerelease(tmp_path: Path) -> Non
         [sys.executable, str(BUMP_SCRIPT), "--root", str(repo), "--set", "0.2.0"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     assert proc.returncode == 0, proc.stderr
+    assert "6 version files" in proc.stdout
+
+    for rel in (
+        "ui/package.json",
+        "ide-extension/package.json",
+        "codebuddy-plugin/.codebuddy-plugin/plugin.json",
+        "overlay/package.json",
+    ):
+        raw = (repo / rel).read_text(encoding="utf-8")
+        assert raw.endswith("\n")
+        assert json.loads(raw)["version"] == "0.2.0"
 
     proc_check = subprocess.run(
         [sys.executable, str(BUMP_SCRIPT), "--root", str(repo), "--check", "v0.2.0"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     assert proc_check.returncode == 0, proc_check.stderr
+    assert "6 files synchronized" in proc_check.stdout
 
     # Prerelease (-rc.1 -> rc1 in Python, -rc.1 in JS/JSON)
     proc_rc = subprocess.run(
@@ -237,6 +258,7 @@ def test_bump_version_set_and_check_stable_and_prerelease(tmp_path: Path) -> Non
         "ui/package.json",
         "ide-extension/package.json",
         "codebuddy-plugin/.codebuddy-plugin/plugin.json",
+        "overlay/package.json",
     ):
         raw = (repo / rel).read_text(encoding="utf-8")
         assert raw.endswith("\n")
@@ -275,6 +297,23 @@ def test_bump_version_check_detects_mismatch(tmp_path: Path) -> None:
     assert proc.returncode != 0
     assert "ide-extension/package.json" in proc.stderr
     assert "0.1.9" in proc.stderr
+
+    # Introduce drift in overlay/package.json
+    repo_overlay = _create_sandbox_repo(tmp_path / "overlay-drift", semver="0.2.0")
+    overlay_pkg = repo_overlay / "overlay" / "package.json"
+    overlay_data = json.loads(overlay_pkg.read_text(encoding="utf-8"))
+    overlay_data["version"] = "1.0.0"
+    overlay_pkg.write_text(json.dumps(overlay_data, indent=2) + "\n", encoding="utf-8")
+
+    proc_overlay = subprocess.run(
+        [sys.executable, str(BUMP_SCRIPT), "--root", str(repo_overlay), "--check"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc_overlay.returncode != 0
+    assert "overlay/package.json" in proc_overlay.stderr
+    assert "1.0.0" in proc_overlay.stderr
 
     # Mismatch against explicit tag even when files match each other
     repo_clean = _create_sandbox_repo(tmp_path / "clean", semver="0.2.0")
@@ -435,7 +474,7 @@ def test_build_release_includes_overlay_runtime_and_excludes_test_dir(tmp_path: 
     overlay = repo / "overlay"
     (overlay / "test").mkdir(parents=True)
     (overlay / "node_modules" / "dep").mkdir(parents=True)
-    (overlay / "package.json").write_text('{"name": "castrun-overlay", "type": "module"}\n', encoding="utf-8")
+    (overlay / "package.json").write_text('{"name": "castrun-overlay", "version": "0.2.0", "type": "module"}\n', encoding="utf-8")
     (overlay / "daemon.mjs").write_text("export const daemon = true;\n", encoding="utf-8")
     (overlay / "test" / "daemon.test.mjs").write_text("test('skip', () => {});\n", encoding="utf-8")
     (overlay / "node_modules" / "dep" / "index.js").write_text("export default 1;\n", encoding="utf-8")
